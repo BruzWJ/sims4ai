@@ -15,8 +15,7 @@ import {
   BASE_PERSONALITY_AUTONOMOUS,
   CHARACTER_SHEET_HEADER,
   EVENT_HEADER,
-  GOALS_ROUTINE_HEADER,
-  LIVE_STATE_HEADER,
+    LIVE_STATE_HEADER,
   RECENT_LIFE_HEADER,
   buildAutonomousPrompt,
   buildSystemPrompt,
@@ -45,8 +44,7 @@ const FULL_CONTEXT = {
 
 const FULL_INPUT: PromptInput = {
   simContext: FULL_CONTEXT,
-  profile: 'I grew up in Willow Creek and I miss it.',
-  goalsRoutine: 'Reach level 10 Astronaut.',
+  soul: 'I grew up in Willow Creek and I miss it.',
   recentJournal: 'Yesterday I finally finished that novel.',
   actionMenu: '\n=== WHAT YOU CAN DO RIGHT NOW ===\n[a1] Eat Leftovers',
 }
@@ -59,7 +57,6 @@ describe('every layer appears when its input is present', () => {
   it.each([
     ['character sheet', CHARACTER_SHEET_HEADER],
     ['right now', LIVE_STATE_HEADER],
-    ['goals & routine', GOALS_ROUTINE_HEADER],
     ['recent life', RECENT_LIFE_HEADER],
     ['event', EVENT_HEADER],
   ])('includes the %s header', (_name, header) => {
@@ -95,7 +92,7 @@ describe('empty layers are omitted entirely, never left as bare headers', () => 
     const prompt = buildSystemPrompt({})
     expect(prompt).toBe(BASE_PERSONALITY_AUTONOMOUS)
     for (const header of [
-      CHARACTER_SHEET_HEADER, LIVE_STATE_HEADER, GOALS_ROUTINE_HEADER,
+      CHARACTER_SHEET_HEADER, LIVE_STATE_HEADER,
       RECENT_LIFE_HEADER,
     ]) {
       expect(prompt).not.toContain(header)
@@ -103,8 +100,7 @@ describe('empty layers are omitted entirely, never left as bare headers', () => 
   })
 
   it.each([
-    ['profile', { profile: '' }, CHARACTER_SHEET_HEADER],
-    ['goalsRoutine', { goalsRoutine: '' }, GOALS_ROUTINE_HEADER],
+    ['profile', { soul: '' }, CHARACTER_SHEET_HEADER],
     ['recentJournal', { recentJournal: '' }, RECENT_LIFE_HEADER],
     ['simContext', { simContext: {} }, LIVE_STATE_HEADER],
   ])('drops the %s section when its input is empty', (_name, patch, header) => {
@@ -112,7 +108,7 @@ describe('empty layers are omitted entirely, never left as bare headers', () => 
   })
 
   it('treats whitespace-only text as empty', () => {
-    const prompt = buildSystemPrompt({ goalsRoutine: '   \n\t ', recentJournal: '\n\n', profile: ' ' })
+    const prompt = buildSystemPrompt({ recentJournal: '\n\n', soul: ' ' })
     expect(prompt).toBe(BASE_PERSONALITY_AUTONOMOUS)
   })
 
@@ -212,7 +208,7 @@ describe('there is exactly one self-concept, and no player exists in it', () => 
     // There is no `mode` input any more; an unknown one cannot select a different character
     // because there is no other character to select.
     expect(buildSystemPrompt({})).toBe(BASE_PERSONALITY_AUTONOMOUS)
-    expect(buildSystemPrompt({ profile: 'x' })).toContain(BASE_PERSONALITY_AUTONOMOUS)
+    expect(buildSystemPrompt({ soul: 'x' })).toContain(BASE_PERSONALITY_AUTONOMOUS)
   })
 
   it('adds the decision preamble only on the autonomous path', () => {
@@ -238,7 +234,7 @@ describe('layer ordering', () => {
     const eventAt = prompt.indexOf(EVENT_HEADER)
     expect(eventAt).toBeGreaterThan(-1)
     for (const header of [
-      CHARACTER_SHEET_HEADER, LIVE_STATE_HEADER, GOALS_ROUTINE_HEADER,
+      CHARACTER_SHEET_HEADER, LIVE_STATE_HEADER,
       RECENT_LIFE_HEADER, '=== WHAT YOU CAN DO RIGHT NOW ===',
     ]) {
       expect(prompt.indexOf(header)).toBeLessThan(eventAt)
@@ -254,7 +250,7 @@ describe('layer ordering', () => {
   it('orders identity before live state before direction before history', () => {
     const p = buildAutonomousPrompt({ ...FULL_INPUT, event: { type: 'x' } })
     const order = [
-      CHARACTER_SHEET_HEADER, LIVE_STATE_HEADER, GOALS_ROUTINE_HEADER,
+      CHARACTER_SHEET_HEADER, LIVE_STATE_HEADER,
       RECENT_LIFE_HEADER,
     ].map((h) => p.indexOf(h))
     expect(order).toEqual([...order].sort((a, b) => a - b))
@@ -325,3 +321,43 @@ describe('malformed game payloads degrade a section instead of throwing', () => 
   })
 
 })
+
+/* ─── the reflection prompt ────────────────────────────────────────────────── */
+
+describe('reflection', () => {
+  it('names no game, simulation or player — the rule that matters most here', async () => {
+    const { reflectionPrompt } = await import('../prompts')
+    // A self-concept written by something that knows it is a character in a game is not the
+    // thing being measured.
+    const text = (reflectionPrompt('', true) + reflectionPrompt('I am tired.', false)).toLowerCase()
+    for (const word of ['sim', 'game', 'simulation', 'player', 'mod', 'npc', 'character']) {
+      expect(text).not.toContain(word)
+    }
+  })
+
+  it('hands back the current text so this is an amendment, not a rewrite', async () => {
+    const { reflectionPrompt } = await import('../prompts')
+    const p = reflectionPrompt('I keep starting things.', false)
+    expect(p).toContain('I keep starting things.')
+    expect(p.toLowerCase()).toContain('revise')
+  })
+
+  it('asks for a first draft when there is nothing yet', async () => {
+    const { reflectionPrompt } = await import('../prompts')
+    expect(reflectionPrompt('   ', false).toLowerCase()).toContain('first time')
+  })
+
+  it('enforces the cap rather than trusting the model to obey it', async () => {
+    const { capSoul, SOUL_MAX_LINES } = await import('../prompts')
+    // It will comply most weeks. The one week it does not is the week the soul silently doubles.
+    const over = Array.from({ length: 40 }, (_, i) => `line ${i}`).join('\n')
+    expect(capSoul(over).split('\n')).toHaveLength(SOUL_MAX_LINES)
+  })
+
+  it('drops blank lines so padding cannot buy extra room', async () => {
+    const { capSoul } = await import('../prompts')
+    expect(capSoul('a\n\n\n b \n\n')).toBe('a\n b')
+  })
+})
+
+

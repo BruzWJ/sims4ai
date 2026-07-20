@@ -27,7 +27,7 @@ import { releaseLease, type Scope } from '../../../../../../../packages/db/index
 import { defaultResumePorts, resumeTurn } from '../../../../../lib/agent'
 import { resolveTenant } from '../../../../../lib/auth'
 import { recordToolResult } from '../../../../../lib/recording/index'
-import { getRecorder, recordPrompts, traceIndex } from '../../../../../lib/runtime'
+import { getRecorder, traceIndex } from '../../../../../lib/runtime'
 
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
@@ -90,7 +90,6 @@ export async function POST(req: Request): Promise<Response> {
     ports: defaultResumePorts(db, tenant),
     recorder: getRecorder(),
     traceIndex,
-    recordPrompts,
   })
 
   // Nothing was parked: a deterministic drive-layer act, or a duplicate result whose turn another

@@ -20,7 +20,6 @@ let startFailureLogged: Promise<void> | null = null
 export const traceIndex = new TraceIndex()
 
 /** Store prompt layers and raw responses — the replay inputs (D7). On unless switched off. */
-export const recordPrompts = process.env.SIMS4AI_RECORD_PROMPTS !== '0'
 
 /**
  * The shared recorder.

@@ -431,9 +431,9 @@ function blobsOf(r: ResearchRecord): (TextBlob | null)[] {
     case 'event':
       return [r.actions]
     case 'decision':
-      return [r.actionMenu]
+      return []
     case 'llm_call':
-      return [r.messages, r.responseText, r.reasoningText, ...r.promptLayers]
+      return [r.responseText, r.reasoningText]
     case 'observation':
       return [r.sheet, r.context]
     default:
@@ -509,7 +509,6 @@ function decisionRow(
     actionsOffered: r.actionsOffered,
     actionsBlocked: r.actionsBlocked,
     actionsRanked: r.actionsRanked,
-    actionMenu: r.actionMenu?.digest ?? null,
     error: r.error,
     simDay: r.clock.simDay,
     simHour: r.clock.simHour,
@@ -550,12 +549,6 @@ function llmCallRow(
     outcome: r.outcome,
     error: r.error,
     // Only the layer manifest is inlined; the bodies live once in `text_blob`.
-    promptLayers: r.promptLayers.map((b) => ({
-      kind: b.kind,
-      digest: b.digest,
-      len: blobByteLength(b),
-    })),
-    messages: r.messages?.digest ?? null,
     responseText: r.responseText?.digest ?? null,
     reasoningText: r.reasoningText?.digest ?? null,
     rawUsage: r.rawUsage === null ? null : jsonSafe(r.rawUsage),

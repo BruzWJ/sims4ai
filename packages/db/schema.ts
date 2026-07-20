@@ -125,7 +125,7 @@ export const simConfig = sim.table('config', {
    */
   householdId: text('household_id'),
   householdName: text('household_name'),
-  /** unconfigured → ready → running ⇄ stopped. Only `running` acts. */
+  /** unconfigured → paused ⇄ enabled. Only `enabled` is lived by the model. */
   status: text('status').notNull().default('unconfigured'),
   provider: text('provider'),
   model: text('model'),
@@ -147,15 +147,28 @@ export const simConfig = sim.table('config', {
   budgetUsd: numeric('budget_usd', { precision: 12, scale: 4 }),
   params: jsonb('params').notNull().default({}),
   /**
-   * The Sim's editable identity — the "soul". Seeded from the game on first sight, then owned
-   * by the human in the control plane and never overwritten by the game again.
+   * The Sim's own understanding of itself — the "soul". WRITTEN BY THE AGENT, never a human: the
+   * control plane displays it and the PATCH route refuses it. A soul a researcher wrote is not
+   * evidence of anything a model did.
    *
-   * Columns on `config`, not a separate table: they are per-Sim settings edited in the same
-   * form as the model and the budget, and a second table meant a second write path.
+   * It never restates what the game already supplies. Traits, aspiration, likes/dislikes, career
+   * and skills all render live in the CHARACTER SHEET from `sim_context`; the soul is what the Sim
+   * has CONCLUDED about those facts, which the game has no field for.
+   *
+   * `goals` holds the life achievements the Sim has chosen to pursue — see the reflection.
    */
-  profile: text('profile'),
-  goals: text('goals'),
-  routine: text('routine'),
+  soul: text('soul'),
+  /**
+   * The last sim-week this Sim reflected on. NULL means never seen.
+   *
+   * The exactly-once guarantee for reflection, and it lives HERE — same row as the soul text — so
+   * claiming a week and writing the amendment are each a single statement. Not in `research.*`,
+   * which is batched and may drop; not in `params`, which is untrusted UI input.
+   *
+   * A brand-new Sim is SEEDED with the current week rather than reflecting immediately: there is
+   * nothing yet to reflect on, and a soul written about an empty life is noise.
+   */
+  soulWeek: integer('soul_week'),
   firstSeen: timestamp('first_seen', { withTimezone: true }).notNull().defaultNow(),
   lastSeen: timestamp('last_seen', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -164,6 +177,7 @@ export const simConfig = sim.table('config', {
   statusIdx: index('config_status_idx').on(t.status),
   userIdx: index('config_user_idx').on(t.userId),
 }))
+
 
 /**
  * System-wide settings: provider credentials, global defaults.
@@ -285,7 +299,6 @@ export const decision = research.table('decision', {
   actionsOffered: integer('actions_offered').notNull().default(0),
   actionsBlocked: integer('actions_blocked').notNull().default(0),
   actionsRanked: integer('actions_ranked').notNull().default(0),
-  actionMenu: text('action_menu').references(() => textBlob.digest),
   error: text('error'),
   /**
    * DAY OF WEEK, 0=Sunday..6=Saturday — NOT a day counter. The game's `DateAndTime.day()` is
@@ -344,8 +357,12 @@ export const llmCall = research.table('llm_call', {
   costUsd: numeric('cost_usd', { precision: 14, scale: 8 }),
   outcome: text('outcome').notNull().default('ok'),
   error: text('error'),
-  promptLayers: jsonb('prompt_layers').notNull().default([]),
-  messages: text('messages').references(() => textBlob.digest),
+  // NO PROMPT IS STORED. The assembled prompt and the message array sent to the model used to
+  // live here (`prompt_layers`, `messages`). They were redundant: the prompt is a pure function
+  // of things already recorded — `research.observation.context`, `research.decision.actions`,
+  // `research.event.payload`, and `sim.config`'s profile/goals/routine — so it can be rebuilt
+  // exactly rather than stored, and it was by far the largest thing in the record.
+  // What the model SAID is kept; what it was SHOWN is derived.
   responseText: text('response_text').references(() => textBlob.digest),
   reasoningText: text('reasoning_text').references(() => textBlob.digest),
   rawUsage: jsonb('raw_usage'),
@@ -412,9 +429,13 @@ export const runRelations = relations(run, ({ one }) => ({
 
 /** Every way a request can end. Gated outcomes are first-class — PORTING.md D3. */
 export const DECISION_OUTCOMES = [
-  'act', 'drive', 'noop', 'deduped', 'disabled', 'no_sim', 'off_lot', 'fast_forward',
+  // No 'disabled'/'unconfigured': a Sim that is not running is refused ABOVE the recorder, so
+  // those events produce no row at all. See the not-running gate in lib/decide.ts.
+  'act', 'drive', 'noop', 'deduped', 'no_sim', 'off_lot', 'fast_forward',
   'no_lease', 'budget', 'loop_guard', 'no_actions', 'rejected_action', 'error',
-  'unconfigured',
+  // The Sim spent a turn thinking about itself rather than acting. A first-class outcome because
+  // it costs a model call and must be visible in the record as something other than a noop.
+  'reflect',
   // The Sim was still busy living the last thing. Distinct from `deduped` (the same event twice)
   // and from `budget` (out of money): this one is pacing, and collapsing it into either would
   // hide how much of a run the world simply outran.
@@ -422,7 +443,17 @@ export const DECISION_OUTCOMES = [
 ] as const
 export type DecisionOutcome = (typeof DECISION_OUTCOMES)[number]
 
-export const SIM_STATUSES = ['unconfigured', 'ready', 'running', 'stopped'] as const
+/**
+ * Three states, and only three.
+ *
+ * `ready` and `stopped` used to be separate — configured-but-never-started vs. deliberately
+ * switched off — but nothing ever branched on the difference. Both mean "set up, not being lived",
+ * every gate tested `!== 'running'`, and the UI offered Start for either. Two names for one fact
+ * is a distinction the reader has to hold and the code never honours.
+ *
+ * `unconfigured` stays because it IS different: no model is chosen, so the Sim CANNOT be enabled.
+ */
+export const SIM_STATUSES = ['unconfigured', 'paused', 'enabled'] as const
 export type SimStatus = (typeof SIM_STATUSES)[number]
 
 void smallint // kept for parity with columns that may narrow later

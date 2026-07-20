@@ -65,7 +65,7 @@ import {
 import { parkTurn as parkAgentTurn, type NewAgentState } from './agent'
 import type { OwnershipResult, Tenant } from './auth'
 import { registerSim, type SimConfig } from './control'
-import { buildAutonomousPrompt } from './prompts'
+import { buildAutonomousPrompt, buildSystemPrompt, capSoul, reflectionPrompt } from './prompts'
 import { formatRecentLife, loadRecentLife, type LifeEntry } from './recent-life'
 import { generate, type GenerateResult, type ProviderConfig } from './llm'
 // Reached through the leaf modules rather than `./recording`: the index re-exports the Postgres
@@ -73,7 +73,7 @@ import { generate, type GenerateResult, type ProviderConfig } from './llm'
 // module unloadable outside the Next build — and would drag a database sink into a pure decision
 // path for two type names. `trace.ts` depends on nothing but `models.ts`.
 import { DecisionTrace, TraceIndex } from './recording/trace'
-import { asInt, type DecisionOutcome } from './recording/models'
+import { asInt, asRecord, asString, type DecisionOutcome } from './recording/models'
 import type { Recorder } from './recording/writer'
 
 /* ─── the wire protocol ────────────────────────────────────────────────────── */
@@ -293,6 +293,11 @@ export interface DecidePorts {
   ): Promise<SimConfig>
   providerCredential(tenant: Tenant, key: string): Promise<string | null>
 
+  /** The soul. `claimSoulWeek` is the exactly-once gate; `writeSoul` is its ONLY write path. */
+  seedSoulWeek(scope: Scope, week: number): Promise<void>
+  claimSoulWeek(scope: Scope, week: number): Promise<boolean>
+  writeSoul(scope: Scope, soul: string): Promise<void>
+
   claim(dedupeKey: string, scope: Scope, eventId: string, ttlSeconds: number): Promise<'ok' | 'duplicate'>
   acquireLease(scope: Scope, requestId: string, ttlSeconds: number): Promise<boolean>
   releaseLease(scope: Scope, requestId: string): Promise<void>
@@ -315,7 +320,7 @@ export interface DecidePorts {
   llmCallsLastHour(scope: Scope): Promise<number>
   recentLife(
     scope: { playerId: string; simId: string },
-    opts: { upToAbsTicks: number | null },
+    opts: { upToAbsTicks: number | null; sinceAbsTicks?: number | null; limit?: number },
   ): Promise<LifeEntry[]>
   spendSince(scope: Scope, since: number): Promise<string>
 
@@ -337,6 +342,18 @@ export function defaultPorts(db: Db): DecidePorts {
       return claimOwnership(db, tenant, playerId, simId)
     },
     registerSim: (scope, opts) => registerSim(db, scope, opts),
+    async seedSoulWeek(scope, week) {
+      const { seedSoulWeek } = await import('../../../packages/db/ledger')
+      return seedSoulWeek(db, scope, week)
+    },
+    async claimSoulWeek(scope, week) {
+      const { claimSoulWeek } = await import('../../../packages/db/ledger')
+      return claimSoulWeek(db, scope, week)
+    },
+    async writeSoul(scope, soul) {
+      const { writeSoul } = await import('../../../packages/db/ledger')
+      return writeSoul(db, scope, soul)
+    },
     async providerCredential(tenant, key) {
       const { providerCredential } = await import('./auth')
       return providerCredential(db, tenant, key)
@@ -368,7 +385,6 @@ export interface DecideDeps {
   tenant: Tenant
   config?: Partial<DecideConfig> | undefined
   /** Off makes the record much smaller and strips the replay inputs (D7). */
-  recordPrompts?: boolean | undefined
 }
 
 /* ─── the response builder, which is also the recorder ─────────────────────── */
@@ -477,7 +493,6 @@ export async function decideEvent(raw: unknown, deps: DecideDeps): Promise<Decid
   const dedupeKey = event.dedupe_key ?? deriveDedupeKey(event)
 
   const trace = new DecisionTrace(deps.recorder, raw, {
-    recordPrompts: deps.recordPrompts ?? true,
   })
   // NOTE the ordering, which resolves a real tension between two invariants.
   //
@@ -549,6 +564,33 @@ async function gatedDecide(
   // is what lets EVERY record (the event included) carry the right run identity.
   const sim = await ports.registerSim({ playerId, simId }, { simName, userId: tenant.userId })
 
+  // ─── NOT RUNNING: leave absolutely no trace ───────────────────────────────
+  // ABOVE `setRunIdentity` and `begin()`, so a Sim that is not running writes NOTHING — no run,
+  // no session, no event, no decision. It is the one gate that is not recorded, and deliberately.
+  //
+  // Gated outcomes are otherwise first-class (D3) precisely so a run's history explains itself.
+  // But a Sim that is stopped or was never configured is not IN a run: the human is playing it by
+  // hand, exactly as they would with the mod absent. Recording those events would fill the record
+  // with rows describing a person nobody is studying — and the mod cannot help sending them,
+  // because it has no idea which Sims are enabled. The server is the only place that knows, so it
+  // is the only place that can decide, and the cheapest correct thing it can do is drop them.
+  //
+  // The mod still POSTs; that is a bounded local request that is refused before any work. Teaching
+  // it the enabled set would mean caching server state in the game and going stale.
+  if (sim.status !== 'enabled') {
+    return {
+      status: 200,
+      provider: 'drive',
+      body: {
+        request_id: eventId,
+        reply: '',
+        provider: 'drive',
+        tool_calls: [],
+        decision: sim.status === 'paused' ? 'disabled' : 'unconfigured',
+      },
+    }
+  }
+
   // C6 — the run is (sim, model, config digest). The model is a PER-SIM setting, so it has to
   // come from this Sim's config; a process-wide default would collapse every Sim onto one run
   // and average two models being compared into a single bucket.
@@ -568,19 +610,6 @@ async function gatedDecide(
   // D1 — ownership is settled and the identity is known, so from here every gate outcome is
   // recorded against this event.
   trace.begin({ dedupeKey, routine: isRoutine(event.type) })
-
-  // F2 — default-safe. A Sim auto-registers `unconfigured` and must not act until a human picks a
-  // model and presses start. A new Sim appearing in a household must never silently spend a token,
-  // so this gate sits above every path that could.
-  //
-  // `unconfigured`/`ready` and `stopped` are different facts and get different outcomes: one is a
-  // Sim nobody has set up, the other is a Sim a human deliberately switched off. Collapsing them
-  // would make "the feature was never configured" and "the operator killed it" the same row.
-  if (sim.status !== 'running') {
-    return sim.status === 'stopped'
-      ? respond(trace, eventId, 'disabled', 'disabled')
-      : respond(trace, eventId, 'unconfigured', 'unconfigured')
-  }
 
   const config = resolveConfig(sim, deps.config ?? {})
 
@@ -619,6 +648,31 @@ async function gatedDecide(
   }
 
   const ctx: DecideCtx = { event, scope, sim, config, trace, deps }
+
+  /**
+   * Once a week of its own life, the Sim thinks about itself instead of acting.
+   *
+   * BELOW every gate above, deliberately: a reflection costs a model call, so it must not happen
+   * for a Sim that is paused, off-lot, fast-forwarded, throttled or duplicated. Placing it here
+   * means it inherits all of that for free rather than restating any of it.
+   *
+   * Heartbeat only. It is the one event guaranteed to arrive for every enabled Sim on a fixed
+   * cadence, it is already the designated liveness backstop, and every other event skips this
+   * check on a single string comparison.
+   */
+  if (event.type === 'heartbeat') {
+    const week = simWeekOf(event)
+    if (week !== null) {
+      if (sim.soulWeek === null) {
+        // First sight: mark the clock, do NOT reflect. A soul written about a life that has not
+        // happened yet is the model inventing a person rather than describing one.
+        await ports.seedSoulWeek(scope, week)
+      } else if (week > sim.soulWeek && await ports.claimSoulWeek(scope, week)) {
+        return reflect(ctx)
+      }
+    }
+  }
+
   return isRoutine(event.type) ? driveDecide(ctx) : llmDecide(ctx)
 }
 
@@ -784,8 +838,7 @@ async function llmDecide(ctx: DecideCtx): Promise<DecideResult> {
       simContext: event.sim_context,
       event,
       actionMenu: menuText,
-      profile: sim.profile ?? '',
-      goalsRoutine: [sim.goals ?? '', sim.routine ?? ''].filter(Boolean).join('\n\n'),
+      soul: sim.soul ?? '',
       recentJournal: formatRecentLife(recent),
     })
     messages = [{ role: 'user', content: '(react to the event above)' }]
@@ -833,14 +886,13 @@ async function llmDecide(ctx: DecideCtx): Promise<DecideResult> {
   // it exists to observe. Nothing that only feeds the record may sit inside that catch.
   // Spread, not passed directly: `CallMetaLike` is intentionally open-ended so it accepts any
   // adapter's metadata, and an `interface` has no implicit index signature to match it.
+  // Only what the model PRODUCED. The prompt it was shown is not recorded — it is a pure
+  // function of the sim_context, action space and event already in the record, so it is rebuilt
+  // rather than stored.
+  //
+  // D6: a tool-call reply has no `.text`, so recording `.text` alone stores null exactly when
+  // the model chose to act — the most interesting output there is. Serialise the whole reply.
   trace.llmCall({ ...reply.meta }, {
-    promptLayers: [
-      { kind: 'system', text: system },
-      { kind: 'action_menu', text: menuText },
-    ],
-    messages: safeJson(messages),
-    // D6: a tool-call reply has no `.text`, so recording `.text` alone stores null exactly when
-    // the model chose to act — the most interesting output there is. Serialise the whole reply.
     responseText: safeJson({ text: reply.text, tool_calls: reply.toolCalls }),
   })
 
@@ -956,3 +1008,190 @@ async function llmDecide(ctx: DecideCtx): Promise<DecideResult> {
 
 /** Short, human-scannable id for a locally-minted tool call. Never joined on — see C5. */
 const shortId = (): string => randomUUID().replace(/-/g, '').slice(0, 8)
+
+
+/* ─── reflection ───────────────────────────────────────────────────────────── */
+
+/**
+ * 1 sim day = 2,160,000 ticks (verified against decompiled EA source), so a sim week is 7×that.
+ *
+ * Derived from `abs_ticks`, which the mod already sends and the save-reload guard already reads —
+ * no new wire field, so no mod redeploy and no second code path.
+ *
+ * A clock-speed mod (MCCC, IceM) rescales the tick rate, which shifts how OFTEN a Sim reflects.
+ * It cannot affect exactly-once or the content: the week number still only ever increases, and
+ * `claimSoulWeek` is what guarantees the rest.
+ */
+const TICKS_PER_SIM_WEEK = 2_160_000 * 7
+
+
+// A safety valve, not the 24-slot window. The reflection reads a whole week of events; this only
+// bounds the pathological case (a Sim left running at speed for many idle weeks) so one reflection
+// cannot pull an unbounded number of rows into a prompt. A normal week is well under this.
+const REFLECTION_WINDOW = 400
+
+interface Ambition {
+  aspiration: string
+  label: string
+  category: string | null
+}
+
+/**
+ * The ambitions the mod read out of the game (`sim_context.aspiration_options`), defensively.
+ * READ-ONLY input; malformed entries are skipped rather than trusted.
+ */
+function ambitionsFromContext(simContext: unknown): Ambition[] {
+  const ctx = asRecord(simContext)
+  const raw = ctx === null ? null : ctx['aspiration_options']
+  if (!Array.isArray(raw)) return []
+  const out: Ambition[] = []
+  for (const item of raw) {
+    const r = asRecord(item)
+    if (r === null) continue
+    const aspiration = asString(r['aspiration'])
+    const label = asString(r['label'])
+    if (aspiration === null || label === null) continue
+    out.push({ aspiration, label, category: asString(r['category']) })
+  }
+  return out
+}
+
+/** The tool the reflection offers so a Sim can commit to ONE new life goal — a game write the mod
+ *  performs. The enum pins it to a currently-valid option, so the model cannot name a made-up one. */
+function buildSetAspirationTool(options: readonly Ambition[]) {
+  return {
+    name: 'set_aspiration',
+    description:
+      'Set your heart on ONE new thing to work towards, from the list. Only call this if you are '
+      + 'ready to commit. Most of the time you will not call it at all.',
+    parameters: {
+      type: 'object',
+      properties: {
+        aspiration: {
+          type: 'string',
+          enum: options.map((o) => o.aspiration),
+          description: options.map((o) => `${o.aspiration} = ${o.label}`).join('; '),
+        },
+      },
+      required: ['aspiration'],
+    },
+  } as const
+}
+
+/**
+ * At most ONE valid set_aspiration call, as a wire tool call to forward to the mod.
+ *
+ * Validity is checked BEFORE the cap, so a model that emits one bad call and one good call keeps
+ * the good one — the same discipline as `safeActCalls` on the action path.
+ */
+function safeSetAspiration(
+  toolCalls: readonly { name?: string; args?: Record<string, unknown> }[] | null | undefined,
+  valid: ReadonlySet<string>,
+): WireToolCall[] {
+  const picks = (toolCalls ?? []).filter(
+    (tc) => tc.name === 'set_aspiration' && valid.has(String(tc.args?.['aspiration'] ?? '')),
+  )
+  const first = picks[0]
+  if (first === undefined) return []
+  return [{ id: shortId(), name: 'set_aspiration', args: { aspiration: String(first.args?.['aspiration']) } }]
+}
+
+function simWeekOf(event: GameEvent): number | null {
+  const ticks = asInt((event.game_time as Record<string, unknown>)['abs_ticks'])
+  if (ticks === null || ticks < 0) return null
+  return Math.floor(ticks / TICKS_PER_SIM_WEEK)
+}
+
+/**
+ * The Sim amends its own understanding of itself.
+ *
+ * The week is ALREADY CLAIMED by the time this runs, so a failure here costs the Sim that week's
+ * reflection rather than allowing a retry loop that pays for the same week repeatedly.
+ */
+async function reflect(ctx: DecideCtx): Promise<DecideResult> {
+  const { event, scope, sim, config, trace, deps } = ctx
+  const { ports } = deps
+  const eventId = event.event_id
+
+  const apiKey = await ports.providerCredential(deps.tenant, credentialKeyFor(sim.provider, config.credentialKey))
+  if (apiKey === null || sim.model === null) {
+    // The week is already claimed, so this Sim simply misses it. Better than a retry loop that
+    // re-claims and re-pays every heartbeat for a configuration problem the server cannot fix.
+    trace.noteError('reflect: no credential or model')
+    return respond(trace, eventId, 'noop', 'reflect', { reason: 'not configured' })
+  }
+
+  // The reflection reads the WHOLE WEEK, not the 24-slot window an ordinary turn gets.
+  //
+  // The soul is NOT memory — the event stream is. The soul is what the Sim has concluded about
+  // itself, and the reflection is where it looks back over everything it lived SINCE it last
+  // reflected and decides whether any of it changes who it is. Without the full week it was
+  // blindfolded: called with only its own prior soul text, it could paraphrase itself and
+  // consolidate nothing. The lower bound is the start of the last week it reflected on
+  // (`sim.soulWeek`, still the OLD value here — it is claimed in the trigger, but `sim` was read
+  // before that), so a Sim that skipped idle weeks reflects on every event it has not yet seen.
+  const nowTicks = asInt(event.game_time['abs_ticks'])
+  const sinceTicks = sim.soulWeek === null ? null : sim.soulWeek * TICKS_PER_SIM_WEEK
+  const recent = await ports.recentLife(
+    { playerId: scope[0], simId: scope[1] },
+    { upToAbsTicks: nowTicks, sinceAbsTicks: sinceTicks, limit: REFLECTION_WINDOW },
+  )
+  const system = buildSystemPrompt({
+    simContext: event.sim_context,
+    soul: '',
+    recentJournal: formatRecentLife(recent),
+  })
+
+  // The ambitions the mod read out of the game, minus the one the Sim already pursues — you cannot
+  // "take on" the goal you are already living. Offered as a TOOL: if the model chooses one, the
+  // reflection returns that tool call, the mod executes it as a game write (set_aspiration), and
+  // the game then tracks it natively. There is no goal table on our side.
+  const active = ((): string | null => {
+    const ctx = asRecord(event.sim_context)
+    const a = ctx === null ? null : asRecord(ctx['aspiration'])
+    return a === null ? null : asString(a['name'])
+  })()
+  const options = ambitionsFromContext(event.sim_context).filter((a) => a.label !== active)
+  const tools = options.length > 0 ? [buildSetAspirationTool(options)] : undefined
+
+  let reply: Awaited<ReturnType<typeof ports.generate>>
+  try {
+    // Counted BEFORE the call, exactly as the action path does: a reflection that times out still
+    // cost the provider something and must count against the per-hour cap.
+    await ports.noteLlmCall(scope, { requestId: eventId, trigger: 'reflect' })
+    reply = await ports.generate(
+      {
+        provider: sim.provider ?? 'openrouter',
+        model: sim.model,
+        apiKey,
+        ...(config.baseUrl === null ? {} : { baseUrl: config.baseUrl }),
+      },
+      {
+        system,
+        messages: [{ role: 'user', content: reflectionPrompt(sim.soul ?? '', tools !== undefined) }],
+        maxTokens: config.maxTokens,
+        ...(tools === undefined ? {} : { tools }),
+      },
+    )
+    trace.llmCall({ ...reply.meta }, {
+      responseText: safeJson({ text: reply.text, tool_calls: reply.toolCalls }),
+    })
+  } catch (e) {
+    trace.llmCall(null, { outcome: 'provider_error', error: brief(e) })
+    return respond(trace, eventId, 'noop', 'reflect', { usedLlm: true, error: brief(e) })
+  }
+
+  // Did the model choose an ambition? A set_aspiration tool call is forwarded to the mod VERBATIM;
+  // the mod performs the one sanctioned game write and reports the result. Nothing is stored here.
+  const chosen = safeSetAspiration(reply.toolCalls, new Set(options.map((o) => o.aspiration)))
+  const soul = capSoul(reply.text ?? '')
+
+  if (soul !== '') await ports.writeSoul(scope, soul)
+
+  const picked = chosen.length > 0 ? String(chosen[0]?.args['aspiration'] ?? '') : ''
+  return respond(trace, eventId, 'noop', 'reflect', {
+    usedLlm: true,
+    toolCalls: chosen,
+    reason: (picked === '' ? '' : `[→${picked}] `) + (soul === '' ? 'nothing to add' : (soul.split('\n')[0]?.slice(0, 180) ?? '')),
+  })
+}

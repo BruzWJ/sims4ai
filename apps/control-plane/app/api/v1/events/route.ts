@@ -16,7 +16,7 @@
 import { db } from '../../../../../../packages/db/index'
 import { resolveTenant } from '../../../../lib/auth'
 import { decideEvent, defaultPorts, type DecidePorts } from '../../../../lib/decide'
-import { getRecorder, recordPrompts, traceIndex } from '../../../../lib/runtime'
+import { getRecorder, traceIndex } from '../../../../lib/runtime'
 
 /** Reads the request body and writes to the database on every call; nothing here is static. */
 export const dynamic = 'force-dynamic'
@@ -81,7 +81,6 @@ export async function POST(req: Request): Promise<Response> {
     recorder: recorderInstance,
     traceIndex,
     tenant,
-    recordPrompts,
   })
 
   // The mod reads this header to show which provider answered without parsing the body.

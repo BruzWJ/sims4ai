@@ -13,7 +13,7 @@
 import { db } from '../../../../../../packages/db/index'
 import { resolveTenant } from '../../../../lib/auth'
 import { decideEvent, defaultPorts, type DecidePorts } from '../../../../lib/decide'
-import { getRecorder, recordPrompts, traceIndex } from '../../../../lib/runtime'
+import { getRecorder, traceIndex } from '../../../../lib/runtime'
 
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
@@ -78,7 +78,6 @@ export async function POST(req: Request): Promise<Response> {
     recorder: getRecorder(),
     traceIndex,
     tenant,
-    recordPrompts,
   })
 
   return Response.json(result.body, { status: result.status ?? 200 })

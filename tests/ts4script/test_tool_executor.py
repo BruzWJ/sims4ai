@@ -297,3 +297,59 @@ def test_actions_are_pushed_as_user_directed_not_as_autonomy(monkeypatch):
     assert captured['priority'] == 3
     # NEXT, not LAST — start what was just decided, not whatever the engine queued meanwhile.
     assert captured['insert'] == ic.QueueInsertStrategy.NEXT
+
+
+# ── set_aspiration: the one sanctioned game write ───────────────────────────
+
+def _stub_aspiration_manager(monkeypatch, tracks):
+    """Stub services.get_instance_manager for ASPIRATION_TRACK, returning `tracks` (name -> track)."""
+    services = sys.modules["services"]
+    class _Mgr:
+        types = {i: t for i, t in enumerate(tracks)}  # noqa: RUF012
+    services.get_instance_manager = staticmethod(lambda _t: _Mgr())
+    res = types.ModuleType("sims4.resources")
+    res.Types = types.SimpleNamespace(ASPIRATION_TRACK=1)
+    sims4 = sys.modules.get("sims4") or types.ModuleType("sims4")
+    sims4.resources = res
+    monkeypatch.setitem(sys.modules, "sims4", sims4)
+    monkeypatch.setitem(sys.modules, "sims4.resources", res)
+
+
+def test_set_aspiration_writes_primary_aspiration(monkeypatch):
+    _stub_game(monkeypatch, objects=[])
+    _aa, te, _gt = _fresh_modules()
+    track = type("AspirationTrack_Author", (), {"is_valid_for_sim": staticmethod(lambda _s: True)})
+    _stub_aspiration_manager(monkeypatch, [track])
+
+    class SI:
+        primary_aspiration = None
+    si = SI()
+    out = te.execute("set_aspiration", {"aspiration": "AspirationTrack_Author"}, sim_info=si)
+    assert out["status"] == "acted"
+    assert si.primary_aspiration is track   # THE write happened, to the verified attribute
+
+
+def test_set_aspiration_refuses_a_track_invalid_for_this_sim(monkeypatch):
+    _stub_game(monkeypatch, objects=[])
+    _aa, te, _gt = _fresh_modules()
+    track = type("AspirationTrack_Adult", (), {"is_valid_for_sim": staticmethod(lambda _s: False)})
+    _stub_aspiration_manager(monkeypatch, [track])
+
+    class SI:
+        primary_aspiration = None
+    si = SI()
+    out = te.execute("set_aspiration", {"aspiration": "AspirationTrack_Adult"}, sim_info=si)
+    assert out["status"] == "failed"
+    assert si.primary_aspiration is None    # no write on refusal
+
+
+def test_set_aspiration_unknown_id_fails_without_writing(monkeypatch):
+    _stub_game(monkeypatch, objects=[])
+    _aa, te, _gt = _fresh_modules()
+    _stub_aspiration_manager(monkeypatch, [])
+    class SI:
+        primary_aspiration = "unchanged"
+    si = SI()
+    out = te.execute("set_aspiration", {"aspiration": "Nope"}, sim_info=si)
+    assert out["status"] == "failed"
+    assert si.primary_aspiration == "unchanged"

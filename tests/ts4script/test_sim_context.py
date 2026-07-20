@@ -182,3 +182,111 @@ def test_household_identity_degrades_to_none_rather_than_raising(fake_sims4, mon
     monkeypatch.setattr(sc, "services", None)
 
     assert sc.household_identity() == (None, None)
+
+
+# ── Restored: the metaclass-name fix, preferences, aspiration options + progress ──
+# These pin engine-API fixes made this session. They were lost to an accidental `git checkout` of
+# this test file; re-added because they are the falsifiable proof the fixes work.
+
+def test_tuning_name_reads_a_class_by_its_own_name_not_its_metaclass(fake_sims4):
+    assert fake_sims4 is None
+    import ai_sim_mod.sim_context as sc
+    importlib.reload(sc)
+    trait = type("trait_Cheerful", (), {})
+    assert trait.__class__.__name__ != "trait_Cheerful"     # the metaclass trap
+    assert sc._tuning_name(trait) == "trait_Cheerful"       # reads the real name
+    assert sc._tuning_name(trait()) == "trait_Cheerful"     # instance falls back correctly
+
+
+def test_traits_render_their_names_not_the_metaclass(fake_sims4):
+    assert fake_sims4 is None
+    import ai_sim_mod.sim_context as sc
+    importlib.reload(sc)
+    tracker = type("T", (), {"equipped_traits": [type("trait_Cheerful", (), {}), type("trait_Bookworm", (), {})]})
+    sim = type("S", (), {"trait_tracker": tracker()})
+    assert sc._get_traits(sim()) == ["Cheerful", "Bookworm"]
+
+
+def test_preferences_come_from_the_trait_tracker(fake_sims4):
+    assert fake_sims4 is None
+    import ai_sim_mod.sim_context as sc
+    importlib.reload(sc)
+    tracker = type("T", (), {
+        "likes": [type("trait_Likes_Music_Pop", (), {})],
+        "dislikes": [type("trait_Dislikes_Fitness", (), {})],
+    })
+    sim = type("S", (), {"trait_tracker": tracker()})
+    prefs = sc._get_preferences(sim())
+    assert prefs["likes"] == ["Likes Music Pop"]
+    assert prefs["dislikes"] == ["Dislikes Fitness"]
+    assert sc._get_preferences(type("S", (), {"trait_tracker": None})()) == {"likes": [], "dislikes": []}
+
+
+def test_aspiration_options_only_valid_per_sim_tracks(fake_sims4):
+    assert fake_sims4 is None
+    import ai_sim_mod.sim_context as sc
+    importlib.reload(sc)
+
+    def track(name, valid=True, hidden=False, available=True, category=None):
+        return type(name, (), {
+            "is_valid_for_sim": staticmethod(lambda _s, v=valid: v),
+            "is_available": staticmethod(lambda a=available: a),
+            "is_hidden_unlockable": hidden,
+            "category": category,
+        })
+
+    cat = types.SimpleNamespace(__name__="Creativity")
+    tracks = [
+        track("AspirationTrack_BestsellingAuthor", category=cat),
+        track("AspirationTrack_ToddlerOnly", valid=False),
+        track("AspirationTrack_Locked", hidden=True),
+    ]
+    _set_asp(tracks)
+    opts = sc._get_aspiration_options(object())
+    assert [o["label"] for o in opts] == ["Bestselling Author"]
+    assert opts[0]["category"] == "Creativity"
+
+
+def _set_asp(tracks):
+    sys.modules["services"].get_instance_manager = lambda _t: type("M", (), {"types": dict(enumerate(tracks))})()
+    sys.modules["sims4.resources"].Types = types.SimpleNamespace(ASPIRATION_TRACK=1)
+    sys.modules["sims4"].resources = sys.modules["sims4.resources"]
+
+
+class _AspTracker:
+    def __init__(self, completed, objectives, done):
+        self._c, self._o, self._d = set(completed), objectives, set(done)
+    def milestone_completed(self, m):
+        return m in self._c
+    def get_objectives(self, m):
+        return self._o.get(m, [])
+    def objective_completed(self, o):
+        return o in self._d
+
+
+def test_aspiration_reports_progress_and_completion(fake_sims4):
+    assert fake_sims4 is None
+    import ai_sim_mod.sim_context as sc
+    importlib.reload(sc)
+    m1 = type("Aspiration_Author_Writer", (), {})
+    m2 = type("Aspiration_Author_Bestselling", (), {})
+    track = type("AspirationTrack_BestsellingAuthor", (), {"aspirations": {1: m1, 2: m2}})
+    tracker = _AspTracker(completed=[m1], objectives={m2: ["a", "b", "c", "d"]}, done=["a"])
+    tracker.active_track = track
+    sim = type("S", (), {"aspiration_tracker": tracker})
+    a = sc._get_aspiration(sim())
+    assert a["name"] == "Bestselling Author"
+    assert a["milestone"] == "Author Bestselling"
+    assert a["progress"] == 0.25
+    assert a["complete"] is False
+
+
+def test_aspiration_omits_progress_rather_than_fabricating(fake_sims4):
+    assert fake_sims4 is None
+    import ai_sim_mod.sim_context as sc
+    importlib.reload(sc)
+    m1 = type("Aspiration_Author_Writer", (), {})
+    track = type("AspirationTrack_BestsellingAuthor", (), {"aspirations": {1: m1}})
+    tracker = _AspTracker(completed=[], objectives={m1: []}, done=[])
+    tracker.active_track = track
+    assert sc._get_aspiration(type("S", (), {"aspiration_tracker": tracker})())["progress"] is None

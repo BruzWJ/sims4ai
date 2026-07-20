@@ -5,7 +5,7 @@
  * (or another machine) from the browser, and "is this Sim actually running" is the first thing a
  * player asks. Scoped by ?player_id=&sim_id=.
  *
- * Field names match what the mod reads (main.py): chain[].name/.healthy/.last_error, mode,
+ * Field names match what the mod reads (main.py): chain[].name/.healthy/.last_error,
  * autonomy, memory_provider, live.enabled, live.scope.*. Changing them silently breaks the
  * in-game readout, since the mod ships compiled inside the player's install.
  */
@@ -35,7 +35,9 @@ export async function GET(req: Request): Promise<Response> {
     // The provider chain is per-Sim now, so a global health list would be a lie. Reported per
     // scope below instead.
     chain: [],
-    mode: 'autonomous',
+    // No `mode`. There was exactly one — 'autonomous' — hardcoded here and echoed by the mod, so
+    // it was a constant pretending to be configuration. A Sim is either enabled or it is not, and
+    // that is `status`.
     autonomy: 'live',
     memory_provider: 'none',
     live: { enabled: false } as Record<string, unknown>,
@@ -68,7 +70,7 @@ export async function GET(req: Request): Promise<Response> {
       : [{ name: sim.provider ?? 'openrouter', healthy: true, last_error: null }]
     body['live'] = {
       // The single fact a player most wants: is this Sim actually acting?
-      enabled: sim.status === 'running',
+      enabled: sim.status === 'enabled',
       status: sim.status,
       model: sim.model,
       max_llm_calls_per_hour: sim.maxLlmCallsPerHour,

@@ -62,7 +62,6 @@ export interface DecisionTraceOptions {
    * strips the replay inputs (D7) — the shape of the decision survives, the ability to re-pose it
    * to another model does not.
    */
-  recordPrompts?: boolean | undefined
   onError?: ((message: string, error: unknown) => void) | undefined
 }
 
@@ -78,7 +77,6 @@ export class DecisionTrace {
 
   private readonly recorder: Recorder
   private readonly body: TraceBody
-  private readonly recordPrompts: boolean
   private readonly onError: (message: string, error: unknown) => void
   private readonly t0 = performance.now()
 
@@ -86,7 +84,6 @@ export class DecisionTrace {
   private offered = 0
   private blocked = 0
   private ranked = 0
-  private menuBlob: TextBlob | null = null
   private pendingError: string | null = null
   private decided = false
 
@@ -96,7 +93,6 @@ export class DecisionTrace {
     this.recorder = recorder
     this.enabled = recorder.enabled === true
     this.body = asRecord(body) ?? {}
-    this.recordPrompts = options.recordPrompts ?? true
     this.runId = options.runId ?? null
     this.sessionId = options.sessionId ?? null
     this.onError =
@@ -147,9 +143,7 @@ export class DecisionTrace {
           payload: asRecord(pick(this.body, 'payload')) ?? {},
           // D7: the action space verbatim. Without it a recorded decision cannot be re-posed to
           // another model, because the set of things the Sim could even do is gone.
-          actions: this.recordPrompts
-            ? jsonBlobOf(pick(this.body, 'available_actions', 'availableActions') ?? [], 'available_actions')
-            : null,
+          actions: jsonBlobOf(pick(this.body, 'available_actions', 'availableActions') ?? [], 'available_actions'),
         }),
       )
       this.emitObservation()
@@ -186,7 +180,7 @@ export class DecisionTrace {
         location: asString(pick(world, 'location', 'lot')),
         money: asFloat(pick(world, 'household_funds', 'householdFunds', 'money')),
         sheet: jsonBlobOf(sheet, 'sheet'),
-        context: this.recordPrompts ? jsonBlobOf(ctx, 'sim_context') : null,
+        context: jsonBlobOf(ctx, 'sim_context'),
       }),
     )
   }
@@ -214,9 +208,6 @@ export class DecisionTrace {
       this.offered = options.offered
       this.blocked = options.blocked
       if (options.ranked !== undefined) this.ranked = options.ranked
-      if (options.text != null && options.text !== '' && this.recordPrompts) {
-        this.menuBlob = blobOf(options.text, 'action_menu')
-      }
     })
   }
 
@@ -278,7 +269,6 @@ export class DecisionTrace {
           actionsOffered: this.offered,
           actionsBlocked: this.blocked,
           actionsRanked: this.ranked,
-          actionMenu: this.menuBlob,
           error: options.error ?? this.pendingError,
         }),
       )
@@ -303,37 +293,19 @@ export class DecisionTrace {
     options: {
       outcome?: string | undefined
       error?: string | null | undefined
-      promptLayers?: readonly { kind: string; text: string | null | undefined }[] | undefined
       memories?: unknown
-      messages?: string | null | undefined
       responseText?: string | null | undefined
     } = {},
   ): void {
     this.safely('llmCall', () => {
       if (!this.enabled) return
-      const layers: TextBlob[] = []
-      if (this.recordPrompts) {
-        for (const layer of options.promptLayers ?? []) {
-          const blob = blobOf(layer.text, layer.kind)
-          if (blob !== null) layers.push(blob)
-        }
-        // Recalled memories are part of the model's input, so replaying this decision against a
-        // different model without them would not be the same decision (D7). Kept as their own
-        // layer rather than folded into the prompt so they stay queryable.
-        if (options.memories !== undefined && options.memories !== null) {
-          const blob = jsonBlobOf(memoryTexts(options.memories), 'memories')
-          if (blob !== null) layers.push(blob)
-        }
-      }
       this.emit(
         llmCallRecordFromMeta(meta, {
           ...this.common(),
           decisionUid: this.decisionUid,
           outcome: options.outcome ?? 'ok',
           error: options.error ?? null,
-          promptLayers: layers,
-          messages: this.recordPrompts ? blobOf(options.messages, 'messages') : null,
-          responseText: this.recordPrompts ? blobOf(options.responseText, 'response') : null,
+          responseText: blobOf(options.responseText, 'response'),
         }),
       )
     })
@@ -520,7 +492,6 @@ export class TraceIndex {
 }
 
 export interface DeferredOptions {
-  recordPrompts?: boolean | undefined
   onError?: ((message: string, error: unknown) => void) | undefined
 }
 
@@ -550,7 +521,6 @@ export function recordLlmCallFor(
   requestId: string,
   meta: CallMetaLike | null | undefined,
   options: DeferredOptions & {
-    system?: string | null | undefined
     responseText?: string | null | undefined
     outcome?: string | undefined
     error?: string | null | undefined
@@ -560,19 +530,12 @@ export function recordLlmCallFor(
   try {
     const ctx = index.get(requestId)
     if (ctx === null) return
-    const recordPrompts = options.recordPrompts ?? true
-    const layers: TextBlob[] = []
-    if (recordPrompts) {
-      const systemBlob = blobOf(options.system, 'system')
-      if (systemBlob !== null) layers.push(systemBlob)
-    }
     recorder.emit(
       llmCallRecordFromMeta(meta, {
         decisionUid: ctx.decisionUid,
         outcome: options.outcome ?? 'ok',
         error: options.error ?? null,
-        promptLayers: layers,
-        responseText: recordPrompts ? blobOf(options.responseText, 'response') : null,
+        responseText: blobOf(options.responseText, 'response'),
         playerId: ctx.playerId,
         simId: ctx.simId,
         runId: ctx.runId,
@@ -739,16 +702,3 @@ function lowercasedNeeds(raw: unknown): Record<string, number> {
   return out
 }
 
-/**
- * Memory providers return their own shapes (strings, dicts, or objects with `.text`). Normalise
- * to plain strings so the record does not depend on which provider was configured.
- */
-function memoryTexts(memories: unknown): string[] {
-  if (!Array.isArray(memories)) return []
-  return memories.map((m) => {
-    if (typeof m === 'string') return m
-    const rec = asRecord(m)
-    if (rec !== null) return asString(pick(rec, 'text', 'memory')) ?? JSON.stringify(rec)
-    return asString(m) ?? ''
-  })
-}

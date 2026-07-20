@@ -256,7 +256,6 @@ export interface ResumeDeps {
   recorder: Recorder
   /** The SHARED index from lib/runtime.ts. A private one orphans every resumed call (A4/E3). */
   traceIndex: TraceIndex
-  recordPrompts?: boolean | undefined
   maxHops?: number | undefined
 }
 
@@ -397,7 +396,6 @@ async function runResume(
     recordLlmCallFor(recorder, traceIndex, requestId, null, {
       outcome: 'provider_error',
       error: brief(e),
-      recordPrompts: deps.recordPrompts ?? true,
     })
     await release(deps, scope, requestId)
     return ended()
@@ -409,11 +407,9 @@ async function runResume(
   // Outside the try above, on purpose (B1): nothing that only feeds the record may sit where a
   // provider-failure handler can catch it and rewrite the turn.
   recordLlmCallFor(recorder, traceIndex, requestId, { ...reply.meta }, {
-    system: state.system,
     // D6: a tool-call reply has no `.text`, so recording `.text` alone stores null exactly when
     // the model chose to act again — the most interesting output there is.
     responseText: safeJson({ text: reply.text, tool_calls: reply.toolCalls }),
-    recordPrompts: deps.recordPrompts ?? true,
   })
 
   // F1, layer two, on the resumed reply. A resumed model names ids it was never offered just as

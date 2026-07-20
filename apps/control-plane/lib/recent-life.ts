@@ -66,10 +66,11 @@ export interface LifeEntry {
 export async function loadRecentLife(
   db: Db,
   scope: { playerId: string; simId: string },
-  opts: { limit?: number; upToAbsTicks?: number | null } = {},
+  opts: { limit?: number; upToAbsTicks?: number | null; sinceAbsTicks?: number | null } = {},
 ): Promise<LifeEntry[]> {
   const limit = opts.limit ?? WINDOW
   const upTo = opts.upToAbsTicks ?? null
+  const since = opts.sinceAbsTicks ?? null
 
   // The outcome comes from a LATERAL taking the LATEST tool_call row, not a plain join: a dispatch
   // and its result are two rows carrying the same tool_call_id, so a plain join would double every
@@ -87,6 +88,10 @@ export async function loadRecentLife(
       AND s.sim_id = ${scope.simId}
       AND (d.action_label IS NOT NULL OR d.reason IS NOT NULL)
       AND (${upTo}::bigint IS NULL OR d.abs_ticks IS NULL OR d.abs_ticks <= ${upTo}::bigint)
+      -- Lower bound for the weekly reflection: everything SINCE the Sim last reflected, not just
+      -- the 24 most recent. The reflection consolidates a whole week; the ordinary turn shows the
+      -- last 24. Same query, two windows.
+      AND (${since}::bigint IS NULL OR d.abs_ticks IS NULL OR d.abs_ticks >= ${since}::bigint)
     ORDER BY d.ts DESC
     LIMIT ${limit}`)
 

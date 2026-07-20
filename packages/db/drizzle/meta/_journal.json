@@ -22,6 +22,41 @@
       "when": 1784511845231,
       "tag": "0002_crazy_onslaught",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1784526734229,
+      "tag": "0003_tranquil_the_hand",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1784568480166,
+      "tag": "0004_shallow_baron_strucker",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1784576342767,
+      "tag": "0005_tranquil_millenium_guard",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1784577368904,
+      "tag": "0006_soft_thunderbird",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1784582791307,
+      "tag": "0007_productive_marauders",
+      "breakpoints": true
     }
   ]
 }

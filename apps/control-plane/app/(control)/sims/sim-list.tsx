@@ -69,10 +69,8 @@ export interface SimRow {
   budgetUsd: string | null
   maxLlmCallsPerHour: number | null
   minResponseIntervalS: number | null
-  /** The soul. NULL means "this prompt layer does not exist", not "empty" — see ConfigDialog. */
-  profile: string | null
-  goals: string | null
-  routine: string | null
+  /** The agent-written soul. NULL means the Sim has not written about itself yet. */
+  soul: string | null
   lastSeenIso: string | null
 }
 
@@ -234,20 +232,17 @@ const STATUS: Record<
     explain: 'No model chosen. This Sim will not act — configure it, then start it.',
     variant: 'destructive',
   },
-  ready: {
-    label: 'ready',
-    explain: 'Configured but not started. It will not act until you press Start.',
+  paused: {
+    label: 'paused',
+    explain:
+      'Set up, but nobody is living it. Play this Sim yourself exactly as you would with the mod ' +
+      'absent — nothing is sent, nothing is recorded.',
     variant: 'secondary',
   },
-  running: {
-    label: 'running',
-    explain: 'Acting on game events, and spending against its budget.',
+  enabled: {
+    label: 'enabled',
+    explain: 'Living its own life, and spending against its budget.',
     variant: 'default',
-  },
-  stopped: {
-    label: 'stopped',
-    explain: 'Stopped by you. Events still arrive and are recorded, but it will not act.',
-    variant: 'outline',
   },
 }
 
@@ -260,7 +255,7 @@ function StatusBadge({ status }: { status: SimStatus }) {
           variant={meta.variant}
           className={status === 'unconfigured' ? 'border-dashed border-destructive/50' : undefined}
         >
-          {status === 'running' && (
+          {status === 'enabled' && (
             <span className="size-1.5 rounded-full bg-current" aria-hidden />
           )}
           {meta.label}
@@ -287,7 +282,7 @@ function RowActions({
   onBusy: (key: string | null) => void
 }) {
   const router = useRouter()
-  const running = sim.status === 'running'
+  const running = sim.status === 'enabled'
   const playable = isPlayable(sim)
 
   async function control(action: 'start' | 'stop') {
@@ -350,18 +345,12 @@ interface Draft {
   model: string
   budget: string
   pace: string
-  profile: string
-  goals: string
-  routine: string
 }
 
 const draftOf = (sim: SimRow): Draft => ({
   model: sim.model ?? '',
   budget: sim.budgetUsd ?? '',
   pace: sim.minResponseIntervalS === null ? '' : String(sim.minResponseIntervalS),
-  profile: sim.profile ?? '',
-  goals: sim.goals ?? '',
-  routine: sim.routine ?? '',
 })
 
 /**
@@ -388,8 +377,7 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
 
   const changed = (key: keyof Draft) => draft[key] !== initial[key]
   const settingsDirty = changed('model') || changed('budget') || changed('pace')
-  const soulDirty = changed('profile') || changed('goals') || changed('routine')
-  const dirty = settingsDirty || soulDirty
+  const dirty = settingsDirty
 
   const budget = draft.budget.trim()
   const budgetValid = budget === '' || DECIMAL.test(budget)
@@ -418,9 +406,8 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
         // write and would put money through a float before it ever reached the database.
         budgetUsd: orNull(draft.budget),
         minResponseIntervalS: pace === '' ? null : Number(pace),
-        profile: orNull(draft.profile),
-        goals: orNull(draft.goals),
-        routine: orNull(draft.routine),
+        // No soul: it is the Sim's. The form shows it read-only; it cannot send it.
+        // them, and the route would refuse them anyway.
       })
       toast.success(`${label(sim)} saved`)
       router.refresh()
@@ -467,10 +454,7 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
                 Model &amp; Budget
                 {settingsDirty && <DirtyDot />}
               </TabsTrigger>
-              <TabsTrigger value="soul">
-                Soul
-                {soulDirty && <DirtyDot />}
-              </TabsTrigger>
+              <TabsTrigger value="soul">Soul</TabsTrigger>
             </TabsList>
 
             <TabsContent
@@ -558,55 +542,20 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
             >
               <p className="rounded-lg bg-muted/50 p-3 text-xs text-muted-foreground">
                 Who this Sim <span className="font-medium text-foreground">is</span>. Every word
-                below goes into the model&rsquo;s prompt on every turn. Its age, traits, career,
-                skills, relationships, mood and needs do not belong here — the game sends those live
-                with each event, and anything you type about them would only go stale. Leave a field
-                empty and its section is left out of the prompt entirely.
+                below is written by the Sim itself, not by you. You are reading who it has decided
+                it is and what it has decided it wants — a soul a researcher wrote would not be
+                evidence of anything the model did.
               </p>
 
               <SoulField
-                id="soul-profile"
-                title="Profile — who they are"
-                hint="Prose, not a form. Seeded from the game the first time this Sim was seen, and yours from then on: the game never writes over it. Appended to the CHARACTER SHEET block, underneath the live facts."
-                placeholder={
-                  'Bianca grew up two streets from here and never quite left. Warmer than she ' +
-                  'lets on, collects other people’s problems, cannot walk past a piano ' +
-                  'without sitting down at it. She moved in after her sister’s wedding and ' +
-                  'still has not unpacked the last two boxes.'
-                }
-                className="min-h-40"
-                value={draft.profile}
-                onChange={(next) => set('profile', next)}
+                id="soul-self"
+                title="Soul — who it has decided it is"
+                hint="The Sim rewrites this about once a week of its own life. It never restates the traits, likes or career the game supplies — those render live in the character sheet. This is what it has concluded about itself."
+                value={sim.soul ?? ''}
               />
 
-              <SoulField
-                id="soul-goals"
-                title="Goals — what they want out of a life"
-                hint="Direction, not a to-do list. This and Routine are joined into the GOALS & ROUTINE block, which is what the Sim steers by when it decides what to do next."
-                placeholder={
-                  'Get good enough at the piano to play in front of people without hating it. ' +
-                  'Stop letting Marcus talk her out of things. Work out whether she actually ' +
-                  'wants children or only assumes she should.'
-                }
-                className="min-h-28"
-                value={draft.goals}
-                onChange={(next) => set('goals', next)}
-              />
 
-              <SoulField
-                id="soul-routine"
-                title="Routine — their daily rhythm"
-                hint="When they get up, what an ordinary day looks like, what they never skip. Sits in the same GOALS & ROUTINE block, right after the goals."
-                placeholder={
-                  'Up late, coffee before anyone is allowed to speak to her. Practises in the ' +
-                  'afternoon when the house is empty. Cooks properly on Sundays and eats standing ' +
-                  'up the rest of the week. Never in bed before 1am.'
-                }
-                className="min-h-28"
-                value={draft.routine}
-                onChange={(next) => set('routine', next)}
-              />
-            </TabsContent>
+              </TabsContent>
           </Tabs>
 
           {error !== null && (
@@ -645,39 +594,48 @@ const DirtyDot = () => (
 )
 
 /** One of the three soul fields. Prose, so the box is sized for paragraphs and grows with them. */
+/**
+ * READ-ONLY. The soul belongs to the Sim.
+ *
+ * These were editable textareas, which made the researcher a co-author of the personality the
+ * experiment exists to observe — and a soul a human wrote is not evidence of anything a model did.
+ * The Sim writes its own; this window shows what it currently believes about itself.
+ *
+ * Empty is the honest state for a new Sim: it has not lived long enough to have concluded
+ * anything. The facts the GAME authored — traits, aspiration, likes, career — are never copied in
+ * here; they render live in the character sheet, so this cannot drift out of step with them.
+ */
 function SoulField({
   id,
   title,
   hint,
-  placeholder,
-  className,
   value,
-  onChange,
 }: {
   id: string
   title: string
   hint: string
-  placeholder: string
-  className: string
   value: string
-  onChange: (next: string) => void
 }) {
   return (
     <div className="flex flex-col gap-2">
       <Label htmlFor={id}>{title}</Label>
       <p className="text-xs text-muted-foreground">{hint}</p>
-      <Textarea
-        id={id}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        // The placeholder is an example rather than an instruction: "Describe the Sim" teaches
-        // nobody what register to write in, and this field only works if it is written in prose.
-        placeholder={placeholder}
-        className={className}
-      />
+      {value.trim() === '' ? (
+        <p
+          id={id}
+          className="rounded-lg border border-dashed p-3 text-xs text-muted-foreground italic"
+        >
+          Nothing yet — this Sim has not written anything about itself.
+        </p>
+      ) : (
+        <p id={id} className="rounded-lg border bg-muted/40 p-3 text-sm whitespace-pre-wrap">
+          {value}
+        </p>
+      )}
     </div>
   )
 }
+
 
 /* ─── plumbing ─────────────────────────────────────────────────────────────── */
 

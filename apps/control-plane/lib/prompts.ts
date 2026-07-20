@@ -19,7 +19,7 @@
  *   3. RIGHT NOW          — VOLATILE. Mood, needs, what you're doing, time, funds. Kept apart
  *                           from identity so "what changed since last turn" is obvious at a
  *                           glance instead of being diffed out of one flat blob.
- *   4. GOALS & ROUTINE    — direction.
+ *   4. GOALS    — direction.
  *   5. RECENT LIFE        — the last events the Sim carries. THE continuity layer, and the only
  *                           one: there is no separate memory. It is rebuilt from the record every
  *                           turn, never stored, so no model can forget to write it or buy more of
@@ -130,7 +130,6 @@ export function needTag(value: number): string {
 
 export const CHARACTER_SHEET_HEADER = '=== CHARACTER SHEET · who you are (stable) ==='
 export const LIVE_STATE_HEADER = '=== RIGHT NOW · live state (changes constantly) ==='
-export const GOALS_ROUTINE_HEADER = '=== GOALS & ROUTINE · your direction ==='
 export const RECENT_LIFE_HEADER = '=== RECENT LIFE · what you just did ==='
 export const EVENT_HEADER = '=== EVENT ==='
 
@@ -141,7 +140,7 @@ export const EVENT_HEADER = '=== EVENT ==='
  * human-authored `profile` (backstory + values). Stated once, up top, so the model is not
  * re-deriving its own identity out of live state on every single turn.
  */
-export function formatCharacterSheet(simContext: unknown, profile = ''): string {
+export function formatCharacterSheet(simContext: unknown, soul = ''): string {
   const ctx = asRecord(simContext) ?? {}
   const body: string[] = []
 
@@ -153,6 +152,33 @@ export function formatCharacterSheet(simContext: unknown, profile = ''): string 
   const traits = asStringList(ctx['traits'])
   if (traits.length > 0) identity.push(`Traits: ${traits.join(', ')}`)
   if (identity.length > 0) body.push(identity.join(' · '))
+
+  // The Sim's own stated life goal. Rendered from the live context, never from the soul — the
+  // game owns it and it changes when the Sim completes or switches aspiration.
+  // The Sim's active life goal and how far along it is — read live from the game, which tracks
+  // progress only for the aspiration the Sim is actually pursuing.
+  const asp = asRecord(ctx['aspiration'])
+  if (asp !== null) {
+    const name = asTruthyScalar(asp['name'])
+    if (name !== null) {
+      if (asp['complete'] === true) {
+        body.push(`Life goal: ${name} — reached it`)
+      } else {
+        const milestone = asTruthyScalar(asp['milestone'])
+        const progress = typeof asp['progress'] === 'number' ? asp['progress'] : null
+        const pct = progress === null ? '' : ` (${Math.round(progress * 100)}%)`
+        body.push(milestone === null ? `Working towards: ${name}` : `Working towards: ${name} — ${milestone}${pct}`)
+      }
+    }
+  }
+
+  const prefs = asRecord(ctx['preferences'])
+  if (prefs !== null) {
+    const likes = asStringList(prefs['likes'])
+    const dislikes = asStringList(prefs['dislikes'])
+    if (likes.length > 0) body.push(`Likes: ${likes.join(', ')}`)
+    if (dislikes.length > 0) body.push(`Dislikes: ${dislikes.join(', ')}`)
+  }
 
   const career = asRecord(ctx['career'])
   if (career !== null && Object.keys(career).length > 0) {
@@ -187,7 +213,7 @@ export function formatCharacterSheet(simContext: unknown, profile = ''): string 
     if (ties.length > 0) body.push(`Close ties: ${ties.join(', ')}`)
   }
 
-  const bio = profile.trim()
+  const bio = soul.trim()
   if (bio !== '') body.push(bio)
 
   if (body.length === 0) return ''
@@ -247,10 +273,7 @@ export function formatLiveState(simContext: unknown): string {
 }
 
 /** LAYER 3a — direction (goals.md + routine.md), in its own labelled place. */
-export function formatGoalsRoutine(text = ''): string {
-  const body = text.trim()
-  return body === '' ? '' : `\n\n${GOALS_ROUTINE_HEADER}\n${body}`
-}
+
 
 /**
  * LAYER 5 — the continuity layer.
@@ -330,10 +353,8 @@ export function formatEventBlock(event: PromptEvent | null | undefined): string 
 export interface PromptInput {
   /** The game-supplied context blob. Read defensively — the GAME owns this shape. */
   simContext?: unknown
-  /** The human-authored profile: backstory and values. */
-  profile?: string | undefined
-  /** `goals.md` + `routine.md`, already concatenated. */
-  goalsRoutine?: string | undefined
+  /** The agent-written soul — what the Sim has concluded about itself. */
+  soul?: string | undefined
   /** The last few journal lines. */
   recentJournal?: string | undefined
   /**
@@ -352,9 +373,8 @@ const menuOf = (input: PromptInput): string =>
 
 /** The layers shared by both prompts, in their fixed order. Everything empty drops out. */
 const commonLayers = (input: PromptInput): string =>
-  formatCharacterSheet(input.simContext, trimmed(input.profile)) +
+  formatCharacterSheet(input.simContext, trimmed(input.soul)) +
   formatLiveState(input.simContext) +
-  formatGoalsRoutine(trimmed(input.goalsRoutine)) +
   recentLifeLayer(trimmed(input.recentJournal)) +
   menuOf(input)
 
@@ -387,4 +407,83 @@ export function buildAutonomousPrompt(
     commonLayers(input) +
     formatEventBlock(input.event)
   )
+}
+
+/* ─── the reflection ───────────────────────────────────────────────────────── */
+
+/**
+ * How much of itself a person can hold at once.
+ *
+ * A cap, not a budget. Without one the soul grows every week until it crowds out RIGHT NOW and
+ * RECENT LIFE — and a self-description that never forgets anything is not a person, it is a log.
+ * Being forced to drop something to add something is what makes the choice mean anything.
+ */
+export const SOUL_MAX_LINES = 12
+export const SOUL_MAX_CHARS = 1_200
+
+/**
+ * The prompt a Sim answers about itself, roughly once a week of its own life.
+ *
+ * No game, no simulation, no player — the same rule as every other prompt here, and it matters
+ * more in this one than anywhere else: a self-concept written by something that knows it is a
+ * character in a game is not the thing being measured.
+ *
+ * AMENDMENT, not rewrite. Handing back the current text and asking for a revision is what lets a
+ * self-understanding accumulate; regenerating it from scratch each week produces a different
+ * person every time and nothing ever compounds.
+ */
+
+/**
+ * The weekly reflection: who you are, and — optionally — one new thing to work towards.
+ *
+ * The ambitions are a menu the person may take ONE from, or none. They are never assigned: what a
+ * model chooses to want is part of what the run measures, so the choice has to be the model's, and
+ * "none" is a real answer. The list is already filtered to what this one life can reach.
+ */
+export function reflectionPrompt(current: string, canChooseAmbition: boolean): string {
+  const has = current.trim() !== ''
+  const lines = [
+    'Some time has passed. What have you noticed about yourself lately?',
+    '',
+    has ? 'This is what you last understood about yourself:' : 'You have never written this down before.',
+    has ? `
+${current.trim()}
+` : '',
+    has
+      ? 'Revise it. Keep what is still true, change what is not, and add anything you have learned '
+        + 'about yourself lately. Do not rewrite it from nothing — this is you amending your own '
+        + 'understanding, not starting over.'
+      : 'Write it for the first time. A few honest lines about who you are and what you are like.',
+    '',
+    'Write what you have CONCLUDED about yourself — what you actually want, what you avoid, what you '
+    + 'keep doing even when it costs you, what you have made your peace with. Not your qualities or '
+    + 'your circumstances; you already know those. This is only for what you have worked out about '
+    + 'who you are.',
+    '',
+    `At most ${SOUL_MAX_LINES} lines. If it is already that long, something has to go to make room `
+    + '— choose what matters least now.',
+  ]
+  if (canChooseAmbition) {
+    lines.push(
+      '',
+      'Separately: if — and only if — you feel ready to set your heart on something new (you are '
+      + 'getting somewhere with what you already pursue, or you are pursuing nothing yet), you may '
+      + 'commit to ONE ambition using the tool you have been given. You do not have to. Most weeks '
+      + 'you will not.',
+    )
+  }
+  return lines.filter((l) => l !== '').join('\n')
+}
+
+
+/**
+ * Enforce the cap on whatever came back.
+ *
+ * Trusting the model to obey a line limit is how the limit stops existing: it will comply most of
+ * the time, and the one week it does not is the week the soul silently doubles.
+ */
+
+export function capSoul(text: string): string {
+  const lines = text.trim().split('\n').map((l) => l.trimEnd()).filter((l) => l.trim() !== '')
+  return lines.slice(0, SOUL_MAX_LINES).join('\n').slice(0, SOUL_MAX_CHARS).trim()
 }

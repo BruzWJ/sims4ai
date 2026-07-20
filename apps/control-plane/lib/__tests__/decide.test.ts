@@ -17,7 +17,7 @@
  * correctness IS the SQL (dedupe, lease, latch) — a mock of those would assert the shape of the
  * code rather than the behaviour of the statement.
  */
-import { describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it } from 'vitest'
 
 import type { NewAgentState } from '../agent'
 import type { SimConfig } from '../control'
@@ -37,6 +37,8 @@ import type { CallMeta, GenerateResult } from '../llm'
 import type { DecisionRecord, ResearchRecord, ToolCallRecord } from '../recording/models'
 import { TraceIndex } from '../recording/trace'
 import type { Recorder } from '../recording/writer'
+
+import { testDbUrl } from './test-db'
 
 /* ─── fakes ────────────────────────────────────────────────────────────────── */
 
@@ -96,9 +98,9 @@ const actReply = (id: string, callId = 't1'): GenerateResult =>
   replyOf({ toolCalls: [{ id: callId, name: 'act', args: { action_id: id } }] })
 
 const simCfg = (o: Partial<SimConfig> = {}): SimConfig => ({
-  userId: null, playerId: 'p1', simId: 's1', simName: 'Bella', householdId: null, householdName: null, status: 'running',
+  userId: null, playerId: 'p1', simId: 's1', simName: 'Bella', householdId: null, householdName: null, status: 'enabled',
   provider: 'openrouter', model: 'test/model', autonomy: 'live',
-  maxLlmCallsPerHour: null, minResponseIntervalS: null, budgetUsd: null, params: {}, profile: null, goals: null, routine: null, ...o,
+  maxLlmCallsPerHour: null, minResponseIntervalS: null, budgetUsd: null, params: {}, soul: null, soulWeek: null, ...o,
 })
 
 /** Hunger 10 is below the critical threshold, so this scores far above `actThreshold`. */
@@ -154,6 +156,11 @@ function harness(over: Partial<DecidePorts> = {}, extra: Partial<DecideDeps> = {
     claimOwnership: async () => ({ ok: true }),
     registerSim: async () => simCfg(),
     providerCredential: async () => 'sk-test',
+    // A Sim whose soulWeek is null just gets SEEDED, so the default harness never reflects —
+    // reflection tests opt in by setting soulWeek and an abs_ticks a week later.
+    seedSoulWeek: async () => {},
+    claimSoulWeek: async () => true,
+    writeSoul: async () => {},
     claim: async () => 'ok',
     acquireLease: async () => true,
     releaseLease: async () => { },
@@ -358,30 +365,33 @@ describe('gates', () => {
   /**
    * F2 — default-safe. A Sim auto-registers `unconfigured` and must never spend a token before a
    * human picks a model and presses start.
+   *
+   * And it must leave NOTHING BEHIND. A Sim that is stopped or unconfigured is one the human is
+   * playing by hand, exactly as they would with the mod absent — it is not part of any run, so
+   * recording its events would fill the record with rows describing a person nobody is studying.
+   * The mod cannot help sending them: it has no idea which Sims are enabled, so the server is the
+   * only place that can decide.
    */
   it.each([
     ['unconfigured', 'unconfigured'],
-    ['ready', 'unconfigured'],
-    ['stopped', 'disabled'],
-  ] as const)('a %s Sim records %s and never reaches a provider', async (status, outcome) => {
+    ['paused', 'disabled'],
+  ] as const)('a %s Sim answers %s, reaches no provider, and RECORDS NOTHING', async (status, decision) => {
     const h = harness({ registerSim: async () => simCfg({ status }) })
     const r = await decideEvent(evt(), h.deps)
-    expect(wire(r.body).decision).toBe(outcome)
-    expect(decisionOf(h)?.outcome).toBe(outcome)
+    expect(wire(r.body).decision).toBe(decision)
     expect(h.log).not.toContain('generate')
     expect(h.log).not.toContain('noteLlmCall')
+    // The whole point: no decision row, and no run/session identity either.
+    expect(decisionOf(h)).toBeUndefined()
   })
 
-  /**
-   * `unconfigured` and `disabled` are different facts — nobody set it up vs. a human switched it
-   * off — and collapsing them makes "never configured" and "operator killed it" the same row.
-   */
-  it('distinguishes never-configured from deliberately stopped', async () => {
+  it('still tells the mod apart: never-configured vs deliberately stopped', async () => {
     const a = harness({ registerSim: async () => simCfg({ status: 'unconfigured' }) })
-    const b = harness({ registerSim: async () => simCfg({ status: 'stopped' }) })
-    await decideEvent(evt(), a.deps)
-    await decideEvent(evt(), b.deps)
-    expect(decisionOf(a)?.outcome).not.toBe(decisionOf(b)?.outcome)
+    const b = harness({ registerSim: async () => simCfg({ status: 'paused' }) })
+    const ra = await decideEvent(evt(), a.deps)
+    const rb = await decideEvent(evt(), b.deps)
+    // Distinguished on the WIRE now rather than in the record, since neither is recorded.
+    expect(wire(ra.body).decision).not.toBe(wire(rb.body).decision)
   })
 
   it('off_lot short-circuits before any ledger write', async () => {
@@ -997,50 +1007,32 @@ describe('B1 — recording is inert on failure', () => {
  * `lib/auth.ts` through the `@/` alias, which only the Next build resolves, and tenancy has its
  * own tests. Everything else below is the real statement against a real database.
  */
-// Either variable. Gating ONLY on SIMS4AI_TEST_DATABASE_URL meant these tests skipped
-// silently in every run that set the app's own DATABASE_URL — so 'tests pass'
-// was reported while the entire Postgres suite never executed once.
-const url = process.env.SIMS4AI_TEST_DATABASE_URL ?? process.env.DATABASE_URL
+const url = testDbUrl()
 const describeDb = url ? describe : describe.skip
 
 describeDb('decision path (postgres)', () => {
-  /**
-   * The soul is the one thing a human authors, and it reaches the model only if it survives the
-   * round trip. It did not: `configureSim` built its SET clause from explicit per-field branches
-   * and simply had no branch for profile/goals/routine, so the UI sent them, the route forwarded
-   * them, and they were dropped. Nothing errored — the prompt builders render nothing for empty
-   * text, so a permanently-NULL soul looks exactly like an unset one.
-   */
-  it('persists the soul a human wrote', async () => {
+  // This suite had NO cleanup, so `soul-test` and `soul-test-2` accumulated in `sim.config` and
+  // then showed up in the control plane as Sims nobody created. They are fixed ids rather than
+  // per-run ones because the assertions read them back by name, so deleting them afterwards is
+  // the whole defence.
+  afterAll(async () => {
+    const { db } = await import('../../../../packages/db/index')
+    const { sql } = await import('drizzle-orm')
+    await db.execute(sql`DELETE FROM sim.config WHERE player_id LIKE 'soul-test%'`)
+  })
+
+  it('configureSim CANNOT write the soul — it is the agent\'s, and this route no longer accepts it', async () => {
     const control = await import('../control')
     const { db } = await import('../../../../packages/db/index')
     const scope = { playerId: 'soul-test', simId: 's1' }
 
     await control.registerSim(db, scope)
-    await control.configureSim(db, scope, {
-      profile: 'Bella grew up on a houseboat and distrusts landlords.',
-      goals: 'Become a published author.',
-      routine: 'Writes before dawn, sleeps at noon.',
-    })
+    // The type no longer permits profile/goals; the route rejects them (z.strictObject). This pins
+    // that the human configuration path leaves the soul alone even when a model is set.
+    await control.configureSim(db, scope, { model: 'anthropic/claude', provider: 'openrouter' })
 
-    const [saved] = await control.listSims(db)
-    expect(saved?.profile).toContain('houseboat')
-    expect(saved?.goals).toContain('published author')
-    expect(saved?.routine).toContain('before dawn')
-  })
-
-  it('clears a soul field back to NULL rather than empty string', async () => {
-    const control = await import('../control')
-    const { db } = await import('../../../../packages/db/index')
-    const scope = { playerId: 'soul-test-2', simId: 's1' }
-
-    await control.registerSim(db, scope)
-    await control.configureSim(db, scope, { profile: 'temporary' })
-    await control.configureSim(db, scope, { profile: null })
-
-    const saved = (await control.listSims(db)).find((c) => c.playerId === 'soul-test-2')
-    // NULL, not '': an empty string would render an empty CHARACTER SHEET header every turn.
-    expect(saved?.profile).toBeNull()
+    const saved = (await control.listSims(db)).find((c) => c.playerId === 'soul-test')
+    expect(saved?.soul).toBeNull()
   })
 })
 
@@ -1116,5 +1108,172 @@ describe('minResponseIntervalS — the Sim\'s tempo', () => {
 
     expect(decisionOf(h)?.outcome).toBe('throttled')
     expect(wire(r.body).tool_calls).toEqual([])
+  })
+})
+
+/* ─── the reflection ───────────────────────────────────────────────────────── */
+
+const WEEK = 2_160_000 * 7
+
+/** A heartbeat carrying an absolute tick count, which is what the sim week is derived from. */
+const beat = (ticks: number, simContext?: Record<string, unknown>) =>
+  evt({
+    type: 'heartbeat',
+    game_time: { sim_day: 3, sim_hour: 9, abs_ticks: ticks, save_gen: 1 },
+    ...(simContext ? { sim_context: simContext } : {}),
+  })
+
+describe('reflection', () => {
+  it('a Sim seen for the first time is SEEDED, and does not reflect', async () => {
+    // A soul written about a life that has not happened is the model inventing a person.
+    const seeded: number[] = []
+    const h = harness({
+      registerSim: async () => simCfg({ soulWeek: null }),
+      seedSoulWeek: async (_s: unknown, w: number) => { seeded.push(w) },
+    })
+    const r = await decideEvent(beat(WEEK * 5 + 10), h.deps)
+    expect(seeded).toEqual([5])
+    expect(wire(r.body).decision).not.toBe('reflect')
+    expect(h.log).not.toContain('generate')
+  })
+
+  it('reflects on the WHOLE WEEK since it last reflected, not the 24-slot window', async () => {
+    // The soul is not memory — the events are. The reflection looks back over everything lived
+    // since the last reflection and decides if any of it changes who the Sim is, so it must pull
+    // the week, not the last 24. Lower bound = start of the last reflected week (soulWeek * ticks).
+    let opts: { sinceAbsTicks?: number | null; limit?: number } = {}
+    const h = harness({
+      registerSim: async () => simCfg({ soulWeek: 4, model: 'anthropic/claude' }),
+      recentLife: async (_s: unknown, o: { sinceAbsTicks?: number | null; limit?: number }) => { opts = o; return [] },
+      generate: async () => ({ text: 'unchanged.', meta: {} }),
+    } as never)
+    await decideEvent(beat(WEEK * 5 + 100), h.deps)
+    expect(opts.sinceAbsTicks).toBe(WEEK * 4)   // since the last week it reflected on
+    expect(opts.limit).toBeGreaterThan(24)      // a week, not the ordinary window
+  })
+
+  it('reflects on WHAT IT LIVED — the model sees recent life and the character sheet, not just its old soul', async () => {
+    // The bug this guards: reflect() was called with only the prior soul text, so a "weekly
+    // reflection" could paraphrase itself and consolidate nothing. It is the one bridge from the
+    // 24-slot working memory into the durable soul; blindfolding it is why the Sim had no memory.
+    let seenSystem = ''
+    const h = harness({
+      registerSim: async () => simCfg({ soulWeek: 4, model: 'anthropic/claude' }),
+      recentLife: async () => [
+        { trigger: 'social', action: 'Argue With Neighbour', reason: 'they took the parking spot',
+          status: null, simDay: 3, simHour: 9 } as never,
+      ],
+      generate: async (_p: unknown, req: { system: string }) => { seenSystem = req.system; return { text: 'I hold grudges.', meta: {} } },
+    } as never)
+    await decideEvent(beat(WEEK * 5), h.deps)
+    expect(h.log).toContain('recentLife')
+    expect(seenSystem).toContain('Argue With Neighbour') // it saw what it did
+    expect(seenSystem).toContain('CHARACTER SHEET')       // and who it is
+  })
+
+  it('reflects once the sim week advances, writing the soul', async () => {
+    const written: string[] = []
+    const h = harness({
+      registerSim: async () => simCfg({ soulWeek: 4 }),
+      writeSoul: async (_s: unknown, soul: string) => { written.push(soul) },
+      generate: async () => ({ text: 'I keep starting things.\nI mean to finish one.', meta: {} }),
+    } as never)
+    await decideEvent(beat(WEEK * 5), h.deps)
+    expect(written).toHaveLength(1)
+    expect(written[0]).toContain('starting things')
+  })
+
+  it('does NOT reflect twice in the same week', async () => {
+    const h = harness({ registerSim: async () => simCfg({ soulWeek: 5 }) })
+    const r = await decideEvent(beat(WEEK * 5 + 999), h.deps)
+    expect(wire(r.body).decision).not.toBe('reflect')
+    expect(h.log).not.toContain('generate')
+  })
+
+  it('loses the race rather than paying twice when the claim is already taken', async () => {
+    // Two heartbeats for the same Sim in the same week is routine — the mod fans out on a timer.
+    const h = harness({
+      registerSim: async () => simCfg({ soulWeek: 4 }),
+      claimSoulWeek: async () => false,
+    })
+    await decideEvent(beat(WEEK * 5), h.deps)
+    expect(h.log).not.toContain('generate')
+  })
+
+  it('never reflects on a non-heartbeat event, however overdue', async () => {
+    const h = harness({ registerSim: async () => simCfg({ soulWeek: 0 }) })
+    await decideEvent(evt({ game_time: { sim_day: 3, sim_hour: 9, abs_ticks: WEEK * 99, save_gen: 1 } }), h.deps)
+    expect(h.log).not.toContain('claimSoulWeek')
+  })
+
+  it('an empty answer erases nothing — weeks of accumulation are not thrown away', async () => {
+    const written: unknown[] = []
+    const h = harness({
+      registerSim: async () => simCfg({ soulWeek: 4, soul: 'Something hard-won.' }),
+      writeSoul: async (_s: unknown, soul: string) => { written.push(soul) },
+      generate: async () => ({ text: '   ', meta: {} }),
+    } as never)
+    await decideEvent(beat(WEEK * 5), h.deps)
+    expect(written).toEqual([])
+  })
+})
+
+
+
+describe('reflection — setting an aspiration (a game write, no table)', () => {
+  const ctxWithOptions = (activeName?: string) => ({
+    sim_name: 'Bella', age: 'Adult',
+    ...(activeName ? { aspiration: { name: activeName } } : {}),
+    aspiration_options: [
+      { aspiration: 'AspirationTrack_Author', label: 'Bestselling Author', category: 'Creativity' },
+      { aspiration: 'AspirationTrack_Fortune', label: 'Fabulously Wealthy', category: 'Fortune' },
+    ],
+  })
+
+  it('forwards the chosen set_aspiration tool call to the mod, and writes no goal table', async () => {
+    const h = harness({
+      registerSim: async () => simCfg({ soulWeek: 4, model: 'anthropic/claude' }),
+      generate: async () => ({
+        text: 'I want more than this street.',
+        toolCalls: [{ id: 'x', name: 'set_aspiration', args: { aspiration: 'AspirationTrack_Author' } }],
+        meta: {},
+      }),
+    } as never)
+    const r = await decideEvent(beat(WEEK * 5, ctxWithOptions()), h.deps)
+    const calls = wire(r.body).tool_calls
+    // The mod receives the write to perform — the server never touches the game itself.
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.name).toBe('set_aspiration')
+    expect(calls[0]?.args).toEqual({ aspiration: 'AspirationTrack_Author' })
+    // No goal store exists any more; nothing is written but the soul.
+    expect(h.log).not.toContain('addGoal')
+  })
+
+  it('offers a set_aspiration tool only for options the Sim is not already pursuing', async () => {
+    let tools: { parameters: { properties: { aspiration: { enum: string[] } } } }[] | undefined
+    const h = harness({
+      registerSim: async () => simCfg({ soulWeek: 4, model: 'anthropic/claude' }),
+      generate: async (_p: unknown, req: { tools?: unknown }) => {
+        tools = req.tools as never
+        return { text: 'unchanged.', toolCalls: [], meta: {} }
+      },
+    } as never)
+    // Already pursuing "Bestselling Author" → it must not be offered.
+    await decideEvent(beat(WEEK * 5, ctxWithOptions('Bestselling Author')), h.deps)
+    const en = tools?.[0]?.parameters.properties.aspiration.enum ?? []
+    expect(en).toEqual(['AspirationTrack_Fortune'])
+  })
+
+  it('ignores a set_aspiration for an option that was not offered', async () => {
+    const h = harness({
+      registerSim: async () => simCfg({ soulWeek: 4, model: 'anthropic/claude' }),
+      generate: async () => ({
+        text: 'x',
+        toolCalls: [{ id: 'x', name: 'set_aspiration', args: { aspiration: 'AspirationTrack_MadeUp' } }],
+        meta: {},
+      }),
+    } as never)
+    const r = await decideEvent(beat(WEEK * 5, ctxWithOptions()), h.deps)
+    expect(wire(r.body).tool_calls).toHaveLength(0) // invalid pick dropped
   })
 })

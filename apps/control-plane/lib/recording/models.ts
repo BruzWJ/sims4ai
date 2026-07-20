@@ -366,7 +366,6 @@ export interface DecisionRecord extends Fact {
   actionsOffered: number
   actionsBlocked: number
   actionsRanked: number
-  actionMenu: TextBlob | null
   error: string | null
 }
 
@@ -401,8 +400,6 @@ export interface LlmCallRecord extends Fact {
    * character sheet) dedupe to a single stored row for the whole experiment, while only the
    * volatile ones (RIGHT NOW, action menu) churn.
    */
-  promptLayers: TextBlob[]
-  messages: TextBlob | null
   responseText: TextBlob | null
   reasoningText: TextBlob | null
   rawUsage: Record<string, unknown> | null
@@ -524,7 +521,6 @@ export function decisionRecord(init: Init<DecisionRecord> = {}): DecisionRecord 
     actionsOffered: init.actionsOffered ?? 0,
     actionsBlocked: init.actionsBlocked ?? 0,
     actionsRanked: init.actionsRanked ?? 0,
-    actionMenu: init.actionMenu ?? null,
     error: init.error ?? null,
   }
 }
@@ -560,8 +556,6 @@ export function llmCallRecord(init: LlmCallInit = {}): LlmCallRecord {
     costUsd: costString(init.costUsd),
     outcome: init.outcome ?? 'ok',
     error: init.error ?? null,
-    promptLayers: init.promptLayers ?? [],
-    messages: init.messages ?? null,
     responseText: init.responseText ?? null,
     reasoningText: init.reasoningText ?? null,
     rawUsage: init.rawUsage ?? null,

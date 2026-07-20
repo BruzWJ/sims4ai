@@ -17,33 +17,31 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 // resolve at test runtime. (lib/control.ts imports Db as `import type`, which is erased.)
 import * as schema from '../../../../packages/db/index'
 import {
-  configureSim, isPlayable, isRunning, listSims, registerSim, setSimStatus, type SimConfig,
+  configureSim, isPlayable, isEnabled, listSims, registerSim, setSimStatus, type SimConfig,
 } from '../control'
+import { testDbUrl } from './test-db'
 
-// Either variable. Gating ONLY on SIMS4AI_TEST_DATABASE_URL meant these tests skipped
-// silently in every run that set the app's own DATABASE_URL — so 'tests pass'
-// was reported while the entire Postgres suite never executed once.
-const url = process.env.SIMS4AI_TEST_DATABASE_URL ?? process.env.DATABASE_URL
+const url = testDbUrl()
 
 /* ─── pure predicates — no database needed ─────────────────────────────────── */
 
 const cfg = (o: Partial<SimConfig>): SimConfig => ({
   userId: null, playerId: 'p', simId: 's', simName: null, householdId: null, householdName: null, status: 'unconfigured',
   provider: null, model: null, autonomy: 'live',
-  maxLlmCallsPerHour: null, minResponseIntervalS: null, budgetUsd: null, params: {}, profile: null, goals: null, routine: null, ...o,
+  maxLlmCallsPerHour: null, minResponseIntervalS: null, budgetUsd: null, params: {}, soul: null, soulWeek: null, ...o,
 })
 
-describe('isPlayable / isRunning', () => {
+describe('isPlayable / isEnabled', () => {
   it('is not playable until a model is chosen', () => {
     expect(isPlayable(cfg({}))).toBe(false)
     expect(isPlayable(cfg({ model: 'gpt-4o-mini' }))).toBe(true)
   })
 
   it('only running is running', () => {
-    for (const status of ['unconfigured', 'ready', 'stopped'] as const) {
-      expect(isRunning(cfg({ status }))).toBe(false)
+    for (const status of ['unconfigured', 'paused'] as const) {
+      expect(isEnabled(cfg({ status }))).toBe(false)
     }
-    expect(isRunning(cfg({ status: 'running' }))).toBe(true)
+    expect(isEnabled(cfg({ status: 'enabled' }))).toBe(true)
   })
 })
 
@@ -73,7 +71,7 @@ describeDb('control plane (postgres)', () => {
       const c = await registerSim(db, scope('s1'), { simName: 'Bella' })
       expect(c.status).toBe('unconfigured')
       expect(c.model).toBeNull()
-      expect(isRunning(c)).toBe(false)
+      expect(isEnabled(c)).toBe(false)
       expect(isPlayable(c)).toBe(false)
       expect(c.simName).toBe('Bella')
       // Schema defaults, not silently something else. There is no `mode` any more: a Sim is
@@ -121,7 +119,7 @@ describeDb('control plane (postgres)', () => {
       const c = await configureSim(db, scope('s1'), {
         provider: 'openrouter', model: 'openai/gpt-4o-mini',
       })
-      expect(c.status).toBe('ready')
+      expect(c.status).toBe('paused')
       expect(isPlayable(c)).toBe(true)
     })
 
@@ -153,9 +151,9 @@ describeDb('control plane (postgres)', () => {
     it('does not demote a running Sim', async () => {
       await registerSim(db, scope('s1'))
       await configureSim(db, scope('s1'), { model: 'm1' })
-      await setSimStatus(db, scope('s1'), 'running')
+      await setSimStatus(db, scope('s1'), 'enabled')
       const c = await configureSim(db, scope('s1'), { model: 'm2' })
-      expect(c.status).toBe('running')
+      expect(c.status).toBe('enabled')
       expect(c.model).toBe('m2')
     })
 
@@ -163,13 +161,13 @@ describeDb('control plane (postgres)', () => {
       await registerSim(db, scope('s1'))
       // `status` is part of SimConfig, so a caller can plausibly pass it. It must be ignored,
       // otherwise this is a way to run a Sim with no model.
-      const c = await configureSim(db, scope('s1'), { status: 'running', provider: 'openrouter' })
+      const c = await configureSim(db, scope('s1'), { status: 'enabled', provider: 'openrouter' })
       expect(c.status).toBe('unconfigured')
     })
 
     it('creates the row when the UI configures a Sim the game has never sent', async () => {
       const c = await configureSim(db, scope('cold'), { model: 'm1' })
-      expect(c.status).toBe('ready')
+      expect(c.status).toBe('paused')
       expect(c.simId).toBe('cold')
     })
 
@@ -195,14 +193,14 @@ describeDb('control plane (postgres)', () => {
       const c = await configureSim(db, scope('s1'), {})
       expect(c.model).toBe('m1')
       expect(c.simName).toBe('Bella')
-      expect(c.status).toBe('ready')
+      expect(c.status).toBe('paused')
     })
   })
 
   describe('setSimStatus', () => {
     it('REFUSES to start a Sim with no model', async () => {
       await registerSim(db, scope('s1'))
-      expect(await setSimStatus(db, scope('s1'), 'running')).toBeNull()
+      expect(await setSimStatus(db, scope('s1'), 'enabled')).toBeNull()
       // And the refusal is real, not just an unreported return value.
       const [row] = await listSims(db)
       expect(row?.status).toBe('unconfigured')
@@ -211,29 +209,29 @@ describeDb('control plane (postgres)', () => {
     it('starts a Sim that has one', async () => {
       await registerSim(db, scope('s1'))
       await configureSim(db, scope('s1'), { model: 'm1' })
-      const c = await setSimStatus(db, scope('s1'), 'running')
-      expect(c?.status).toBe('running')
-      expect(isRunning(c!)).toBe(true)
+      const c = await setSimStatus(db, scope('s1'), 'enabled')
+      expect(c?.status).toBe('enabled')
+      expect(isEnabled(c!)).toBe(true)
     })
 
     it('stops a running Sim', async () => {
       await registerSim(db, scope('s1'))
       await configureSim(db, scope('s1'), { model: 'm1' })
-      await setSimStatus(db, scope('s1'), 'running')
-      const c = await setSimStatus(db, scope('s1'), 'stopped')
-      expect(c?.status).toBe('stopped')
-      expect(isRunning(c!)).toBe(false)
+      await setSimStatus(db, scope('s1'), 'enabled')
+      const c = await setSimStatus(db, scope('s1'), 'paused')
+      expect(c?.status).toBe('paused')
+      expect(isEnabled(c!)).toBe(false)
     })
 
     it('a stopped Sim can be started again without reconfiguring', async () => {
       await registerSim(db, scope('s1'))
       await configureSim(db, scope('s1'), { model: 'm1' })
-      await setSimStatus(db, scope('s1'), 'stopped')
-      expect((await setSimStatus(db, scope('s1'), 'running'))?.status).toBe('running')
+      await setSimStatus(db, scope('s1'), 'paused')
+      expect((await setSimStatus(db, scope('s1'), 'enabled'))?.status).toBe('enabled')
     })
 
     it('returns null for a Sim that does not exist', async () => {
-      expect(await setSimStatus(db, scope('ghost'), 'stopped')).toBeNull()
+      expect(await setSimStatus(db, scope('ghost'), 'paused')).toBeNull()
     })
   })
 
@@ -255,3 +253,58 @@ describeDb('control plane (postgres)', () => {
     })
   })
 })
+
+/* ─── the soul's exactly-once guarantee ────────────────────────────────────── */
+
+describeDb('soul week (postgres)', () => {
+  const client2 = postgres(url, { max: 4 })
+  const db2 = drizzle(client2)
+  const P = `soul-wk-${process.pid}-${Date.now()}`
+  const sc = (id: string): [string, string] => [P, id]
+
+  const clean = () => db2.execute(sql`DELETE FROM sim.config WHERE player_id LIKE ${`${P}%`}`)
+  beforeEach(clean)
+  afterAll(async () => { await clean(); await client2.end() })
+
+  it('a Sim never seen before is SEEDED, not reflected — an empty life has nothing to say', async () => {
+    const { seedSoulWeek, claimSoulWeek } = await import('../../../../packages/db/ledger')
+    await registerSim(db2, { playerId: P, simId: 's1' }, {})
+    await seedSoulWeek(db2, sc('s1'), 10)
+    // Seeded to 10, so week 10 must NOT be claimable — only a LATER week is.
+    expect(await claimSoulWeek(db2, sc('s1'), 10)).toBe(false)
+    expect(await claimSoulWeek(db2, sc('s1'), 11)).toBe(true)
+  })
+
+  it('two concurrent heartbeats buy the week ONCE — reflection costs a model call', async () => {
+    const { seedSoulWeek, claimSoulWeek } = await import('../../../../packages/db/ledger')
+    await registerSim(db2, { playerId: P, simId: 's2' }, {})
+    await seedSoulWeek(db2, sc('s2'), 4)
+    // The heartbeat fans out across a household on a timer, so this race is routine, not exotic.
+    const results = await Promise.all([
+      claimSoulWeek(db2, sc('s2'), 5), claimSoulWeek(db2, sc('s2'), 5),
+      claimSoulWeek(db2, sc('s2'), 5), claimSoulWeek(db2, sc('s2'), 5),
+    ])
+    expect(results.filter(Boolean)).toHaveLength(1)
+  })
+
+  it('a save reload rewinds the clock and must not re-buy a week already paid for', async () => {
+    const { seedSoulWeek, claimSoulWeek } = await import('../../../../packages/db/ledger')
+    await registerSim(db2, { playerId: P, simId: 's3' }, {})
+    await seedSoulWeek(db2, sc('s3'), 1)
+    expect(await claimSoulWeek(db2, sc('s3'), 9)).toBe(true)
+    // Reloading an older save reports an EARLIER week. `<` not `<>` is what makes this false.
+    expect(await claimSoulWeek(db2, sc('s3'), 3)).toBe(false)
+  })
+
+  it('writeSoul is the only path that can change the soul', async () => {
+    const { writeSoul } = await import('../../../../packages/db/ledger')
+    await registerSim(db2, { playerId: P, simId: 's4' }, {})
+    await writeSoul(db2, sc('s4'), 'I keep starting things.')
+    const c = (await listSims(db2)).find((x) => x.playerId === P && x.simId === 's4')
+    expect(c?.soul).toBe('I keep starting things.')
+    await writeSoul(db2, sc('s4'), 'I finished one.')
+    const c2 = (await listSims(db2)).find((x) => x.playerId === P && x.simId === 's4')
+    expect(c2?.soul).toBe('I finished one.')
+  })
+})
+

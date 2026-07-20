@@ -3,6 +3,7 @@
 # The server formats the LLM prompt; this module never builds prose.
 
 import logging
+import re
 
 try:
     import services
@@ -167,6 +168,34 @@ def _get_needs(sim_info):
     return out
 
 
+def _tuning_name(obj):
+    """The usable name of a Sims 4 tuning object, whether it is a CLASS or an INSTANCE.
+
+    Tuning CLASSES — traits, moods, aspiration tracks — are built by a metaclass, so
+    `obj.__class__.__name__` is the METACLASS name ("HashedTunedInstanceMetaclass"), never the
+    thing's own name. The class itself carries `__name__` ("trait_Cheerful"), which is what we
+    want. A live INSTANCE (a career object) has no `__name__`, and there `__class__.__name__` is
+    already correct. Preferring `__name__` and falling back covers both without guessing which is
+    which.
+
+    This was a real, silent bug: `_get_traits` used `__class__.__name__`, so every trait in the
+    character sheet rendered as "Hashedtunedinstancemetaclass" — the game-authored personality the
+    whole platform leans on was garbage, with nothing flagging it.
+    """
+    return getattr(obj, "__name__", None) or obj.__class__.__name__
+
+
+def _prettify(name):
+    """A tuning name into something a person would say. Strips the game-y prefixes and splits
+    CamelCase so the label reads as an ordinary phrase, never an engine identifier — the agent
+    must never be handed a string that gives away it is looking at game internals."""
+    for junk in ("AspirationTrack_", "Aspiration_", "aspiration_", "trait_", "Trait_",
+                 "Mood_", "mood_", "Career_", "career_"):
+        name = name.replace(junk, "")
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)  # BestsellingAuthor -> Bestselling Author
+    return name.replace("_", " ").strip().title()
+
+
 def _get_traits(sim_info):
     out = []
     try:
@@ -174,11 +203,148 @@ def _get_traits(sim_info):
         if tracker is None:
             return out
         for trait in tracker.equipped_traits:
-            name = trait.__class__.__name__
-            name = name.replace("trait_", "").replace("Trait_", "").replace("_", " ").title()
-            out.append(name)
+            out.append(_prettify(_tuning_name(trait)))
     except Exception:
         pass
+    return out
+
+
+def _get_aspiration(sim_info):
+    """The Sim's ACTIVE life goal and how far along it is — read live from the game, which is the
+    one long-term goal whose progress and completion the game itself verifies.
+
+    Returns None when there is no active aspiration (babies/toddlers, or a Sim that never had one).
+    Otherwise `{name, milestone, progress, complete}`:
+      - name: the aspiration track (e.g. "Bestselling Author")
+      - milestone: the current step's name, or None if the whole track is done
+      - progress: fraction of the current milestone's objectives complete, 0..1, or None if it
+        cannot be computed on this build (never a fabricated number)
+      - complete: True when every milestone of the track is finished
+
+    The game only accrues progress for the ACTIVE track — a track the Sim is not pursuing ticks
+    nothing — which is exactly why picking a goal means making it active (see the set_aspiration
+    tool), not recording a wish in our own table.
+    """
+    try:
+        tracker = getattr(sim_info, "aspiration_tracker", None)
+        if tracker is None:
+            return None
+        track = getattr(tracker, "active_track", None)
+        if track is None:
+            return None
+        name = getattr(track, "__name__", None)
+        if not name:
+            return None
+
+        milestones = list(getattr(track, "aspirations", {}).values())
+        completed = 0
+        current = None
+        current_objs = ()
+        for m in milestones:
+            try:
+                if tracker.milestone_completed(m):
+                    completed += 1
+                elif current is None:
+                    current = m
+                    current_objs = tuple(tracker.get_objectives(m) or ())
+            except Exception:
+                continue
+
+        progress = None
+        if current is not None and current_objs:
+            try:
+                done = sum(1 for o in current_objs if tracker.objective_completed(o))
+                progress = round(float(done) / float(len(current_objs)), 2)
+            except Exception:
+                progress = None
+
+        return {
+            "name": _prettify(name),
+            "milestone": _prettify(_tuning_name(current)) if current is not None else None,
+            "progress": progress,
+            "complete": bool(milestones) and current is None,
+        }
+    except Exception:
+        return None
+
+
+def _get_aspiration_options(sim_info):
+    """The life ambitions THIS Sim could take on — the menu the agent chooses a goal from.
+
+    ONLY per-Sim life aspirations (AspirationTrack). The game's whole-play achievements — "own 5
+    houses", "max 20 careers" and the like — are a DIFFERENT resource type and never appear here,
+    which is the point: a goal has to be something one Sim can actually reach in one life.
+
+    Filtered further to what this Sim specifically can pursue, so a toddler is not offered an adult
+    career track and a locked reward aspiration is not offered at all. Enumerating the manager is
+    the exact thing EA's own aspiration panel does.
+
+    Empty on any failure — the Sim simply has no options to weigh that week, never a mod error.
+    """
+    out = []
+    try:
+        import services
+        import sims4.resources
+        mgr = services.get_instance_manager(sims4.resources.Types.ASPIRATION_TRACK)
+        if mgr is None:
+            return out
+        for track in mgr.types.values():
+            try:
+                if getattr(track, "is_hidden_unlockable", False):
+                    continue
+                valid = getattr(track, "is_valid_for_sim", None)
+                if valid is not None and not valid(sim_info):
+                    continue
+                avail = getattr(track, "is_available", None)
+                if avail is not None and not avail():
+                    continue
+                name = _tuning_name(track)
+                cat = getattr(track, "category", None)
+                out.append({
+                    "aspiration": name,
+                    "label": _prettify(name),
+                    "category": _prettify(_tuning_name(cat)) if cat is not None else None,
+                })
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
+
+
+def _get_preferences(sim_info):
+    """Likes and dislikes — the game's own model of what this person cares about.
+
+    They ARE traits: `TraitTracker` mixes in `PreferenceTrackerMixin`, so `.likes` and `.dislikes`
+    are the whole API. Base game since the May 2021 update, not Growing Together (which only added
+    categories). Which preference traits exist varies by pack, so empty is normal.
+
+    No try/except: every access below is a `getattr` with a default, so nothing here can raise. The
+    previous version wrapped everything in a bare `except` AND guessed four names that do not
+    exist — so it silently returned empty forever and the prompt simply omitted the lines. A bare
+    except is exactly what let that hide.
+    """
+    tracker = getattr(sim_info, "trait_tracker", None)
+    if tracker is None:
+        return {"likes": [], "dislikes": []}
+    return {
+        "likes": _pref_labels(getattr(tracker, "likes", ())),
+        "dislikes": _pref_labels(getattr(tracker, "dislikes", ())),
+    }
+
+
+def _pref_labels(traits):
+    """Tuning names, not `display_name`.
+
+    `display_name` is a TunableLocalizedStringFactory: it returns a protobuf that needs the client's
+    string table to resolve, and it is TRUTHY — which is why an `or __name__` fallback would never
+    fire and every label would come out as an object repr.
+    """
+    out = []
+    for t in traits:
+        name = getattr(t, "__name__", None)
+        if name:
+            out.append(_prettify(name))
     return out
 
 
@@ -188,8 +354,7 @@ def _get_mood(sim_info):
     try:
         m = sim_info.get_mood()
         if m is not None:
-            n = m.__class__.__name__
-            name = n.replace("mood_", "").replace("Mood_", "").replace("_", " ").title()
+            name = _prettify(_tuning_name(m))
         intensity = int(_safe(sim_info.get_mood_intensity, 0) or 0)
     except Exception:
         pass
@@ -220,7 +385,7 @@ def _get_career(sim_info):
             return None
         for career in tracker.careers.values():
             return {
-                "name": career.__class__.__name__.replace("_", " ").title(),
+                "name": _prettify(_tuning_name(career)),
                 "level": getattr(career, "level", 0),
             }
     except Exception:
@@ -372,6 +537,12 @@ def build_context_dict(sim_info):
         "mood": _get_mood(sim_info),
         "needs": _get_needs(sim_info),
         "traits": _get_traits(sim_info),
+        # The rest of the game-authored identity. LIVE, never copied into `profile`: the game owns
+        # these facts, so duplicating them into an editable soul would let the two disagree the
+        # moment a Sim gains a trait or finishes an aspiration.
+        "aspiration": _get_aspiration(sim_info),
+        "aspiration_options": _get_aspiration_options(sim_info),
+        "preferences": _get_preferences(sim_info),
         "skills": _get_skills(sim_info),
         "career": _get_career(sim_info),
         "relationships": _get_relationships(sim_info),

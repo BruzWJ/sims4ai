@@ -179,7 +179,6 @@ function harness(
   index.put('e1', trace, [{ id: 't1', name: 'act', args: { action_id: 'a-eat' } }])
 
   const restExtra: Partial<ResumeDeps> = {}
-  if (extra.recordPrompts !== undefined) restExtra.recordPrompts = extra.recordPrompts
   if (extra.maxHops !== undefined) restExtra.maxHops = extra.maxHops
 
   return {

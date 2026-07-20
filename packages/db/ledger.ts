@@ -218,3 +218,52 @@ export function exceedsBudget(spent: string, budget: string | null): boolean {
   // cent off on "have I hit my cap" is immaterial.
   return a >= b
 }
+
+/* ─── the soul ─────────────────────────────────────────────────────────────── */
+
+/**
+ * Record which sim-week a Sim was first seen in, WITHOUT reflecting on it.
+ *
+ * A Sim that has never been seen has nothing to reflect on — a soul written about an empty life is
+ * noise, and worse, it is the model inventing a person rather than describing one. So first sight
+ * only marks the clock; the first real reflection lands a week later.
+ */
+export async function seedSoulWeek(db: Db, scope: Scope, week: number): Promise<void> {
+  await db.execute(sql`
+    UPDATE sim.config SET soul_week = ${week}
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND soul_week IS NULL`)
+}
+
+/**
+ * Buy exactly one sim-week of reflection, or lose the race.
+ *
+ * ONE STATEMENT, like every other correctness primitive in this file. Reflection costs a model
+ * call, and the heartbeat fans out across a household on a timer — so two events can arrive for the
+ * same Sim in the same week concurrently. Read-then-write would let both through and the Sim would
+ * reflect twice, paying twice and amending its own soul on top of an amendment it has not seen.
+ *
+ * `soul_week < week`, NOT `<>`: reloading a save rewinds the sim clock, and a rewind must never
+ * re-buy a week already paid for. `IS NOT NULL` because a Sim that has never been seeded is not
+ * eligible — {@link seedSoulWeek} handles first sight.
+ */
+export async function claimSoulWeek(db: Db, scope: Scope, week: number): Promise<boolean> {
+  const rows = await db.execute(sql`
+    UPDATE sim.config SET soul_week = ${week}
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
+      AND soul_week IS NOT NULL AND soul_week < ${week}
+    RETURNING 1`)
+  return (rows as unknown as unknown[]).length > 0
+}
+
+/**
+ * Write the Sim's amended soul. The ONLY write path for the `soul` column.
+ *
+ * The control-plane PATCH route refuses them (`z.strictObject`) and the UI renders them read-only,
+ * so a human cannot reach here. A soul a researcher wrote is not evidence of anything a model did.
+ */
+export async function writeSoul(db: Db, scope: Scope, soul: string): Promise<void> {
+  await db.execute(sql`
+    UPDATE sim.config SET soul = ${soul}, updated_at = now()
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}`)
+}
+

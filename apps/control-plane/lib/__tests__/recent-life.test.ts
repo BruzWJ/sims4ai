@@ -22,9 +22,9 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { formatRecentLife, loadRecentLife, WINDOW, type LifeEntry } from '../recent-life'
 
-// Either variable — gating only on SIMS4AI_TEST_DATABASE_URL is how the Postgres suite once skipped
-// silently in every run while 'tests pass' was reported.
-const url = process.env.SIMS4AI_TEST_DATABASE_URL ?? process.env.DATABASE_URL
+import { testDbUrl } from './test-db'
+
+const url = testDbUrl()
 
 /* ─── the formatter — pure, no database ────────────────────────────────────── */
 
@@ -198,6 +198,17 @@ describeDb('loadRecentLife (postgres)', () => {
 
     expect(got).toHaveLength(6)
     expect(got.map((e) => e.action)).toContain('Day 6')
+  })
+
+  it('the reflection lower bound excludes events from before the last reflection', async () => {
+    // The weekly reflection reads everything SINCE it last reflected — a lower bound on abs_ticks.
+    // An ordinary turn has no lower bound and sees the 24 most recent; the reflection is the only
+    // caller that passes `sinceAbsTicks`, so this pins that the SQL clause actually filters.
+    await decide({ outcome: 'act', usedLlm: true, action: 'Old week', ts: 9000, absTicks: 1000 })
+    await decide({ outcome: 'act', usedLlm: true, action: 'This week', ts: 9001, absTicks: 5000 })
+
+    const got = await loadRecentLife(db, scope, { sinceAbsTicks: 4000 })
+    expect(got.map((e) => e.action)).toEqual(['This week'])
   })
 
   it('hides a future the save undid, when the clock rewinds', async () => {

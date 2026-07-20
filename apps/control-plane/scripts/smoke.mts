@@ -11,7 +11,7 @@ import { db } from '../../../packages/db/index'
 import { configureSim, listSims, setSimStatus } from '../lib/control'
 
 const BASE = process.env.SIMS4AI_SMOKE_BASE ?? 'http://127.0.0.1:8765'
-const TOKEN = process.env.SIMS4AI_TOKEN ?? ''
+const TOKEN = process.env.SIMS4AI_API_KEY ?? ''
 
 const PLAYER = 'smoke-player'
 const SIM = '7700'
@@ -69,7 +69,7 @@ async function post(path: string, body: unknown) {
 }
 
 async function main(): Promise<void> {
-  console.log(`\nSimAI end-to-end smoke — ${BASE}\n`)
+  console.log(`\nSims4AI end-to-end smoke — ${BASE}\n`)
 
   // 1. Liveness. The one unauthenticated endpoint; the mod uses it to tell "server down" from
   //    "server rejected me", which are different things to show a player.
@@ -104,7 +104,7 @@ async function main(): Promise<void> {
   const configured = await configureSim(db, { playerId: PLAYER, simId: SIM }, {
     provider: 'openrouter', model: 'openai/gpt-4o-mini', maxLlmCallsPerHour: 40,
   })
-  check('status promoted to "ready"', configured.status === 'ready', configured.status)
+  check('status promoted to "paused"', configured.status === 'paused', configured.status)
 
   const stillIdle = await post('/v1/events', gameEvent('queue_idle'))
   check(
@@ -115,8 +115,8 @@ async function main(): Promise<void> {
 
   // 4. Start it. Only now may it act.
   console.log('\n4. operator presses Start')
-  const started = await setSimStatus(db, { playerId: PLAYER, simId: SIM }, 'running')
-  check('status is "running"', started?.status === 'running', started?.status ?? 'null')
+  const started = await setSimStatus(db, { playerId: PLAYER, simId: SIM }, 'enabled')
+  check('status is "enabled"', started?.status === 'enabled', started?.status ?? 'null')
 
   const acted = await post('/v1/events', gameEvent('queue_idle'))
   const decision = String(acted.json['decision'] ?? '')
@@ -149,7 +149,7 @@ async function main(): Promise<void> {
 
   // 7. Stop it. Same field the UI writes; no push to the game required.
   console.log('\n7. operator presses Stop')
-  await setSimStatus(db, { playerId: PLAYER, simId: SIM }, 'stopped')
+  await setSimStatus(db, { playerId: PLAYER, simId: SIM }, 'paused')
   const afterStop = await post('/v1/events', gameEvent('queue_idle'))
   check('a stopped Sim is disabled', afterStop.json['decision'] === 'disabled',
     String(afterStop.json['decision']))
@@ -164,7 +164,10 @@ async function main(): Promise<void> {
   const outcomes = rows as unknown as { outcome: string; n: number }[]
   console.log('  recorded outcomes:', outcomes.map((r) => `${r.outcome}=${r.n}`).join(' ') || '(none)')
   const names = new Set(outcomes.map((r) => r.outcome))
-  check('gated events were recorded, not dropped', names.has('unconfigured'))
+  // Inverted deliberately. A Sim that is not `enabled` is now refused ABOVE the recorder, so it
+  // leaves no run, session, event or decision — the human is playing it by hand and is not part of
+  // any experiment. This used to assert the opposite and could no longer pass.
+  check('a not-running Sim left no trace at all', !names.has('unconfigured') && !names.has('disabled'))
   check('fast_forward recorded distinctly from noop', names.has('fast_forward'))
   check('the action itself was recorded', names.has('drive') || names.has('act'))
 

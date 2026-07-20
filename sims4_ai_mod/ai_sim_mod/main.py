@@ -4,6 +4,7 @@
 #   - POSTs to the sidecar
 #   - renders replies in-game
 
+import logging
 import threading
 import uuid
 
@@ -11,6 +12,7 @@ import sims4.commands
 
 from . import (
     available_actions,
+    config,
     event_hooks,
     http_client,
     lifecycle,
@@ -19,6 +21,8 @@ from . import (
 )
 from . import sim_context as _sim_context
 from .chat_ui import show_cheat_output, show_sim_message
+
+_log = logging.getLogger("sims4ai.main")
 
 
 def build_context_dict(sim_info):
@@ -38,14 +42,13 @@ def get_active_sim_info():
 def get_driven_sims():
     """Every Sim this install may live — the whole household, selected or not.
 
-    The mod does not know which Sims the operator has STARTED; that is database state and lives on
-    the server. So it reports for all of them and the server decides, returning `disabled` for a
-    Sim that is not running. Caching the enabled set here would be a second copy of the truth that
-    goes stale the moment somebody presses Start in the control plane.
+    The mod does not know which Sims are ENABLED; that is database state and lives on the server.
+    So it reports for all of them and the server decides. Caching the enabled set here would be a
+    second copy of the truth that goes stale the moment somebody enables a Sim in the control plane.
 
-    Emitting for a stopped Sim costs one request that is refused early, before any model call. The
-    per-Sim floor here and `min_response_interval_s` on the server both bound how often that can
-    happen.
+    Emitting for a paused Sim costs one request that is refused before any work — the server writes
+    nothing at all for it. The per-Sim floor here and `min_response_interval_s` on the server both
+    bound how often that can happen.
     """
     try:
         roster = _sim_context.household_sim_infos()
@@ -77,20 +80,6 @@ def _async(fn, *args, **kwargs):
     t.start()
 
 
-# Sidecar mode, cached (refreshed from /v1/status). Default 'autonomous' — the research posture.
-# Read on the sim thread from the interaction hook, so it must never trigger a blocking HTTP call.
-_MODE_CACHE = {"mode": "autonomous"}
-
-
-def _refresh_mode():
-    try:
-        m = http_client.get_status_scoped(None).get("mode")
-        if m:
-            _MODE_CACHE["mode"] = m
-    except Exception:
-        pass
-
-
 
 _FRIENDLY_ERRORS = {
     "SIDECAR_UNREACHABLE": "[plug] Sims4AI server isn't reachable. Check it's running and that your URL/key are set.",
@@ -99,7 +88,6 @@ _FRIENDLY_ERRORS = {
     "RATE_LIMITED": "*Ugh, my brain is overloaded... try again in a sec.*",
     "TIMEOUT": "*...sorry, I spaced out. Ask again?*",
     "TOOL_BLOCKED": "*I'm not allowed to do that right now.*",
-    "PLAYER_PRIORITY_LOCK": "*you just told me to do something - let me finish first.*",
     "NOT_YOUR_SIM": "[key] This Sim belongs to another account.",
     "UNCONFIGURED": "*I don't have a mind yet - pick a model for me in the control plane.*",
 }
@@ -132,11 +120,9 @@ def cmd_chat(*args, _connection=None):
         return
 
     sim_name = "%s %s" % (sim_info.first_name, sim_info.last_name)
-    if _MODE_CACHE["mode"] == "autonomous":
-        # Not a command — an intrusive thought the AI may act on or dismiss.
-        show_cheat_output("[Sims4AI] intrusive thought -> %s: %s" % (sim_name, message), _connection)
-    else:
-        show_cheat_output("[Sims4AI] You -> %s: %s" % (sim_name, message), _connection)
+    # Always an intrusive thought, never a command. There is no second mode to branch on: the Sim
+    # may act on this or dismiss it, and that is the whole point of the surface.
+    show_cheat_output("[Sims4AI] intrusive thought -> %s: %s" % (sim_name, message), _connection)
     show_cheat_output("[Sims4AI] %s is thinking..." % sim_name, _connection)
 
     body = {
@@ -169,10 +155,10 @@ def cmd_chat(*args, _connection=None):
 
 @sims4.commands.Command("ai.status", command_type=sims4.commands.CommandType.Live)
 def cmd_status(_connection=None):
-    """Read-only research instrument: sidecar/provider health + this Sim's live state + budget."""
+    """Read-only instrument: server health + this Sim's live state + budget."""
     sim_info = get_active_sim_info()
     show_cheat_output("=" * 50, _connection)
-    show_cheat_output("[Sims4AI] Sidecar status", _connection)
+    show_cheat_output("[Sims4AI] status", _connection)
     show_cheat_output("=" * 50, _connection)
     try:
         # `get_status_scoped(None)` for the no-Sim case, NOT `get_status()` — that function was
@@ -182,12 +168,9 @@ def cmd_status(_connection=None):
     except http_client.SimAIClientError as e:
         _handle_client_error(e, _connection)
         return
-    if st.get("mode"):
-        _MODE_CACHE["mode"] = st["mode"]
     for entry in st.get("chain", []):
         flag = "ok" if entry.get("healthy") else ("FAIL: %s" % entry.get("last_error"))
         show_cheat_output("  %s: %s" % (entry.get("name"), flag), _connection)
-    show_cheat_output("  mode:     %s" % st.get("mode"), _connection)
     show_cheat_output("  autonomy: %s" % st.get("autonomy"), _connection)
     show_cheat_output("  memory:   %s" % st.get("memory_provider"), _connection)
     live = st.get("live", {}) or {}
@@ -233,6 +216,13 @@ def cmd_help(_connection=None):
 # Wrapped in try/except because this runs at import time inside the game's loader: an exception
 # here would fail the whole mod rather than degrade one feature.
 try:
+    # Create <SIMS4AI_HOME>/api_key before anything else, so the very first thing a new install
+    # does is put the file where the player has to paste their key — resolved by this process, on
+    # the OS the game is running on. They no longer have to work out whether that means Windows or
+    # WSL; they open the file that appeared and paste into it.
+    _key_path = config.ensure_home()
+    _log.warning("[Sims4AI] API key file: %s", _key_path)
+
     event_hooks.configure(
         active_sim=get_active_sim_info,
         driven_sims=get_driven_sims,

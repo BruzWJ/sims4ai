@@ -28,10 +28,10 @@ import type { Db } from '../../../packages/db/index'
 
 /** Mirrors SIM_STATUSES in db/schema.ts. Duplicated as a type so this module has no value import
  *  of the schema — see the file header on why the SQL here is hand-written. */
-export type SimStatus = 'unconfigured' | 'ready' | 'running' | 'stopped'
+export type SimStatus = 'unconfigured' | 'paused' | 'enabled'
 
 /** Only a Sim in this state acts. Everything else is inert by construction. */
-const RUNNING: SimStatus = 'running'
+const ENABLED: SimStatus = 'enabled'
 
 export interface SimScope {
   playerId: string
@@ -54,10 +54,9 @@ export interface SimConfig {
   minResponseIntervalS: number | null
   /** Decimal STRING, never a float — PORTING.md A1. Money does not survive binary rounding. */
   budgetUsd: string | null
-  /** The editable "soul": seeded from the game once, then owned by the human in the UI. */
-  profile: string | null
-  goals: string | null
-  routine: string | null
+  /** The agent-written "soul" — the Sim's understanding of itself. Read-only to humans. */
+  soul: string | null
+  soulWeek: number | null
   params: Record<string, unknown>
 }
 
@@ -66,14 +65,14 @@ export interface SimConfig {
  * cached config for 5s to keep the event path off the database.
  *
  * That cache was safe in a single long-lived process. Next.js is not one: the UI route that writes
- * `status = 'stopped'` and the event route that reads it can execute in different workers or
+ * `status = 'paused'` and the event route that reads it can execute in different workers or
  * instances, so the write that matters could not invalidate the reader's copy. The failure mode is
  * exactly the one this module exists to prevent — a Sim a human just stopped keeps spending for
  * the length of the TTL. `registerSim` is a single indexed upsert on the primary key; pay for it.
  */
 
 const COLUMNS = sql`user_id, player_id, sim_id, sim_name, household_id, household_name, status, provider, model,
-                    autonomy, max_llm_calls_per_hour, min_response_interval_s, budget_usd, params, profile, goals, routine`
+                    autonomy, max_llm_calls_per_hour, min_response_interval_s, budget_usd, params, soul, soul_week`
 
 /**
  * Resolve this Sim's config, creating an `unconfigured` row on first sight.
@@ -132,7 +131,7 @@ export async function listSims(db: Db, userId?: string | null): Promise<SimConfi
  * have to model that transition itself. A Sim already `running` stays running.
  *
  * `status` is NOT writable here even though it is part of `SimConfig`: routing it through this
- * function would let `{status: 'running'}` start a Sim with no model, walking straight around the
+ * function would let `{status: 'enabled'}` start a Sim with no model, walking straight around the
  * refusal in `setSimStatus` and defeating PORTING.md F2. `playerId`/`simId` are not writable
  * either — they are the primary key, and setting them moves the row rather than editing it.
  */
@@ -155,13 +154,11 @@ export async function configureSim(
   // Cast, and keep the value a string the whole way down. Never Number() it — PORTING.md A1.
   if ('budgetUsd' in fields) sets.push(sql`budget_usd = ${fields.budgetUsd ?? null}::numeric`)
   if ('params' in fields) sets.push(sql`params = ${toJson(fields.params)}::jsonb`)
-  // The editable soul. These were added to the schema and to SimConfig but had no branch here,
-  // so the UI sent them, the route forwarded them, and this function silently dropped them — the
-  // columns stayed NULL forever and the model never saw a human-authored character sheet. The
-  // failure was invisible because the prompt builders correctly render nothing for empty text.
-  if ('profile' in fields) sets.push(sql`profile = ${fields.profile ?? null}`)
-  if ('goals' in fields) sets.push(sql`goals = ${fields.goals ?? null}`)
-  if ('routine' in fields) sets.push(sql`routine = ${fields.routine ?? null}`)
+  // NOTE: `soul` is NOT set here — it is agent-only, written through writeSoul() in the ledger.
+  // Life goals are not ours to store at all: they are the game's aspiration system, which the Sim
+  // steers by calling set_aspiration during reflection. A human configures the model, budget and
+  // tempo; the Sim authors who it is, and the game tracks what it is working towards.
+
   // Persisted, never trusted: whether this caller MAY own the Sim is lib/auth.ts's decision, and
   // it has already been made by the time we get here.
   if ('userId' in fields) sets.push(sql`user_id = ${fields.userId ?? null}`)
@@ -182,7 +179,7 @@ export async function configureSim(
     UPDATE sim.config
     SET ${sql.join(sets, sql`, `)},
         status = CASE WHEN status = 'unconfigured' AND ${effectiveModel} IS NOT NULL
-                      THEN 'ready' ELSE status END,
+                      THEN 'paused' ELSE status END,
         updated_at = now()
     WHERE player_id = ${scope.playerId} AND sim_id = ${scope.simId}
     RETURNING ${COLUMNS}`
@@ -212,9 +209,9 @@ export async function setSimStatus(
   status: SimStatus,
 ): Promise<SimConfig | null> {
   const rows = await db.execute(
-    status === RUNNING
+    status === ENABLED
       ? sql`
-        UPDATE sim.config SET status = ${RUNNING}, updated_at = now()
+        UPDATE sim.config SET status = ${ENABLED}, updated_at = now()
         WHERE player_id = ${scope.playerId} AND sim_id = ${scope.simId} AND model IS NOT NULL
         RETURNING ${COLUMNS}`
       : sql`
@@ -230,8 +227,8 @@ export function isPlayable(c: SimConfig): boolean {
   return Boolean(c.model)
 }
 
-export function isRunning(c: SimConfig): boolean {
-  return c.status === RUNNING
+export function isEnabled(c: SimConfig): boolean {
+  return c.status === ENABLED
 }
 
 /* ─── row mapping ──────────────────────────────────────────────────────────── */
@@ -251,9 +248,8 @@ interface ConfigRow {
   min_response_interval_s: number | null
   budget_usd: string | number | null
   params: unknown
-  profile: string | null
-  goals: string | null
-  routine: string | null
+  soul: string | null
+  soul_week: number | null
 }
 
 /** `db.execute` is typed as anonymous records; the column list is fixed by `COLUMNS` above. */
@@ -308,9 +304,8 @@ function toConfig(row: ConfigRow): SimConfig {
     // String(), never parseFloat() — PORTING.md A1. numeric(12,4) holds more precision than a
     // double does, and the error compounds across thousands of calls.
     budgetUsd: row.budget_usd == null ? null : String(row.budget_usd),
-    profile: (row.profile as string | null) ?? null,
-    goals: (row.goals as string | null) ?? null,
-    routine: (row.routine as string | null) ?? null,
+    soulWeek: row.soul_week == null ? null : Number(row.soul_week),
+    soul: (row.soul as string | null) ?? null,
     params: (params ?? {}) as Record<string, unknown>,
   }
 }

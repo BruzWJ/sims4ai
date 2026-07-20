@@ -47,12 +47,9 @@ export default async function SimsPage() {
     budgetUsd: s.budgetUsd,
     maxLlmCallsPerHour: s.maxLlmCallsPerHour,
     minResponseIntervalS: s.minResponseIntervalS,
-    // The soul, as the prompt layers will read it — see formatCharacterSheet / formatGoalsRoutine
-    // in lib/prompts.ts. Null means the layer is omitted entirely, which is why the editor must
-    // never turn a cleared field into ''.
-    profile: s.profile,
-    goals: s.goals,
-    routine: s.routine,
+    // Read-only in the UI: the Sim wrote it. The Sim's life goal is the game's aspiration, shown
+    // in the character sheet on the game side, not stored here.
+    soul: s.soul,
     lastSeenIso: seen.get(key(s.playerId, s.simId)) ?? null,
   }))
 
@@ -89,6 +86,7 @@ async function lastSeenByScope(userId: string | null): Promise<Map<string, strin
 
   return new Map(rows.map((r) => [key(r.playerId, r.simId), r.lastSeen.toISOString()]))
 }
+
 
 /* ─── who is asking ────────────────────────────────────────────────────────── */
 

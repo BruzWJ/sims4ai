@@ -446,16 +446,13 @@ describe('non-finite numbers (B4)', () => {
 /* ─── content addressing ───────────────────────────────────────────────────── */
 
 describe('content addressing', () => {
-  it('gives byte-identical text the same digest, so a repeated prompt crosses the wire once', () => {
+  it('gives byte-identical text the same digest, so a repeated response crosses the wire once', () => {
     const recorder = new MemoryRecorder()
-    const prompt = 'x'.repeat(2500)
+    const response = 'x'.repeat(2500)
     for (let i = 0; i < 3; i += 1) {
-      new DecisionTrace(recorder, body(), silent).llmCall(
-        {},
-        { promptLayers: [{ kind: 'personality', text: prompt }] },
-      )
+      new DecisionTrace(recorder, body(), silent).llmCall({}, { responseText: response })
     }
-    const digests = recorder.of('llm_call').map((c) => c.promptLayers[0]?.digest)
+    const digests = recorder.of('llm_call').map((c) => c.responseText?.digest)
     expect(new Set(digests).size).toBe(1)
   })
 
@@ -476,14 +473,15 @@ describe('completeness (D1, D2)', () => {
     const trace = new DecisionTrace(recorder, body(), silent)
 
     trace.begin() // must happen first, unconditionally
-    // …autonomy is off, so the request ends here:
-    trace.decision('disabled')
+    // …a gate ends the request here. `off_lot` rather than the old 'disabled': a not-running Sim
+    // is now refused above the recorder entirely, so it never reaches a trace at all.
+    trace.decision('off_lot')
 
     const [event] = recorder.of('event')
     const [decision] = recorder.of('decision')
     expect(event).toBeDefined()
     expect(event?.type).toBe('sim.idle')
-    expect(decision?.outcome).toBe('disabled')
+    expect(decision?.outcome).toBe('off_lot')
     // The decision points at the event it came from (soft link, C3).
     expect(decision?.eventUid).toBe(event?.eventUid)
   })
@@ -536,7 +534,6 @@ describe('completeness (D1, D2)', () => {
 
     const [decision] = recorder.of('decision')
     expect(decision).toMatchObject({ actionsOffered: 12, actionsBlocked: 3, actionsRanked: 9 })
-    expect(decision?.actionMenu?.body).toBe('[a1] Make Espresso')
   })
 
   it('menu(ranked omitted) leaves a previously recorded rank alone', () => {

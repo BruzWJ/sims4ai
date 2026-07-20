@@ -92,11 +92,6 @@ async function authorize(user: { userId: string }, scope: SimScope): Promise<Aut
  * number is still accepted (A1 also says be tolerant on input), but it is converted with
  * `String()` and never with arithmetic.
  */
-/**
- * The three SOUL fields are bounded because every one of them is pasted into the system prompt on
- * every single turn — an unbounded profile is not a storage problem, it is a bill.
- */
-const SOUL_MAX = 8_000
 
 const configureBody = z.strictObject({
   model: z.string().max(200).nullable().optional(),
@@ -105,9 +100,10 @@ const configureBody = z.strictObject({
   // 0 is not a valid pace — it means "no gate", which is what `null` says unambiguously.
   minResponseIntervalS: z.number().int().min(1).max(86_400).nullable().optional(),
   budgetUsd: z.union([z.string(), z.number()]).nullable().optional(),
-  profile: z.string().max(SOUL_MAX).nullable().optional(),
-  goals: z.string().max(SOUL_MAX).nullable().optional(),
-  routine: z.string().max(SOUL_MAX).nullable().optional(),
+  // NO profile/goals/routine. The soul is the AGENT's, not the operator's: a human editing it
+  // would be authoring the personality the experiment exists to observe. Humans can read it in
+  // /sims; only the Sim may change it. Rejected here rather than ignored, so a stale client that
+  // still sends them fails loudly instead of appearing to save.
 })
 
 /** Plain decimal only, within numeric(12,4). No exponents, no signs, no `Infinity`. */
@@ -149,16 +145,6 @@ function toFields(body: z.infer<typeof configureBody>, budget: string | null): P
   if (body.minResponseIntervalS !== undefined) fields.minResponseIntervalS = body.minResponseIntervalS
   if (body.budgetUsd !== undefined) fields.budgetUsd = budget
 
-  /**
-   * Blank collapses to NULL, and that distinction is load-bearing. lib/prompts.ts emits each of
-   * these layers only when its text is non-empty, so a stored `''` and a stored NULL read the same
-   * to the model — but `''` is a value the UI would show back as "set", leaving the human editing a
-   * field they believe is doing something. One representation for absent.
-   */
-  for (const key of ['profile', 'goals', 'routine'] as const) {
-    const value = body[key]
-    if (value !== undefined) fields[key] = value === null ? null : value.trim() || null
-  }
   return fields
 }
 
@@ -222,7 +208,7 @@ async function configure(scope: SimScope, current: SimConfig, raw: unknown) {
   // Clearing the model of a RUNNING Sim would leave it running with nothing to call.
   // `configureSim` promotes unconfigured → ready but never demotes, so it cannot catch this
   // itself. Refuse loudly instead of creating a row whose status lies (PORTING.md F2).
-  if (fields.model === null && current.status === 'running') {
+  if (fields.model === null && current.status === 'enabled') {
     return Response.json(
       { error: 'stop the Sim before removing its model' },
       { status: 409 },
@@ -234,7 +220,7 @@ async function configure(scope: SimScope, current: SimConfig, raw: unknown) {
 }
 
 async function runControl(scope: SimScope, action: 'start' | 'stop') {
-  const updated = await setSimStatus(db, scope, action === 'start' ? 'running' : 'stopped')
+  const updated = await setSimStatus(db, scope, action === 'start' ? 'enabled' : 'paused')
 
   // `setSimStatus` refuses to start a Sim with no model in its WHERE clause and reports that as
   // null. Existence was already established by `authorize`, so on the start path null can only
