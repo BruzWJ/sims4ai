@@ -178,3 +178,33 @@ describe('installKey', () => {
     expect(r.path).toBe(join(home, 'api_key'))
   })
 })
+
+describe('uninstall — filesystem only', () => {
+  it('removes the mod script and the key file, and reports what it removed', async () => {
+    const { uninstall } = await import('../install-key')
+    // Plant both artifacts and the key file where the resolvers point.
+    writeFileSync(join(mods, 'Sims4AI.ts4script'), 'mod')
+    writeFileSync(join(home, 'api_key'), 'sims4ai_key')
+
+    const r = uninstall()
+    expect(existsSync(join(mods, 'Sims4AI.ts4script'))).toBe(false)
+    expect(existsSync(join(home, 'api_key'))).toBe(false)
+    expect(r.removed).toContain(join(mods, 'Sims4AI.ts4script'))
+    expect(r.removed).toContain(join(home, 'api_key'))
+  })
+
+  it('also removes a pre-rename SimAI.ts4script so nothing is left to load', async () => {
+    const { uninstall } = await import('../install-key')
+    writeFileSync(join(mods, 'SimAI.ts4script'), 'old')
+    expect(uninstall().removed).toContain(join(mods, 'SimAI.ts4script'))
+  })
+
+  it('is idempotent — uninstalling when nothing is installed succeeds with an empty list', async () => {
+    const { uninstall } = await import('../install-key')
+    expect(uninstall().removed).toEqual([])
+    // And a second call after a real uninstall is also empty, never an error.
+    writeFileSync(join(home, 'api_key'), 'k')
+    uninstall()
+    expect(uninstall().removed).toEqual([])
+  })
+})
