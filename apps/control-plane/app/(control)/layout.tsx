@@ -46,8 +46,7 @@ export default async function ControlLayout({
       <div className="min-h-svh bg-background text-foreground">
         <header className="border-b">
           <div className="mx-auto flex w-full max-w-6xl items-center gap-3 px-6 py-3">
-            <span className="font-heading text-sm font-medium">Sims4AI</span>
-            <span className="text-xs text-muted-foreground">control plane</span>
+            <span className="h-7 font-heading text-lg font-medium">Sims4AI</span>
             <nav className="ml-4 flex items-center gap-3 text-xs">
               <a href="/sims" className="text-muted-foreground hover:text-foreground">Sims</a>
               <a href="/settings" className="text-muted-foreground hover:text-foreground">Settings</a>
