@@ -1,3 +1,5 @@
+import { join } from 'node:path'
+
 import type { NextConfig } from 'next'
 
 // Next reads `.env` relative to THIS directory, not the workspace root — so the repo-root `.env`
@@ -10,8 +12,14 @@ loadRootEnv()
 
 const nextConfig: NextConfig = {
   // Next infers the workspace root from the nearest lockfile and was picking one OUTSIDE this
-  // repo, which it warned about on every start. This repo is the root.
-  turbopack: { root: __dirname },
+  // repo, which it warned about on every start.
+  //
+  // This MUST be the repo root, not `__dirname`. Turbopack will not resolve a module outside its
+  // root, and every server module here imports `../../../packages/db/index` — so setting this to
+  // the app directory turned a cosmetic startup warning into "Module not found: Can't resolve
+  // '../../../packages/db/index'" on every page that touches the database. Typecheck and the test
+  // suite both stayed green throughout, because neither goes through Turbopack's resolver.
+  turbopack: { root: join(__dirname, '..', '..') },
 
   async rewrites() {
     return [
