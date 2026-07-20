@@ -194,3 +194,45 @@ export async function installKey(deps: InstallDeps): Promise<InstallResult> {
 
   return { id: created.id, name, path: home.keyFile, origin: home.origin, mod }
 }
+
+/* ─── uninstall ────────────────────────────────────────────────────────────── */
+
+export interface UninstallResult {
+  /** Every file actually removed, absolute paths — so the UI can show what happened. */
+  removed: string[]
+}
+
+/**
+ * Remove the mod script and the API-key file from this machine.
+ *
+ * The FILESYSTEM ONLY — the inverse of what installKey wrote to disk. It does NOT revoke the key,
+ * touch the database, or delete the account: a key still works until it is revoked, and the Sims
+ * are still there. This is "take the mod off this computer", nothing more.
+ *
+ * Removes BOTH mod artifacts (the current `Sims4AI.ts4script` and any pre-rename `SimAI.ts4script`)
+ * so nothing is left for the game to load. Missing files are not an error — uninstalling twice, or
+ * uninstalling something that was never installed, both succeed with a shorter list.
+ */
+export function uninstall(): UninstallResult {
+  const removed: string[] = []
+  const targets: string[] = []
+
+  const mods = modsDir()
+  if (mods !== null) {
+    targets.push(join(mods, 'Sims4AI.ts4script'), join(mods, 'SimAI.ts4script'))
+  }
+  targets.push(gameHome().keyFile)
+
+  for (const path of targets) {
+    try {
+      // `rmSync` with force:false throws ENOENT for a missing file, which is how we learn whether
+      // it was actually there. Anything else (a permissions error) also throws and is skipped — an
+      // uninstall must not fail loudly over one file it could not remove.
+      rmSync(path)
+      removed.push(path)
+    } catch {
+      // Not there, or not removable. Nothing to report for this one.
+    }
+  }
+  return { removed }
+}
