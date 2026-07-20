@@ -166,3 +166,56 @@ def test_emit_all_keeps_going_when_one_sim_fails(monkeypatch):
 
     # One Sim failing must not cost the rest of the household its heartbeat.
     assert eh.emit_all("heartbeat", now=600.0) == 2
+
+
+# ── Perception must exclude the researcher ──────────────────────────────────
+# The AI's life has to be uncontaminated by human play: it never learns that a person clicked.
+# It also must not re-perceive its own dispatched action, which it already learns through the
+# tool-result round trip — otherwise every action is remembered twice.
+
+class _Interaction:
+    def __init__(self, autonomous):
+        self.sim = object()
+        self.affordance = object()
+        self.target = None
+        self.is_autonomous = autonomous
+
+
+def _capture(monkeypatch):
+    seen = []
+    monkeypatch.setattr(eh, "_notice", lambda *a, **kw: seen.append(kw.get("autonomous")))
+    return seen
+
+
+def test_engine_chosen_interactions_are_perceived(monkeypatch):
+    seen = _capture(monkeypatch)
+    eh._notice_interaction(_Interaction(autonomous=True))
+    assert seen == [True]
+
+
+def test_a_human_click_is_never_perceived(monkeypatch):
+    """A player-directed interaction arrives non-autonomous. The Sim must not see it."""
+    seen = _capture(monkeypatch)
+    eh._notice_interaction(_Interaction(autonomous=False))
+    assert seen == []
+
+
+def test_our_own_dispatch_is_not_double_counted(monkeypatch):
+    """We push with SOURCE_SCRIPT_WITH_USER_INTENT, so our acts are non-autonomous too."""
+    seen = _capture(monkeypatch)
+    eh._notice_interaction(_Interaction(autonomous=False))
+    assert seen == []
+
+
+def test_an_unattributable_interaction_is_dropped_not_guessed(monkeypatch):
+    """No `is_autonomous` means we cannot tell the researcher from the world. Dropping is
+    recoverable (the heartbeat still runs); guessing wrong invalidates the run."""
+    seen = _capture(monkeypatch)
+
+    class _NoSource:
+        sim = object()
+        affordance = object()
+        target = None
+
+    eh._notice_interaction(_NoSource())
+    assert seen == []

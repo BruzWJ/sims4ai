@@ -59,10 +59,20 @@ def fake_game(monkeypatch, tmp_path):
     commands_mod = types.ModuleType("sims4.commands")
     cheat_outputs = []
 
-    def _output(text, _connection):
-        cheat_outputs.append(text)
+    def _output(_text, _connection):
+        # EA's real `output` is `def output(s, context): pass`. Keeping a capturing stub here is
+        # what let the mod ship mute: the test observed a function the game ignores.
+        raise AssertionError("sims4.commands.output is a no-op in the engine; use CheatOutput")
+
+    class _CheatOutput:
+        def __init__(self, _connection):
+            pass
+
+        def __call__(self, text):
+            cheat_outputs.append(text)
 
     commands_mod.output = _output
+    commands_mod.CheatOutput = _CheatOutput
 
     def _command(_name, command_type=None):
         def deco(fn):

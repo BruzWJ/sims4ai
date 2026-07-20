@@ -251,17 +251,41 @@ def install():
             return False
         try:
             @_injector.inject_to(AffordanceObjectPair, "execute_interaction")
-            def _world_watch(original, interaction, *a, **kw):
+            def _world_watch(original, *a, **kw):
+                # PASS THROUGH VERBATIM. Never name, reorder or drop the engine's positional
+                # arguments. Decompiled EA source says `execute_interaction` is a staticmethod
+                # taking one argument, but that is decompiled source and not the build on any
+                # given player's machine — and naming parameters is precisely what broke every
+                # interaction in the game once already. This wrapper is correct whether the
+                # method is `staticmethod(interaction)` or `method(self, interaction)`, and
+                # survives a future EA signature change. Perception finds what it needs by
+                # SHAPE, below.
                 try:
-                    _notice_interaction(interaction)
+                    _notice_interaction(_find_interaction(a))
                 except Exception:
                     pass
-                return original(interaction, *a, **kw)
+                # Deliberately NOT wrapped in try/except: swallowing an engine error here would
+                # turn a loud failure into interactions that silently do nothing, which is the
+                # exact bug this replaces and the hardest kind to diagnose.
+                return original(*a, **kw)
 
             _INSTALLED = True
             return True
         except Exception:
             return False
+
+
+def _find_interaction(args):
+    """The interaction among the engine's positional args, identified by SHAPE not by position.
+
+    Under a staticmethod it is `args[0]`; under an instance method `args[0]` is the AffordanceObjectPair
+    and the interaction is `args[1]`. An AOP carries no `.sim`, so the shape separates them with no
+    guess about which calling convention the running build uses.
+    """
+    for a in args:
+        if getattr(a, "sim", None) is not None and getattr(a, "affordance", None) is not None:
+            return a
+    return None
 
 
 def _notice_interaction(interaction):
@@ -286,8 +310,31 @@ def _notice_interaction(interaction):
     affordance = getattr(interaction, "affordance", None)
     if affordance is None:
         return
-    _notice(sim, affordance, getattr(interaction, "target", None),
-            autonomous=bool(getattr(interaction, "is_autonomous", False)))
+
+    # ── ONLY WHAT THE WORLD DID ON ITS OWN ───────────────────────────────────
+    # `is_autonomous` is true exactly when the ENGINE chose the interaction. Everything else was
+    # directed by somebody, and there are only two somebodies:
+    #
+    #   the human, clicking     — the Sim must never learn of it. The whole point of the research
+    #                             is a life the model lived; an event stream containing the
+    #                             researcher's clicks is a contaminated one, and the model would
+    #                             be reacting to a hand it cannot see.
+    #   us, dispatching an act  — already known through the tool-result round trip. Noticing it
+    #                             here as well would record every action twice, so the Sim would
+    #                             remember doing everything two times over.
+    #
+    # One check covers both, because both arrive non-autonomous: the player's click is
+    # SOURCE_PIE_MENU and our own push is SOURCE_SCRIPT_WITH_USER_INTENT (see
+    # available_actions.py — chosen deliberately so the engine treats the model's decisions as
+    # intentional rather than idle).
+    #
+    # Missing attribute means we cannot attribute it, and an unattributable interaction is
+    # dropped rather than guessed. Perceiving nothing is recoverable — the heartbeat still runs.
+    # Perceiving the researcher is not: it silently invalidates the run.
+    if not bool(getattr(interaction, "is_autonomous", False)):
+        return
+
+    _notice(sim, affordance, getattr(interaction, "target", None), autonomous=True)
 
 
 def _hook_allowed(now=None):

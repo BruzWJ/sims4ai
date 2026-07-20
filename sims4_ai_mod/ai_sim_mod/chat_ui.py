@@ -5,9 +5,29 @@ Uses The Sims 4's built-in notification dialog system to show
 the Sim's AI-generated messages as popup notifications.
 """
 
+import logging
+
 import services
 from sims4.localization import LocalizationHelperTuning
 from ui.ui_dialog_notification import UiDialogNotification
+
+_log = logging.getLogger("sims4ai.chat_ui")
+
+
+def _console(text, connection):
+    """Write one line to the cheat console.
+
+    `sims4.commands.output()` is NOT the console writer. In EA's `core/sims4/commands.py` it is
+    literally `def output(s, context): pass` — a no-op. Every message this mod has ever printed
+    went nowhere, which is why the mod appeared absent in game even while it was running fine and
+    registering Sims. `CheatOutput` is the real writer.
+    """
+    try:
+        import sims4.commands
+        sims4.commands.CheatOutput(connection)(text)
+    except Exception as e:
+        # Never fail silently — that is the failure mode this function was itself an instance of.
+        _log.warning("[Sims4AI] console write failed (%s): %s", e, text)
 
 
 def _create_localized_string(text):
@@ -44,6 +64,9 @@ def show_sim_message(sim_info, message_text):
 
 def _show_fallback_notification(sim_info, message_text, original_error):
     """Fallback notification method if the primary one fails."""
+    # Logged, not discarded: a failed popup used to leave no popup, no console line and no log
+    # entry, so the message simply vanished.
+    _log.warning("[Sims4AI] notification failed, falling back: %s", original_error)
     try:
         from ui.ui_dialog import UiDialogOkCancel
         sim_name = f"{sim_info.first_name} {sim_info.last_name}"
@@ -54,13 +77,12 @@ def _show_fallback_notification(sim_info, message_text, original_error):
             title=_create_localized_string("Sims4AI Chat"),
         )
         dialog.show_dialog()
-    except Exception:
-        # Last resort: print to cheat console
-        import sims4.commands
-        sims4.commands.output(
-            f"[Sims4AI] {sim_info.first_name}: {message_text}",
-            None
-        )
+    except Exception as e:
+        # Last resort: the cheat console. `connection=None` makes EA's cheat_output compare
+        # None != NO_CONTEXT, which is true, so it calls the native writer with a bogus handle
+        # instead of falling back to the log — hence the explicit log line here.
+        _log.warning("[Sims4AI] notification fallback failed: %s", e)
+        _console("[Sims4AI] %s: %s" % (sim_info.first_name, message_text), None)
 
 
 def show_system_message(text):
@@ -77,14 +99,9 @@ def show_system_message(text):
             )
             notification.show_dialog()
     except Exception:
-        import sims4.commands
-        sims4.commands.output(f"[Sims4AI] {text}", None)
+        _console("[Sims4AI] %s" % text, None)
 
 
 def show_cheat_output(text, connection):
     """Print a message to the cheat console."""
-    try:
-        import sims4.commands
-        sims4.commands.output(text, connection)
-    except Exception:
-        pass
+    _console(text, connection)
