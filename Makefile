@@ -18,9 +18,14 @@ MOD_NAME      ?= Sims4AI
 MOD_BUILD_DIR ?= sims4_ai_mod
 MOD_FILE      := $(MOD_BUILD_DIR)/$(MOD_NAME).ts4script
 
-# Where The Sims 4 reads mods from. Auto-detect by walking common Windows
-# layouts under WSL2; override on the CLI when needed:
+# Where The Sims 4 reads mods from. Auto-detected; override on the CLI when needed:
 #   make install-mod MODS_DIR=/path/to/Mods
+#
+# THE SAME-SYSTEM CASE COMES FIRST. On macOS, Windows or Linux the game and this checkout are on
+# one machine, so `~/Documents/Electronic Arts/The Sims 4/Mods` is simply correct. The /mnt/c
+# paths below only ever match under WSL2, where the game is on the Windows side — they cost one
+# `test -d` each and are silently skipped everywhere else. Sims 4 under Proton/Wine keeps its Mods
+# folder inside the prefix, which is too install-specific to guess; pass MODS_DIR for that.
 #
 # Lookup order (first hit wins). Sims 4's script-mod loader does NOT work when
 # the Mods folder lives under OneDrive's Files-On-Demand (every file becomes a
@@ -41,6 +46,7 @@ WSL_USER     := $(shell ls -t /mnt/c/Users 2>/dev/null | grep -Ev '^(Default|Def
 # work — it splits on whitespace. Use a shell `test -d` cascade instead.
 MODS_DIR     ?= $(shell \
   for p in \
+    "$(HOME)/Documents/Electronic Arts/The Sims 4/Mods" \
     "/mnt/c/Users/$(WSL_USER)/Documents/Electronic Arts/The Sims 4/Mods" \
     "/mnt/c/Users/$(WSL_USER)/Sims4Local/Mods" \
     "/mnt/c/Users/$(WSL_USER)/OneDrive/Documents/Electronic Arts/The Sims 4/Mods"; \
@@ -98,12 +104,16 @@ install-mod: build-mod  ## Build + copy Sims4AI.ts4script into the Sims 4 Mods f
 	  echo "  $(MOD_FILE)"; \
 	  echo ""; \
 	  if [ -z "$(MODS_DIR)" ]; then \
-	    echo "Nothing matched under /mnt/c/Users/$(WSL_USER)/:"; \
-	    echo "  Documents/Electronic Arts/The Sims 4/Mods"; \
-	    echo "  Sims4Local/Mods"; \
-	    echo "  OneDrive/Documents/Electronic Arts/The Sims 4/Mods"; \
+	    echo "Nothing matched:"; \
+	    echo "  $(HOME)/Documents/Electronic Arts/The Sims 4/Mods"; \
+	    if [ -d /mnt/c/Users ]; then \
+	      echo "  /mnt/c/Users/$(WSL_USER)/Documents/Electronic Arts/The Sims 4/Mods"; \
+	      echo "  /mnt/c/Users/$(WSL_USER)/Sims4Local/Mods"; \
+	      echo "  /mnt/c/Users/$(WSL_USER)/OneDrive/Documents/Electronic Arts/The Sims 4/Mods"; \
+	    fi; \
 	    echo ""; \
 	    echo "The game creates that folder the first time it runs — launch The Sims 4 once."; \
+	    echo "Under Proton/Wine it lives inside the prefix, so pass MODS_DIR explicitly."; \
 	    echo "If you play on a different machine than this one, copy the file there by hand."; \
 	  else \
 	    echo "Path does not exist: $(MODS_DIR)"; \

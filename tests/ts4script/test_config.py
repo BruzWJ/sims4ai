@@ -36,3 +36,28 @@ def test_sims4ai_home_default_is_user_home(monkeypatch):
     importlib.reload(cfg_mod)
     home = cfg_mod.sims4ai_home()
     assert str(home).endswith(".sims4ai")
+
+
+def test_ensure_home_creates_dir_and_empty_key_file(monkeypatch, tmp_path):
+    """First run must leave a file the player can open — the path problem solved by construction."""
+    home = tmp_path / "fresh" / ".sims4ai"
+    monkeypatch.setenv("SIMS4AI_HOME", str(home))
+    importlib.reload(cfg_mod)
+
+    assert not home.exists()
+    key = cfg_mod.ensure_home()
+
+    assert home.is_dir(), "the config directory must be created"
+    assert key.exists(), "api_key must exist after ensure_home, so the error can name a real file"
+    assert key.read_text() == "", "it must be empty — anything else would be read AS the key"
+
+
+def test_ensure_home_never_clobbers_an_existing_key(monkeypatch, tmp_path):
+    """The destructive failure: an unconditional write would wipe a working install's key."""
+    monkeypatch.setenv("SIMS4AI_HOME", str(tmp_path))
+    importlib.reload(cfg_mod)
+    (tmp_path / "api_key").write_text("sk-live-do-not-destroy")
+
+    cfg_mod.ensure_home()
+
+    assert (tmp_path / "api_key").read_text() == "sk-live-do-not-destroy"

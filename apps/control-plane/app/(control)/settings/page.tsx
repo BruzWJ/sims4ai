@@ -56,22 +56,23 @@ export default function SettingsPage(): React.JSX.Element {
   const [providerKey, setProviderKey] = useState('')
   const [savingProvider, setSavingProvider] = useState(false)
 
-  const [minting, setMinting] = useState(false)
+  const [installing, setInstalling] = useState(false)
   // Held in component state only, never persisted: the plaintext is returned exactly once and the
   // row stores a hash. Writing it anywhere would be a second place for a credential to leak from.
-  const [freshKey, setFreshKey] = useState<string | null>(null)
+  const [installedTo, setInstalledTo] = useState<string | null>(null)
+  const [modResult, setModResult] = useState<
+    { installed: boolean; path?: string; reason?: string } | null
+  >(null)
   const [keys, setKeys] = useState<KeyRow[]>([])
   const [revoking, setRevoking] = useState<string | null>(null)
   // Local mode: no accounts, so nothing here can be scoped to a user. The API says so with a 409
   // rather than a 401, because "not signed in" is nonsense on a deployment with no sign-in.
-  const [localMode, setLocalMode] = useState(false)
 
   const providerConfigured = settings.some((s) => s.key === PROVIDER_KEY)
 
   useEffect(() => {
     void fetch('/api/control/settings')
       .then(async (r) => {
-        if (r.status === 409) { setLocalMode(true); return { settings: [] } }
         return r.ok ? r.json() : { settings: [] }
       })
       .then((d: { settings?: Setting[] }) => setSettings(d.settings ?? []))
@@ -128,28 +129,38 @@ export default function SettingsPage(): React.JSX.Element {
     }
   }
 
-  async function mint(): Promise<void> {
-    setMinting(true)
-    setFreshKey(null)
+  async function install(): Promise<void> {
+    setInstalling(true)
+    setInstalledTo(null)
+    setModResult(null)
     try {
       const res = await fetch('/api/control/keys', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ name: 'mod' }),
       })
-      const data = (await res.json()) as { key?: string; error?: { message?: string; hint?: string } }
-      if (!res.ok || !data.key) {
-        toast.error(data.error?.message ?? 'Could not mint a key', {
+      // No `key` field, deliberately — the server writes the plaintext to the file the mod reads
+      // and returns only where it put it. A secret that never reaches the browser cannot leak
+      // from it, and there is nothing for anyone to copy or mis-paste.
+      const data = (await res.json()) as {
+        path?: string
+        mod?: { installed: boolean; path?: string; reason?: string }
+        error?: { message?: string; hint?: string }
+      }
+      if (!res.ok || data.path === undefined) {
+        toast.error(data.error?.message ?? 'Could not install the key', {
           description: data.error?.hint,
         })
         return
       }
-      setFreshKey(data.key)
+      setInstalledTo(data.path)
+      setModResult(data.mod ?? null)
+      toast.success(data.mod?.installed === true ? 'Mod and key installed' : 'Key installed')
       await loadKeys()
     } catch {
       toast.error('Could not reach the server')
     } finally {
-      setMinting(false)
+      setInstalling(false)
     }
   }
 
@@ -158,31 +169,11 @@ export default function SettingsPage(): React.JSX.Element {
       <div>
         <h1 className="font-heading text-lg font-medium">Settings</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          {localMode
-            ? 'This deployment runs without accounts, so both credentials come from the environment.'
-            : 'Both credentials are scoped to your account.'}
+          Both credentials are scoped to your account.
         </p>
       </div>
 
-      {localMode && (
-        <div className="max-w-xl rounded-lg border border-dashed p-4 text-sm">
-          <p className="font-medium">No accounts on this deployment</p>
-          <p className="mt-2 text-muted-foreground">
-            <code>BETTER_AUTH_SECRET</code> is empty, so there is no user to scope settings or API
-            keys to. Configure both in <code>.env</code> at the repo root instead:
-          </p>
-          <pre className="mt-3 overflow-x-auto rounded bg-muted p-3 font-mono text-xs">{`OPENROUTER_API_KEY=sk-or-...   # the provider key the server calls with
-SIMS4AI_TOKEN=dev-local-token    # what the mod sends as X-Sims4AI-Token`}</pre>
-          <p className="mt-3 text-muted-foreground">
-            Write that same token to <code>$SIMS4AI_HOME/api_key</code> so the mod can read it. To
-            get per-user settings and minted keys instead, set <code>BETTER_AUTH_SECRET</code> and
-            sign in.
-          </p>
-        </div>
-      )}
-
-      {!localMode && (
-      <section className="flex max-w-xl flex-col gap-3">
+      <section className="flex flex-col gap-6">
         <div>
           <h2 className="text-sm font-medium">Provider key</h2>
           <p className="mt-1 text-sm text-muted-foreground">
@@ -219,10 +210,8 @@ SIMS4AI_TOKEN=dev-local-token    # what the mod sends as X-Sims4AI-Token`}</pre>
           Stored in <code>sim.user_setting</code>, scoped to your account, and never shown again.
         </p>
       </section>
-      )}
 
-      {!localMode && (
-      <section className="flex max-w-xl flex-col gap-3">
+      <section className="flex flex-col gap-6">
         <div>
           <h2 className="text-sm font-medium">Mod API key</h2>
           <p className="mt-1 text-sm text-muted-foreground">
@@ -230,9 +219,15 @@ SIMS4AI_TOKEN=dev-local-token    # what the mod sends as X-Sims4AI-Token`}</pre>
             scopes your Sims to you — a key from a different account registers your household under
             a different owner, and your Sim list will simply look empty.
           </p>
+          <p className="mt-2 text-sm text-muted-foreground">
+            One press does everything: it builds the mod if the source has changed, copies it into
+            your Mods folder, issues the key, and writes it where the mod reads it. This machine
+            gets exactly one key — pressing it again replaces that key rather than adding another.
+            On a second machine, sign in here and press it there too.
+          </p>
         </div>
-        <Button className="self-start" disabled={minting} onClick={() => void mint()}>
-          {minting ? 'Minting…' : 'Mint a new key'}
+        <Button className="self-start" disabled={installing} onClick={() => void install()}>
+          {installing ? 'Installing…' : 'Install key into the game'}
         </Button>
 
         {keys.length > 0 && (
@@ -277,33 +272,46 @@ SIMS4AI_TOKEN=dev-local-token    # what the mod sends as X-Sims4AI-Token`}</pre>
           </Table>
         )}
 
-        {freshKey !== null && (
+        {installedTo !== null && (
           <div className="flex flex-col gap-2 rounded-lg border border-dashed p-4">
-            <p className="text-xs font-medium">
-              Copy this now — it is shown once and cannot be retrieved again.
-            </p>
-            <code className="rounded bg-muted px-2 py-1 font-mono text-xs break-all">{freshKey}</code>
-            <Button
-              variant="secondary"
-              size="sm"
-              className="self-start"
-              onClick={() => {
-                void navigator.clipboard.writeText(freshKey).then(
-                  () => toast.success('Copied'),
-                  () => toast.error('Could not copy — select it manually'),
-                )
-              }}
-            >
-              Copy
-            </Button>
+            <p className="text-xs font-medium">Installed</p>
+            {modResult?.installed === true && (
+              <>
+                <code className="rounded bg-muted px-2 py-1 font-mono text-xs break-all">
+                  {modResult.path}
+                </code>
+                {modResult.reason !== undefined && (
+                  // A successful copy can still carry a warning — most importantly that the
+                  // artifact predates the mod source, so this shipped the previous build.
+                  <p className="text-xs text-amber-600 dark:text-amber-500">{modResult.reason}</p>
+                )}
+                <p className="text-xs text-muted-foreground">
+                  The mod attaches only at launch, so <strong>fully restart The Sims 4</strong> for
+                  this one — unlike the key below, which is picked up live.
+                </p>
+              </>
+            )}
+            {modResult !== null && !modResult.installed && (
+              <p className="text-xs text-muted-foreground">
+                Key installed; the mod was not. {modResult.reason}. That half is independent — the
+                key below is in place either way.
+              </p>
+            )}
+            <code className="rounded bg-muted px-2 py-1 font-mono text-xs break-all">
+              {installedTo}
+            </code>
             <p className="text-xs text-muted-foreground">
-              Put it in the mod&apos;s environment as <code>SIMS4AI_API_KEY</code>, or write it to{' '}
-              <code>$SIMS4AI_HOME/api_key</code>.
+              Written straight to the file the mod reads — nothing to copy. Alt-tab back into the
+              game; the next heartbeat authenticates, with no restart or lot reload.
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Worth one glance: the mod logs the path it reads when it loads. If that differs from
+              the path above, the game is running under a different account and would never see
+              this file.
             </p>
           </div>
         )}
       </section>
-      )}
     </div>
   )
 }

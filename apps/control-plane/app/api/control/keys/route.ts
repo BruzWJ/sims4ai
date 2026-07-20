@@ -22,6 +22,7 @@ import { headers } from 'next/headers'
 
 import { auth } from '../../../../lib/better-auth'
 import { getSessionUser } from '../../../../lib/better-auth'
+import { InstallFailed, installKey } from '../../../../lib/install-key'
 
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
@@ -91,29 +92,50 @@ export async function POST(req: Request): Promise<Response> {
     return json({ error: { code: 'UNAUTHENTICATED', message: 'sign in first' } }, 401)
   }
 
-  let name = 'mod'
+  // Everything below the auth check lives in lib/install-key.ts: minting is trivial, but
+  // delivering the key touches the filesystem, and that is where the failures are. Keeping it out
+  // of the route is what makes it testable — a Next route module imported into vitest never
+  // settles, so logic only reachable through the handler was logic nothing could test.
   try {
-    const body = (await req.json()) as { name?: unknown }
-    if (typeof body.name === 'string' && body.name.trim() !== '') name = body.name.trim().slice(0, 64)
-  } catch {
-    // No body is fine — the name is cosmetic.
-  }
-
-  try {
-    const created = await auth.api.createApiKey({
-      body: {
-        name,
-        prefix: 'simai',
-        // The tenant, stored on the key row as `referenceId`. Passed explicitly rather than
-        // inferred from the session so the ownership is stated at the one place it is decided.
-        userId,
+    const result = await installKey({
+      mint: async (name) => {
+        const created = await auth.api.createApiKey({
+          body: {
+            name,
+            prefix: 'sims4ai',
+            // The tenant, stored on the key row as `referenceId`. Passed explicitly rather than
+            // inferred from the session so ownership is stated where it is decided.
+            userId,
+          },
+        })
+        return { key: created.key, id: created.id }
+      },
+      list: async () => {
+        const { apiKeys } = await auth.api.listApiKeys({ headers: await headers() })
+        return apiKeys.map((k) => ({ id: k.id, name: k.name ?? '' }))
+      },
+      revoke: async (keyId) => {
+        await auth.api.deleteApiKey({ body: { keyId }, headers: await headers() })
       },
     })
-
-    // Plaintext is returned EXACTLY ONCE and never stored — the row holds a hash. Nothing here
-    // writes it anywhere, which is why the settings page has to show it immediately.
-    return json({ key: created.key, id: created.id, name }, 201)
+    // The path, not the key. A human needs to check it against the path the mod logs at startup —
+    // that comparison is the only defence against writing into the wrong OS account, which fails
+    // silently.
+    return json(result, 201)
   } catch (e) {
+    if (e instanceof InstallFailed) {
+      console.error('[keys] install failed', e.cause)
+      return json(
+        {
+          error: {
+            code: 'INSTALL_FAILED',
+            message: e.message,
+            hint: 'is the game on this machine? if it runs elsewhere, the server cannot reach its home directory',
+          },
+        },
+        500,
+      )
+    }
     console.error('[keys] mint failed', e)
     return json({ error: { code: 'MINT_FAILED', message: 'could not mint a key' } }, 500)
   }

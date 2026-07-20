@@ -50,15 +50,18 @@ def _read_token():
     variable from an old install beat the file a player had just pasted their new key into, and
     nothing said so.
     """
-    home = config.sims4ai_home()
-    p = home / "api_key"
+    # ensure_home() rather than sims4ai_home(): if the file is missing we CREATE it (empty) before
+    # complaining, so the error names a path the player can actually open right now. Telling
+    # somebody a file "should" exist somewhere they then have to create — on the correct OS, with
+    # the correct dot-directory — is the step this setup kept failing at.
+    p = config.ensure_home()
     if p.exists():
         val = p.read_text().strip()
         if val:
             return val
     raise AuthMismatch(
-        "no Sims4AI API key found — put one in %s" % (home / "api_key"),
-        hint="mint a key in the Sims4AI control plane (Settings) and save it to that file",
+        "no Sims4AI API key yet — the file has been created for you, empty, at %s" % p,
+        hint="mint a key in the control plane (Settings), paste it into that file, save, and reload the lot",
     )
 
 
