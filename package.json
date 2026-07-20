@@ -2,25 +2,26 @@
   "name": "simai",
   "version": "0.1.0",
   "private": true,
-  "workspaces": ["apps/*", "packages/*"],
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
     "dev": "bun run --cwd apps/control-plane dev",
     "build": "bun run --cwd apps/control-plane build",
     "start": "bun run --cwd apps/control-plane start",
-
     "db:up": "docker compose up -d --wait",
-    "db:down": "docker compose down",
+    "db:stop": "docker compose stop",
     "db:generate": "bun run --cwd packages/db generate",
     "db:migrate": "bun run --cwd packages/db migrate",
     "db:studio": "bun run --cwd packages/db studio",
     "db:reset": "docker compose down -v && bun run db:up && bun run db:migrate",
-
     "setup": "bun install && bun run db:up && bun run db:migrate",
     "smoke": "bun run --cwd apps/control-plane smoke",
     "test": "bun run --cwd apps/control-plane test",
     "typecheck": "bun run --cwd apps/control-plane typecheck",
-
     "mod:build": "cd sims4_ai_mod && python build.py",
-    "mod:test": "uv run pytest tests/ts4script -q"
+    "mod:test": "uv run pytest tests/ts4script -q",
+    "db:test:reset": "docker exec sims4ai-db psql -U sims4ai -d postgres -c 'DROP DATABASE IF EXISTS sims4ai_test' && docker exec sims4ai-db psql -U sims4ai -d postgres -c 'CREATE DATABASE sims4ai_test OWNER sims4ai' && DATABASE_URL=$(grep -E '^SIMS4AI_TEST_DATABASE_URL=' .env | cut -d= -f2-) bun run db:migrate"
   }
 }
