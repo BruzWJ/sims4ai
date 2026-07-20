@@ -34,13 +34,15 @@ bun run dev          # http://localhost:8765
 without accounts: every Sim, API key and provider credential is scoped to an account.
 
 Open `http://localhost:8765`, create your account at **`/sign-in`**, then in **Settings** paste your
-OpenRouter key and mint the mod's API key. Write that key to `~/.sims4ai/api_key` — one file, and the
-mod sends it as `X-API-Key`. [`docs/SETUP.md`](docs/SETUP.md) covers every platform, including the
-WSL trap that the game reads *Windows'* home directory, never WSL's.
+OpenRouter key and press **Install key into the game**. That builds the mod if needed, copies it
+into your Sims 4 Mods folder, and writes the API key where the mod reads it — the key never appears
+in the browser and you never touch a file.
 
-Then build the mod with `make install-mod` and start a Sim from **Sims**. The game's loader only
-accepts Python 3.7 bytecode, and current Linux distributions no longer package 3.7 — if the build
-says it cannot find an interpreter, `make python37` compiles one into `~/.local/python37` once.
+The game's loader only accepts Python 3.7 bytecode, and current Linux distributions no longer
+package 3.7. If the build says it cannot find an interpreter, `make python37` compiles one into
+`~/.local/python37`, once. [`docs/SETUP.md`](docs/SETUP.md) covers every platform.
+
+Then launch the game, load a save, and enable a Sim from **Sims**.
 
 `bun run smoke` drives the server's whole HTTP loop without the game. It never touches the mod, so
 a green smoke run means the server is fine and narrows the problem to the other side.
@@ -81,13 +83,15 @@ does nothing occupies a slot in its memory exactly like a turn where it acted.
 ## The control plane
 
 - **`/sims`** — every Sim in your households, grouped by household. Pick a model, set a budget and
-  a tempo, edit the Sim's profile and goals, press Start.
+  a tempo, press **Enable**. `status` is `unconfigured → paused ⇄ enabled`.
 
-  **Only the Sim you have selected in-game is actually driven today.** Every household Sim
-  registers, can be configured, and can be started — but the mod reports for the selected Sim
-  alone, so a second started Sim shows as running and does nothing. Driving the whole household is
-  built but not wired: the execution path already takes an arbitrary Sim, and the binding to the
-  selected one survives in two places.
+  The Sim's **profile and goals are read-only here**: the Sim writes those itself, roughly
+  once a week of its own life. A soul a researcher wrote is not evidence of anything a model did.
+
+  A **paused** Sim is entirely yours — play it exactly as you would with the mod absent. The server
+  refuses its events above the recorder, so nothing is stored and nothing is processed.
+
+  The whole household is driven, selected or not: selection only decides which Sim you are watching.
 - **`/settings`** — your OpenRouter key, and the API key the mod authenticates with.
 
 Sims are scoped to an account. The mod's key carries that account id, so the Sim a human configures

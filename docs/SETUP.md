@@ -76,25 +76,19 @@ Open `http://localhost:8765`. You will be sent to **`/sign-in`** — sign-in and
 page, and the first account you create is yours. Then go to **`/settings`** and:
 
 1. Paste your **OpenRouter key**. Stored per-user in the database, never in `.env`.
-2. Press **Mint a new key**. That is the mod's API key, and it is **shown once**. Copy it.
+2. Press **Install key into the game**.
 
-Write that key to the one file the mod reads:
+That second press does everything: it builds the mod if the source has changed, copies it into your
+Sims 4 Mods folder, issues the API key, and writes it to the file the mod reads. **The key is never
+shown in the browser and you never touch a file** — it goes straight from the mint to disk. The page
+reports the exact path it wrote to.
 
-```bash
-mkdir -p ~/.sims4ai && printf 'PASTE_YOUR_KEY_HERE' > ~/.sims4ai/api_key
-```
+Then launch The Sims 4 and load a save. On zone load the mod POSTs the household roster to
+`/v1/household` and every Sim appears in `/sims`. Pick a Sim, choose a model, press **Enable**.
 
-*(WSL2 users: that path is wrong for you. Jump to [Platform B](#platform-b--wsl2-server--windows-game).)*
-
-Build and install the mod, then launch the game:
-
-```bash
-make build-mod
-make install-mod          # add MODS_DIR=… if it can't find your Mods folder
-```
-
-Launch The Sims 4 and load a save; on zone load the mod POSTs the household roster to
-`/v1/household` and every Sim appears in `/sims`. Pick a Sim, type a model slug, press **Start**.
+> Install needs the server and the game on the SAME machine, because it writes to that machine's
+> filesystem. That is true of every supported setup, WSL included — `/mnt/c` is the same filesystem
+> Windows sees.
 
 Keep `NEXT_PUBLIC_APP_URL=http://localhost:8765` in step with the actual port by hand; auth
 callbacks are built from it and a mismatch breaks sign-in.
@@ -105,9 +99,9 @@ callbacks are built from it and a mismatch breaks sign-in.
 
 **One file. `<SIMS4AI_HOME>/api_key`.** The mod sends it as the `X-API-Key` header.
 
-```
-<SIMS4AI_HOME>/api_key      the key you minted in /settings
-```
+You do not normally create or edit this file. **Install key into the game** writes it for you, and
+the mod itself creates it (empty) the first time it loads, so the path is always correct by
+construction — resolved by the same process, on the same OS, that will later read it.
 
 `SIMS4AI_HOME` is `$SIMS4AI_HOME` if set, else `~/.sims4ai` — **as resolved by the operating system
 running The Sims 4**, which on WSL setups is Windows, not Linux.
@@ -142,13 +136,11 @@ Key file:
 mkdir -p ~/.sims4ai && printf 'PASTE_YOUR_KEY_HERE' > ~/.sims4ai/api_key
 ```
 
-Build and install the mod. `make install-mod` auto-detects the Mods folder only for WSL layouts,
-so on macOS pass it explicitly:
+Press **Install key into the game** in `/settings` and both halves are done — the mod is built if
+needed, copied into `~/Documents/Electronic Arts/The Sims 4/Mods`, and the key written.
 
-```bash
-make build-mod
-make install-mod MODS_DIR="$HOME/Documents/Electronic Arts/The Sims 4/Mods"
-```
+`make install-mod` still works if you prefer it, and takes `MODS_DIR=` when your Mods folder is
+somewhere unusual.
 
 On Linux (Sims 4 under Proton/Wine) point `MODS_DIR` at the Mods folder inside your prefix, e.g.
 `~/.steam/steam/steamapps/compatdata/<appid>/pfx/drive_c/users/steamuser/Documents/Electronic Arts/The Sims 4/Mods`.
@@ -183,7 +175,12 @@ C:\Users\<you>\.sims4ai          ← what the mod sees
 /mnt/c/Users/<you>/.sims4ai      ← what WSL sees
 ```
 
-So write the key from WSL into the Windows-side path, substituting your Windows username:
+**You do not have to do any of this by hand.** Press **Install key into the game** in `/settings`
+and the server resolves the Windows side for you — it asks Windows for `%USERPROFILE%` via
+`cmd.exe` rather than guessing, then writes the key there with mode 600. The page shows the exact
+path so you can compare it against the one the mod logs at startup.
+
+The manual equivalent, if you ever need it:
 
 ```bash
 mkdir -p /mnt/c/Users/YOURNAME/.sims4ai
@@ -358,7 +355,7 @@ Everything runs **from the repo root**.
 |---|---|
 | `bun install` | dependencies |
 | `bun run setup` | `install` + `db:up` + `db:migrate` |
-| `bun run db:up` / `db:down` | start / stop PostgreSQL (`down` keeps your data) |
+| `bun run db:up` / `db:stop` | start / stop PostgreSQL. `db:stop` is a pause: the container and your data both survive, and `db:up` brings it back |
 | `bun run db:migrate` | apply migrations |
 | `bun run db:generate` | generate a migration from schema changes — **never hand-write one** |
 | `bun run db:reset` | destroy the volume and rebuild from scratch |
@@ -414,8 +411,43 @@ it installs. Launch the game once, or pass the path yourself:
 
 ## Environment variables
 
-Every variable the code reads is documented, with commentary, in **`.env.example`** at the repo
-root. That file is the reference — this document deliberately does not duplicate it.
+`.env.example` holds only the three you must set. Everything else has a working default and is
+listed here, so the template stays a template instead of turning into a manual.
 
-Both credentials the deployment needs — your OpenRouter key and the mod's API key — are per-user
-and set in the control plane's **Settings** page, never in `.env`.
+**Required — `.env` at the repo root:**
+
+| Variable | |
+|---|---|
+| `NEXT_PUBLIC_APP_URL` | Origin users reach this on. Auth callbacks are built from it, so a mismatch breaks sign-in. |
+| `DATABASE_URL` | The one PostgreSQL instance. Change the port here and in `docker-compose.yml` together. |
+| `BETTER_AUTH_SECRET` | Signs session cookies. `openssl rand -base64 32`. The server refuses to start without it. |
+
+**Optional — server side:**
+
+| Variable | Default | |
+|---|---|---|
+| `BETTER_AUTH_URL` | `NEXT_PUBLIC_APP_URL` | Only if auth lives on a different origin. |
+| `SIMS4AI_RECORD_PROMPTS` | on | Set `0` to stop persisting prompts, `sim_context` and raw responses. Those are what make a run replayable, and most of the record's size. |
+| `SIMS4AI_CODE_VERSION` | `dev` | Stamped on every run row, so a behaviour change traces to a code change. Worth setting in a deployment; noise locally. |
+
+**Optional — tooling:**
+
+| Variable | Default | |
+|---|---|---|
+| `SIMS4AI_TEST_DATABASE_URL` | `DATABASE_URL` | Point the suite at a throwaway database. |
+| `SIMS4AI_STUDIO_PORT` | `4983` | Drizzle Studio's own port. |
+| `SIMS4AI_SMOKE_BASE` | `http://127.0.0.1:8765` | Target for `bun run smoke`. |
+| `SIMS4AI_API_KEY` | — | Key `bun run smoke` authenticates with. |
+
+**Read by the mod, NOT by the server — and never from `.env`:**
+
+The mod runs inside The Sims 4 and reads the environment of whatever OS the game is on. Setting
+either of these in `.env` does nothing; set them in that OS's environment, and only if you need to.
+
+| Variable | Default | |
+|---|---|---|
+| `SIMS4AI_HOME` | `~/.sims4ai` | Where the mod keeps `api_key`. The default is correct whenever the game and the server share a machine — see [Where the API key goes](#where-the-api-key-goes). |
+| `SIMS4AI_SERVER_URL` | `http://127.0.0.1:8765` | Only for a non-default port or a hosted deployment. |
+
+Neither credential the deployment needs is here. Your OpenRouter key and the mod's API key are
+both per-user and set in the control plane's **Settings** page.

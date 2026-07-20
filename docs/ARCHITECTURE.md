@@ -207,7 +207,8 @@ reproduce.
 | `lease` | at most one model decision in flight per Sim |
 | `llm_call` | rate counter for the per-hour budget — **timestamps only** |
 | `pending` | the parked turn, for the tool round-trip (survives a server restart) |
-| `config` | per-Sim identity and settings: model, budget, tempo, `profile`/`goals`/`routine` |
+| `config` | per-Sim identity and settings: model, budget, tempo, and the Sim-written `soul` |
+| `goal` | one row per life achievement the Sim chose; `added_at`/`achieved_at` timeline |
 | `setting`, `user_setting` | global and per-user settings — **including provider credentials** |
 
 `claim()` and `acquireLease()` are **single atomic statements**

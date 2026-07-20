@@ -219,7 +219,7 @@ rejected what's in it. The key is shown **once**, when you mint it; if you lost 
 **Fix:** mint a key at **`/settings`** in the control plane, then write it to the file:
 
 ```bash
-mkdir -p ~/.sims4ai && printf 'PASTE_YOUR_KEY_HERE' > ~/.sims4ai/api_key
+mkdir -p ~/.sims4ai && printf 'PASTE_YOUR_KEY_HERE' > "$HOME/.sims4ai/api_key"   # or just press Install in /settings
 ```
 
 Use `printf`, not `echo` — `echo` appends a newline.
@@ -229,7 +229,7 @@ with *Windows'* home directory, never Linux's. Write the key to the Windows side
 
 ```bash
 mkdir -p /mnt/c/Users/YOURNAME/.sims4ai
-printf 'PASTE_YOUR_KEY_HERE' > /mnt/c/Users/YOURNAME/.sims4ai/api_key
+printf 'PASTE_YOUR_KEY_HERE' > "$HOME/.sims4ai/api_key"   # or just press Install in /settings
 ```
 
 `C:\Users\<you>\.sims4ai` and `/mnt/c/Users/<you>/.sims4ai` are the same directory — that shared
@@ -335,7 +335,13 @@ running, and that nothing else holds host port **55433** — that is the publish
 `sims4ai-db` container (`postgres:18-alpine`), chosen to avoid colliding with a system Postgres on
 5432. If you change it in `docker-compose.yml`, change `DATABASE_URL` in `.env` to match.
 
-`bun run db:down` stops the container and **keeps** your data — it's a named volume.
+`bun run db:stop` pauses PostgreSQL. The container and your data both survive; `bun run db:up`
+brings it back exactly as it was.
+
+There is deliberately no `db:down`. `docker compose down` **removes** the container — the named
+volume survives, so no data is lost, but the container disappearing looks indistinguishable from
+a destroyed database, and it is far too easy to read `down` as the opposite of `up`. The only
+destructive command is `bun run db:reset`, which says what it does.
 `bun run db:reset` destroys the volume and rebuilds from migrations; that is unrecoverable and
 deletes every recorded run.
 
