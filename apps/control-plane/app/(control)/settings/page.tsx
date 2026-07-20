@@ -60,6 +60,7 @@ export default function SettingsPage(): React.JSX.Element {
   // Held in component state only, never persisted: the plaintext is returned exactly once and the
   // row stores a hash. Writing it anywhere would be a second place for a credential to leak from.
   const [installedTo, setInstalledTo] = useState<string | null>(null)
+  const [uninstalling, setUninstalling] = useState(false)
   const [modResult, setModResult] = useState<
     { installed: boolean; path?: string; reason?: string } | null
   >(null)
@@ -164,6 +165,27 @@ export default function SettingsPage(): React.JSX.Element {
     }
   }
 
+  async function uninstall(): Promise<void> {
+    setUninstalling(true)
+    try {
+      const res = await fetch('/api/control/mod', { method: 'DELETE' })
+      const data = (await res.json()) as { removed?: string[]; error?: { message?: string } }
+      if (!res.ok) {
+        toast.error(data.error?.message ?? 'Could not remove the mod')
+        return
+      }
+      // Not about the key or the account — just the files. The Sims and the key survive.
+      setInstalledTo(null)
+      setModResult(null)
+      const n = data.removed?.length ?? 0
+      toast.success(n === 0 ? 'Nothing to remove — the mod was not installed here' : `Removed ${n} file${n === 1 ? '' : 's'}`)
+    } catch {
+      toast.error('Could not reach the server')
+    } finally {
+      setUninstalling(false)
+    }
+  }
+
   return (
     <div className="flex flex-col gap-10">
       <div>
@@ -226,9 +248,22 @@ export default function SettingsPage(): React.JSX.Element {
             On a second machine, sign in here and press it there too.
           </p>
         </div>
-        <Button className="self-start" disabled={installing} onClick={() => void install()}>
-          {installing ? 'Installing…' : 'Install key into the game'}
-        </Button>
+        <div className="flex items-center gap-3">
+          <Button disabled={installing || uninstalling} onClick={() => void install()}>
+            {installing ? 'Installing…' : 'Install key into the game'}
+          </Button>
+          <Button
+            variant="outline"
+            disabled={installing || uninstalling}
+            onClick={() => void uninstall()}
+          >
+            {uninstalling ? 'Removing…' : 'Uninstall'}
+          </Button>
+        </div>
+        <p className="text-xs text-muted-foreground">
+          Uninstall removes the mod script and the key file from this computer. It does not revoke
+          the key or delete your Sims — reinstall any time, or revoke a key below.
+        </p>
 
         {keys.length > 0 && (
           <Table>
