@@ -1,0 +1,48 @@
+[project]
+name = "sims4ai-mod"
+version = "0.1.0"
+description = "The Sims4AI script mod for The Sims 4, and its build and test tooling"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+# EMPTY ON PURPOSE. The mod runs inside The Sims 4's own embedded Python 3.7 interpreter, which
+# has no package manager and no site-packages we can install into. Anything imported here that is
+# not in the 3.7 standard library fails at mod load with a traceback in the game's log and no
+# other symptom. So the mod is stdlib-only, and this project has no runtime dependencies —
+# `requires-python` above governs the tooling below, NOT the shipped code.
+dependencies = []
+
+[dependency-groups]
+# No mypy. It used to typecheck the host-side Python server, which is gone. The only Python left
+# is the mod, and the mod is deliberately untyped: it targets the game's Python 3.7, so it cannot
+# use modern annotation syntax, and it imports `sims4`/`services`/`objects` — engine modules that
+# exist only inside the running game and have no stubs. Pointing mypy at it produced 306 errors
+# that no one could ever act on, which is the same as having no typechecker but noisier.
+# The typed half of this project is TypeScript: `bun run typecheck`.
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.7",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["sims4_ai_mod/ai_sim_mod"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/ts4script"]
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "N", "RUF"]
+ignore = ["E501"]   # handled by formatter
+
+[tool.ruff.lint.per-file-ignores]
+"sims4_ai_mod/**/*.py" = ["UP", "N818"]   # py3.7-compatible; preserve %-format and exception names
