@@ -1,0 +1,35 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Test and lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Sims4AI specific
+.sims4ai/
+*.ts4script
+
+.env
+.env.*
+!.env.example
+
+# Node / bun workspaces
+#
+# No leading slash and no interior slash, so these match at EVERY depth. `node_modules/*` was
+# anchored to the repo root by its slash, so it covered ./node_modules and nothing else —
+# packages/db/node_modules was fully exposed, and apps/control-plane only escaped because Next.js
+# scaffolded its own .gitignore. A new workspace would have been committed with its deps.
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+bun.lock
