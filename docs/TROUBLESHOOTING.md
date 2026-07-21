@@ -299,16 +299,18 @@ Provider keys are **not** in `.env`. They are per-user and stored in the databas
 exactly three variables (`NEXT_PUBLIC_APP_URL`, `DATABASE_URL`, `BETTER_AUTH_SECRET`) and none of
 them is a provider key.
 
-**Fix:** sign in, go to **`/settings`**, paste your OpenRouter key. Then in `/sims` set the model —
-it is free text, any slug OpenRouter serves. Check what the provider actually said:
+**Fix:** sign in, go to **`/settings`**, paste your OpenRouter key. Then in `/sims`, open
+**Configure** and choose a text-and-tool-capable model from the searchable list OpenRouter makes
+available to that key. If the list reports that the key is missing or rejected, replace it in
+`/settings` and retry. Check what the provider actually said:
 
 ```sql
 SELECT ts, model, outcome, error FROM research.llm_call ORDER BY ts DESC LIMIT 20;
 ```
 
 - **401 / 403** — key invalid, expired, or billing-blocked. Verify at https://openrouter.ai/keys.
-- **400 `model not found`** — the slug isn't one OpenRouter serves. Pick from
-  https://openrouter.ai/models.
+- **400 `model not found`** — a previously saved model was removed or renamed. Open Configure and
+  choose a current model from the refreshed list.
 - **429** — rate-limited or out of credits. Wait, top up, or switch models.
 
 ---

@@ -1,16 +1,15 @@
 # Sims4AI — Architecture
 
-**What actually exists**, verified against the code. Sims4AI is a research platform: different LLMs
-are each given a Sim and left to live it, and every event, decision, token and cost is recorded so
-the models can be compared on something closer to real-life problem solving than a benchmark
-question.
+**The correct design — how Sims4AI is meant to work, and the source of truth for it.** This is the
+target the system is built toward, not a report of the current code; where the code lags the design,
+this document wins and the code is what changes. The file references show *where* each piece lives,
+not that it is finished. Sims4AI is a research platform: different LLMs are each given a Sim and left
+to live it, and every event, decision, token and cost is recorded so the models can be compared on
+something closer to real-life problem solving than a benchmark question.
 
 The Sims 4 is the substrate. **The agent is never told that** — no game, no simulation, no player
 appears anywhere in the prompt.
 
-For the invariants (each with the defect it came from and the test that catches it) see
-[`PORTING.md`](PORTING.md). For the verified Sims 4 engine API see
-[`AUTONOMY-api-verified.md`](AUTONOMY-api-verified.md). To install and run, see
 [`SETUP.md`](SETUP.md); for failure modes, [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 
 ---
@@ -26,7 +25,7 @@ For the invariants (each with the defect it came from and the test that catches 
 
 The game cannot import third-party packages, so the mod is stdlib-only and every dependency lives
 on the server. **The mod is the only client and it always pushes** — the server never initiates a
-connection to the game ([`PORTING.md`](PORTING.md) §G). That single fact shapes the agent loop: an
+connection to the game. That single fact shapes the agent loop: an
 action is dispatched on the response to the mod's own request and its outcome arrives on a *later*
 request, so any turn that acts is necessarily split in two.
 
@@ -39,119 +38,440 @@ The same Next app serves the browser UI where a human configures Sims and watche
 
 ## 2. The loop
 
+```mermaid
+flowchart TD
+    GE["game event · or the heartbeat<br/>(the idle keep-alive)"] --> G{gates}
+    G -->|"refused / throttled"| X0["no row"]
+    G -->|pass| LLM["LLM decision"]
+    LLM -->|"act(action_id)"| EX["execute in game<br/>+ finishing callback"]
+    LLM -->|"nothing"| N{"a need critical?"}
+    LLM -.->|"model unavailable:<br/>budget / rate / provider error"| DR
+    N -->|no| TH["record the thought"]
+    N -->|yes| DR["survival fallback ·<br/>drive picks a need-satisfying act"]
+    DR --> EX
+    EX --> OUT["outcome recorded · acted / failed<br/>(response returns at once — no menu while busy)"]
+    OUT -->|"Sim idle again —<br/>finished, or never started"| QI["queue_idle(caused_by) · fresh menu"]
+    QI -->|"the next decision, only when the Sim is free"| GE
 ```
-game event  ──POST /v1/events──►  gates ──► ROUTINE ──► drive layer (no LLM)
-                                        └─► everything else ──► LLM decision
-                                                                     │
-                          ◄── tool_calls: act(action_id) ────────────┘
-  execute in game
-       │
-       └──POST /v1/tools/result──►  resume the turn ──► record
+
+**Every event asks the model; the drive layer is a net beneath it, not a fork above it.** There are no
+"two speeds". The Sim finishing an action, a mood flipping, a need crossing into discomfort, a social
+approach — and the **heartbeat** — all take the one LLM path. The heartbeat is not a cheaper route: it
+is the **idle keep-alive**. When the Sim has gone quiet — it finished something and the agent did not
+queue a next step — the heartbeat brings the agent back in to choose what to do next, so a life never
+just freezes waiting for the world to poke it.
+
+The deterministic **survival fallback** — the need-utility drive layer — runs *after* the model has had
+its say, and only in two cases, never as a routing branch off the gate:
+
+- the model chose to **do nothing** *and* a need has crossed **critical** — one of the Sim's visible
+  motives (§3) has fallen below the per-Sim critical threshold, on that motive's own scale — so the
+  Sim would decline into distress if left alone, and the fallback picks the action that best relieves
+  the most-critical need; or
+- the model **could not run at all** — the per-Sim budget or call-rate cap was reached, or the provider
+  errored — so the fallback stands in rather than letting the Sim freeze.
+
+This is the reverse of an earlier design in which a drive layer answered the high-frequency idle pump
+and "produced most of what the Sim did", measuring a hardcoded scorer rather than the model. Now the
+model decides everything; the drive layer only keeps the Sim alive in the gaps. `queue_idle` — the Sim
+finished an action and is free to choose the next — is the proactive life decision the whole platform
+exists to measure.
+
+**The agent is asked to decide exactly when the Sim is free — never mid-action.** This one rule is
+what makes a slow action like *clean the dishes* work. When the model acts, the mod dispatches the
+interaction and looks at the Sim's queue:
+
+- **Still busy** — the action takes real game-time (cleaning, cooking, sleeping). The response is a
+  bare **acknowledgment** — *"you start cleaning the dishes"* — carrying **no menu**, so the agent
+  cannot fire a second action into a body that is already occupied. The turn ends. When the action
+  finishes and the Sim goes idle, the mod's finishing callback emits `queue_idle` tagged `caused_by`
+  the action, and *that* is the next decision: *"you finished cleaning the dishes — what now?"*, with a
+  fresh menu.
+- **Free again at once** — the pick opened a sub-menu (§3), completed instantly, or **failed** and
+  never started. Then the Sim is idle immediately, so the response carries the next menu and the agent
+  decides again straight away.
+
+So the agent can neither **act prematurely** (no menu is ever offered while the Sim is busy) nor
+**stall** (going idle always re-prompts it; the heartbeat is the backstop if a finish is ever missed).
+"Did my action finish?" is answered by the `caused_by` event — the Sim is told what it just completed,
+the instant it is free. The response itself always returns immediately; only the *menu* waits for the
+Sim, so a turn never blocks on game-time. An acted turn that re-prompts is a second real model call; the half-finished turn is parked in `sim.pending` and
+resumed by [`agent.ts`](../apps/control-plane/lib/agent.ts). Continuity across a long action lives in
+RECENT LIFE (§5), a compact narrative rebuilt each turn — never a request held open for game-minutes,
+nor an ever-growing message thread — which is what keeps the token cost of a whole life bounded.
+
+**The world drives the loop as much as the agent does.** The `queue_idle` chain above is only *one*
+source of turns — the agent finishing its own action. A life is not something the agent must keep
+poking to stay alive; things happen *to* the Sim, and each is an event that wakes it (§3): a neighbour
+says hi (a social the world hook sees), a need crossing into discomfort, the power going out, the house
+catching fire. These arrive whether or not the agent is doing anything, and — unlike the agent's own
+idle re-prompt — they can arrive **while the Sim is busy**. Such an interrupt hands the agent the
+situation *and* the current menu, and the agent chooses: keep doing what it is doing (do nothing, and
+the running action carries on) or drop it to react (act, and the new high-priority action preempts the
+old one). A person mid-chore who smells smoke stops and runs; the Sim decides the same way.
+
+```mermaid
+flowchart TD
+    BUSY["Sim busy · running an action"] --> EXT["external event arrives<br/>hi · a need bites · power out · fire"]
+    EXT --> WAKE["agent prompted —<br/>the situation + the current menu"]
+    WAKE -->|"do nothing"| CONT["the running action carries on"]
+    WAKE -->|"act"| PRE["new high-priority action<br/>preempts the running one"]
+    CONT --> BUSY
 ```
 
-**Two speeds.** Routine events (the idle pump, heartbeat, work window, spawn/start) are answered by
-a deterministic need-utility layer with **no model call on the request path** — they are the bulk of
-traffic, and paying for "the Sim ran out of things to do" is how an unattended run burns a budget
-overnight. Everything else runs the budgeted model path. The split is `ROUTINE_EVENTS` in
-[`decide.ts`](../apps/control-plane/lib/decide.ts):
+Routine events are paced so the agent is not asked about six things a second, while a genuinely
+**urgent** one — an emergency, being directly addressed — reaches it promptly rather than being paced
+away. But there is one state no event can ever cover: **an idle Sim alone in a quiet room, its needs
+mid-decay, having chosen to do nothing.** Nothing finished (nothing ran), nobody nearby acted, no need
+crossed a threshold — so no event fires, because *"nothing is happening"* is the one thing an event
+stream cannot signal. You cannot be told about the absence of activity; only a clock can notice it.
+That clock is the **heartbeat** — a periodic re-prompt of a Sim that has gone quiet, so it is never
+forgotten. It is the irreducible floor *beneath* the event-driven loop, not a rival to it: the world's
+events drive nearly every turn, and the heartbeat exists only for the silence between them. So the loop
+turns from three sources — the agent's own finished actions, the world's events, and the heartbeat when
+the world is otherwise silent.
 
-- `queue_idle` · `session_start` · `sim_respawn` · `heartbeat` · `work_window`
+**Doing nothing is a real answer, and reacting needs no special path.** The agent may always choose to
+do nothing — a person is allowed to just sit — and that choice must genuinely stand: the survival
+fallback fires **only when a need is critical**, never merely because the agent declined, because *"the
+agent chose to do nothing"* is a decision worth measuring, not one to overwrite with a drive act. So
+doing nothing truly idles the Sim — and it still does not stall the loop, because the Sim is woken by
+the next thing that happens. If that is a *need*, it keeps decaying until an emotion surfaces (a fresh
+bus event) or it crosses critical and the fallback acts — and since a fallback action *also* finishes
+and fires its own `queue_idle`, a survival stretch re-paces the loop by itself, needing no heartbeat.
+The heartbeat is left with only the case nothing else can reach: **idle Sim, quiet world, nothing
+critical** — where the agent declined *and* the fallback rightly declined too, so neither produced an
+action and neither produced an event. There it re-asks on its own interval, re-offering the choice
+without spamming or forcing one. And when the wake *is* a passive event, **the options to react to it are already
+on the menu**, because the menu is a fresh snapshot of the current world: a Sim who just greeted you is
+a nearby object, so the menu carries the social options *with that Sim* — chat, joke, be warm, be cool,
+or walk away — while the EVENT layer names what happened ("Bella waved at you"). The *specific*
+in-conversation reactions are the sub-interaction (mixer) leaves of §3, surfaced the same way. So
+reacting to people is not a separate mechanism: the world put a person in front of the Sim, and the
+Sim's options toward that person are on the menu like anything else.
 
-Every other type — and types are *derived from affordances*, not enumerated (§3) — takes the LLM
-path.
+## 3. Everything is dynamic — the actions AND the events
 
-**The second half.** When the model acts, the half-finished turn is parked in `sim.pending` before
-the response is returned, and [`agent.ts`](../apps/control-plane/lib/agent.ts) resumes it when
-`/v1/tools/result` reports what the game did. Without it the model never learns whether the thing it
-chose actually happened, and an action that came back `gone` looks exactly like one that succeeded.
-The resume is a real model call, so an LLM-driven action costs **two** — both counted
-([`PORTING.md`](PORTING.md) §A4).
+There is **no fixed tool catalog and no catalogue of event types**. Both the menu and the event
+stream are read live from the game's own vocabulary, so a new pack or another person's mod works with
+no server change.
 
-## 3. The action space is dynamic — and so are the events
+**The action space is what the Sim can do right now.** For each object **nearest the Sim first**, the
+mod reads the *full pie menu* via `obj.potential_interactions(context)` — the exact call EA's own pie
+menu makes, so component-, provided- and inventory-affordances (a stereo's "Listen", a crafting
+station's "Resume") that live nowhere in `_super_affordances` are no longer invisible. On top of these
+nearby options come the **always-available tools** the Sim carries regardless of the room (see below).
+Everything is tested against the Sim with `sim.test_super_affordance`
+([`available_actions.py`](../sims4_ai_mod/ai_sim_mod/available_actions.py)); the AI chooses with a
+single tool — `act(action_id)` — whose enum *is* the current menu, so it can only pick what the game
+offers right now, and the menu is marked truncated when the *nearby* scan hits its cap, so "nearest,
+not everything" is never mistaken for "all there is".
 
-There is **no fixed tool catalog and no catalogue of event types**. The mod enumerates what the game
-currently affords (`_super_affordances`, phone and relation-panel affordances), tests each against
-the Sim with `sim.test_super_affordance`, and ships the live menu with every event
-([`available_actions.py`](../sims4_ai_mod/ai_sim_mod/available_actions.py)). The AI chooses with a
-single tool — `act(action_id)` — whose `action_id` enum *is* the current menu, so it can only pick
-something the game offers right now. New packs and other people's mods work with no server change.
+### Always-available tools
 
-`describe()` is **THE single shared derivation**, used for both halves of the loop:
+Beyond what is within reach, the Sim carries a set of tools **everywhere** — the same surface a human
+reaches through the smartphone, the personal inventory, and the on-screen life panels. These sit on the
+menu regardless of the room, so the agent can always call a friend, use what's in its pockets, cross
+the house, or plan its week — never reduced to groping at whatever happens to be nearest:
 
-- `snapshot()` calls it for every affordance the Sim *could* invoke → the action menu;
-- [`event_hooks.py`](../sims4_ai_mod/ai_sim_mod/event_hooks.py) calls it for every affordance any
-  Sim *does* invoke nearby → the event type and payload.
+- the **phone** — the whole smartphone menu (`sim.potential_phone_interactions`): message or call
+  anyone it knows; **travel** to another lot or on vacation; manage **work** (go in early, call in sick,
+  quit, job-hunt); order **services** (food delivery, a maid, a repair tech, adopt a pet); and **shop /
+  entertain** (buy books or seeds, browse the web, play a phone game). Offered *first* so a cluttered
+  room can never crowd it out.
+- the **inventory** — the items the Sim carries and their affordances: use them (read a book, plant a
+  seed, drink a potion) or sell any of them for Simoleons. Always in its pocket, so always on the menu.
+- the **map** — the Sim always knows *where it is* and *how the place is laid out*, and can **go
+  anywhere** in it: another room, an area, or a distant object, not only what is at arm's length (§4).
+- the **life-management panels** — the choices about the *shape* of a life rather than the room it is
+  in: spend **aspiration** reward points (claim a reward, buy a reward trait), run a **club** (start a
+  gathering, set perks — when it belongs to one), and the **calendar** (schedule a party or wedding).
 
-So "what the agent can do" and "what the agent notices happening" are one vocabulary produced by one
-piece of code. Two derivations would drift silently: the Sim would witness an event described one
-way and be offered an action described another, with no way to tell they were the same thing in the
-world. An interaction from a pack the mod has never heard of names itself correctly the first time
-it occurs.
+The first three are the game's own affordances — the phone's menu, the inventory items' interactions,
+and navigation targets — enumerated dynamically like everything else, never a hardcoded verb list. Each
+also carries **perception** into the prompt (§4): what the Sim is holding, where it is and the layout
+(WHERE YOU ARE), its aspiration progress and reward points (CHARACTER SHEET), and what's coming up — the
+calendar and weather (RIGHT NOW). So the agent always knows the state these tools act on.
 
-Perception is hooked on `AffordanceObjectPair.execute_interaction`, not
-`Sim.push_super_affordance`. The engine's own autonomy never goes through the latter, so the mod saw
-only what it and the player pushed and was blind to every autonomously-chosen interaction in the
-zone — a Sim could be surrounded by activity and perceive silence. The AOP hook also carries
-`is_autonomous`, which is what lets the record separate an action the model chose from one the
-engine chose while the model was thinking.
+`describe()` is **THE single shared derivation**, used for both halves of the loop: `snapshot()`
+calls it for every affordance the Sim *could* invoke → the action menu; the world hook calls it for
+every affordance any Sim *does* invoke nearby → the event type and payload. So "what the agent can
+do" and "what it notices happening" are one vocabulary from one piece of code; two derivations would
+drift silently. An interaction from an unknown pack names itself correctly the first time it occurs.
 
-**Driving is selection-independent.** `driven()` returns every Sim this install may live, not the
-one the player has selected; selection is a camera, not a life-support switch. Debounce is keyed
-`(sim_id, event_type)` so a household does not take turns, with a small global floor on the world
-hook alone as flood protection — that hook fires on the simulation thread for every affordance push
-in the zone, and a party is thousands of them.
+**Two dynamic event sources, no catalogue in either.** They are not redundant: they capture two
+structurally different kinds of "something happened" — **an *act*** (someone or something *did*
+something) and **a *change*** (a value or flag transitioned, with *no* act). One hook cannot see both,
+because in the engine they are different things.
+
+1. **Acts — the world hook** ([`event_hooks.py`](../sims4_ai_mod/ai_sim_mod/event_hooks.py)). Hooked on
+   `AffordanceObjectPair.execute_interaction`, so it fires whenever an affordance *runs* — a Sim greets
+   you, a dog barks, a baby cries, someone flees a fire. (Hooked there, not on `Sim.push_super_affordance`,
+   because the engine's own autonomy bypasses the latter — the mod would otherwise see only what it and
+   the player pushed and perceive silence in a busy room.) The type is derived from the affordance via
+   `describe()`; the hook carries `is_autonomous`, which lets the record separate an act the model chose
+   from one the engine chose while it was thinking.
+
+2. **Changes — the game event bus** ([`game_events.py`](../sims4_ai_mod/ai_sim_mod/game_events.py)). A
+   life is more than acts: a need crosses a threshold, a mood flips, a buff lands, a skill levels, a
+   relationship shifts, the weather turns, a fire *ignites*. **None of these is an act** — nobody runs an
+   interaction when hunger ticks from 21 to 19; the value just crosses a line as time passes, so there is
+   no `execute_interaction` for the world hook to catch. The game signals these through its own event
+   manager, and so do we: `game_events` subscribes to `services.get_event_manager()` for a salience
+   allow-set of `TestEvent` members and forwards each as an ordinary event whose type is the game's own
+   enum name, mechanically snake-cased (`MoodChange → mood_change`) — dynamic, no hand-maintained map. A
+   need threshold in particular reaches the bus as the **moodlet the game applies for it** (a `BuffBegan`)
+   — exactly how the game itself surfaces a need, no hardcoded poll. So "you got hungry" is one change
+   among dozens the game already fires.
+
+**Needs are both perceived continuously and wake the agent as they escalate.** An earlier design polled
+a frozen six-need list (`NEED_NAMES`) and emitted a synthetic `need_low` — exactly the hardcoded
+catalogue the dynamic design forbids. It is gone, and needs surface the way the game itself surfaces
+them, at two levels:
+
+- **Continuously, in RIGHT NOW.** Every prompt shows the current level of **every visible motive the
+  game tracks for this Sim** (base six plus vampire thirst, werewolf fury, pet needs, any pack motive),
+  read dynamically, never a curated six. So whenever the agent is deciding anything, it can already see
+  a need slipping — it is never blind to a level between thresholds.
+- **As events, at each escalation.** As a need decays the game applies **escalating distress
+  moodlets** — *getting hungry → hungry → starving* — and each is a buff event on the bus. So a need
+  triggers a wake at every meaningful step, not only when the aggregate mood finally flips; a genuinely
+  urgent one (about to wet itself, starving) escalates fast and reaches the agent promptly.
+
+So there is no dedicated need trigger and no threshold to hardcode: the agent sees needs at all times
+and is woken as they worsen, all through the game's own vocabulary.
+
+**Driving is selection-independent.** `driven()` returns every Sim this install may live, not the one
+the player selected — selection is a camera, not a life-support switch. Both event sources filter to
+driven Sims and share the per-`(sim_id, event_type)` debounce plus a per-Sim floor, so a household
+never takes turns and a party's thousands of pushes cannot flood the model. The action snapshot is
+cached **per Sim** — one Sim's menu (and its phone) must never be served to another.
+
+The rest of this — turning that live menu into gameplay — is split across the two processes along a
+strict boundary: **the mod perceives and executes inside the game; the control plane decides and
+records; neither reaches across** (§1). The same live menu crosses that boundary in both directions.
+
+### In the game — the mod offers and executes
+
+The mod is the only thing that touches the game, and it does exactly three jobs, all on the sim
+thread, holding **no decision logic and no memory of its own**:
+
+- **Perceive.** The world hook and the game-event bus (§3) turn everything happening around the Sim
+  into events; each event ships with `available_actions` — the live menu the server will choose from.
+- **Offer.** For each event it takes a `snapshot`: the full pie menu of the *nearest* objects
+  (`potential_interactions`), plus the always-available **phone** (`potential_phone_interactions`) and
+  **map** (where the Sim is, the layout of the place, and the places it can go), each validity-tested
+  against the Sim, nearest-first, capped-and-marked-truncated. It does **not** rank or filter for
+  safety — that is the server's call — it only reports what the game affords.
+- **Execute.** When the server's decision returns as `act(action_id)`, the mod resolves the id to its
+  `(affordance, target)` and pushes it (`push_super_affordance`, as *user-directed* so it preempts the
+  game's own autonomy), and registers a finishing callback so that when the interaction completes it
+  emits `queue_idle(caused_by)` — the consequence, as a fresh event.
+
+```mermaid
+flowchart TD
+    P["perceive · world hook · event bus · heartbeat"] --> SNAP["snapshot the live menu<br/>nearest pie menus + phone"]
+    SNAP --> EV["POST /v1/events { available_actions }"]
+    EV -. server decides .-> ACT["act(action_id) arrives<br/>on the response / resume"]
+    ACT --> PUSH["resolve id → push_super_affordance<br/>+ finishing callback"]
+    PUSH --> RESU["POST /v1/tools/result { outcome }"]
+    PUSH --> FIN["interaction finishes"]
+    FIN --> QI["emit queue_idle(caused_by)"]
+    QI --> P
+```
+
+### On the server — the control plane decides
+
+The control plane never contacts the game; every exchange is started by the mod. For each event it:
+
+1. **Gates** (§6) — ownership, not-running, tempo, dedupe. Every event that passes goes to the model;
+   there is no fast lane.
+2. **Ranks and guards the menu** — orders the mod's raw list by need-utility and withholds the
+   dangerous/debug/cheat affordances (`isBlocked`, §9); the survivors become the `act` tool's enum.
+3. **Builds the layered prompt** (§4) and asks the model to pick one action or nothing.
+4. **Falls back to survival only if needed** — if the model chose nothing *and* a need is critical, or
+   the model could not run (budget/rate/error), the deterministic drive layer picks a need-satisfying
+   act (§2). Never before the model has decided.
+5. **Parks and resumes** (§2) — an act is dispatched on the response, its outcome reported on a later
+   request, and the parked turn resumed so the model sees what happened.
+6. **Records** every outcome the Sim lived through (§7–§8).
+
+`safeActCalls` is the final gate: it drops any id the model named that was not on the menu it was
+given, and caps the turn to one action (§9).
+
+```mermaid
+flowchart TD
+    IN["POST /v1/events · or the heartbeat"] --> GATE{"gates (§6)"}
+    GATE -->|"refused / not-running / throttled"| REC0[("no row — never seen")]
+    GATE -->|pass| RANK["rank + safety denylist → act tool"]
+    RANK --> PR["build layered prompt (§4)"]
+    PR --> MOD["model: act(action_id) | nothing"]
+    MOD -->|act| DISP["dispatch on the response · park the turn"]
+    MOD -->|"nothing, but a need is critical"| DRV["survival fallback · need-utility pick"]
+    MOD -.->|"model unavailable (budget / rate / error)"| DRV
+    MOD -->|"nothing"| REC1[("record the thought")]
+    DRV --> DISP
+    DISP --> RSM["/v1/tools/result → resume → record"]
+```
+
+### One contract — one rule: a menu comes back only when the Sim is free
+
+There is no separate "chained sub-menu" path and "finished, now idle" path. Every agent action is one
+tool call, and the answer obeys a single rule: **the response carries the next menu if and only if the
+Sim is idle after the action.** The model is never handed options for a body that is busy, and is
+always handed them the instant the body is free — so it can neither act prematurely nor stall.
+
+That one rule covers every case:
+
+- **A sub-menu opens** (Cook ▶ recipe, Socialize ▶ Compliment). Picking the parent runs *nothing*, so
+  the Sim stays idle — the leaves come straight back as the pick's **result** (`available_actions:
+  [grilled cheese, salad, …]`), and the agent picks again at once.
+- **The action was instant, or failed** and never started. The Sim is idle again immediately, so the
+  next menu comes back the same way, with the outcome recorded so RECENT LIFE (§5) shows a `[failed]`.
+- **A slow action runs** (clean the dishes, cook the meal). The Sim is now **busy**, so the response is
+  a bare acknowledgment with **no menu** — nothing to pick, so the agent waits. When it finishes and
+  the Sim goes idle, `queue_idle(caused_by)` delivers the fresh menu: *"you finished cooking — what now?"*
+
+So a "chain" is not a multi-step API; it is `act → (when free) the next options → act`, over and over.
+Whether the next options are a sub-menu that opened, the affordances of a world the action changed, or
+a retry after a failure, the model receives the identical thing — a menu, delivered the moment the Sim
+is free — and never has to know which case produced it.
+
+```mermaid
+sequenceDiagram
+    participant AI as Agent
+    participant Srv as Server
+    participant Mod as Mod (game)
+    Mod->>Srv: event { available_actions: [cook, …] }
+    Srv->>AI: prompt (menu + state)
+    AI->>Srv: act(cook)
+    Note over Mod: opens a sub-menu — nothing runs,<br/>Sim still idle
+    Mod->>Srv: result { available_actions: [grilled cheese, salad, …] }
+    Srv->>AI: resume — the sub-menu, straight away
+    AI->>Srv: act(grilled_cheese)
+    Srv->>Mod: dispatch grilled_cheese
+    Note over Mod: Sim is now BUSY cooking
+    Mod->>Srv: ack — no menu
+    Note over Srv,AI: turn ends · the agent is NOT asked<br/>while the Sim is busy
+    Note over Mod: …cooks… FINISHES → idle,<br/>a plate now exists
+    Mod->>Srv: queue_idle(caused_by) { available_actions: [eat, …] }
+    Srv->>AI: prompt ("you finished cooking — what now?")
+    AI->>Srv: act(eat)
+```
+
+**Two delivery timings, one rule.** When the Sim is free at once (a sub-menu, an instant or failed
+action), the menu comes back *immediately*, as the **within-turn resume** (bounded by `MAX_TOOL_HOPS`
+so a drill-down can never loop unpaid). When the Sim is busy, the menu **waits** and arrives *later* as
+the **consequence event**, the moment the action finishes. Both hand the agent an `available_actions`,
+keyed only on whether the Sim is free — never on what kind of action it was. This is also why
+continuity across a long action lives in RECENT LIFE (§5): a chain that spans game-minutes is stitched
+by fresh events carrying fresh menus, never a request held open, which keeps the token cost of a whole
+life bounded.
 
 ## 4. The prompt is layered, and the game is invisible
 
-[`prompts.ts`](../apps/control-plane/lib/prompts.ts) assembles the system prompt from labelled
-layers in a fixed order:
+[`prompts.ts`](../apps/control-plane/lib/prompts.ts) assembles the system prompt from labelled layers
+in a fixed order:
 
-| # | Layer | Why here |
+| # | Layer | What it carries |
 |---|---|---|
-| 1 | SELF | "You are a person living your own life." There is exactly one self-concept |
-| 2 | CHARACTER SHEET | stable — traits, age, career, skills, ties, the human-authored profile |
-| 3 | RIGHT NOW | volatile — mood, needs, what you're doing, time, funds |
-| 4 | GOALS & ROUTINE | direction |
-| 5 | RECENT LIFE | the continuity layer (§5) |
-| 6 | ACTION MENU | what the Sim can actually do right now |
-| 7 | EVENT | **last, always** — closest to the generation boundary |
+| 1 | SELF | "You are a person living your own life." One self-concept, stated once |
+| 2 | CHARACTER SHEET | stable, game-authored facts — traits, age, career, skills, ties, the **current aspiration and its progress** — plus the Sim-written **SOUL** (§5) |
+| 3 | RIGHT NOW | volatile — mood, **every visible motive**, what you're doing, the time, funds |
+| 4 | WHERE YOU ARE | the room/area you are in and the **map** of the place — its rooms, areas and their notable contents — so you have a layout, not just what's in reach (§3) |
+| 5 | MEMORIES | the compressed older past — recent life-stage summaries + this stage's period notes (§5) |
+| 6 | RECENT LIFE | this period's decisions (since the last reflection), in the Sim's own voice (§5) |
+| 7 | ACTION MENU | what's nearest (the full pie menu) + the always-available **phone**, and the places you can **go** (§3) |
+| 8 | EVENT | **last, always** — closest to the generation boundary. A turn that is the *consequence* of a prior action is framed as one — "you finished taking a shower — what now?" — carried by `caused_by` |
 
-Identity is stated once, up top, so the model spends its attention on "what should I do" rather than
-"who am I". Empty sections are omitted entirely, never rendered as a bare header.
+Identity is stated once, up top, so the model spends attention on "what should I do" not "who am I".
+Empty sections are omitted, never rendered as a bare header. A stable prefix (SELF + CHARACTER SHEET)
+keeps the repeated context cheap to re-send; RECENT LIFE, which changes every turn, sits below it.
 
-**No game, simulation or player framing may appear in any of it.** Needs the game reports as numbers
-are rendered as things a person would feel; build mode becomes "the walls and furniture around you
-are being rearranged", with no operator behind it. `ai.chat` is reframed as an *intrusive thought*
-the Sim may act on or dismiss, never a command — a player-directed Sim is not living its own life,
-so that would not be an arm of the experiment but a corrupted one. A test asserts a list of
-forbidden words across every prompt the code authors. It cannot police text the *game* supplies: an
-interaction's own name reaches the model as the game wrote it.
+**The decision.** On the autonomous path the model either calls exactly one tool or nothing, and
+**either way states it in one first-person, present-tense sentence — what it wants and why — even
+when it does nothing** ("too wiped for the gym, letting it pass"). That single line is what it reads
+back tomorrow (§5); a decision with no stated reason is a hole in its own memory.
 
-## 5. RECENT LIFE is the only memory
+**No game, simulation or player framing may appear.** Motive numbers are rendered as things a person
+feels; build mode becomes "the walls and furniture around you are being rearranged", no operator
+behind it; `ai.chat` is an *intrusive thought* the Sim may act on or dismiss, never a command — a
+player-directed Sim is not living its own life, so that would be a corrupted arm of the experiment,
+not one of its arms. A test asserts a forbidden-word list across every prompt the code authors. It
+cannot police text the *game* supplies: an interaction's own name reaches the model as the game wrote
+it.
 
-[`recent-life.ts`](../apps/control-plane/lib/recent-life.ts). The Sim carries its last **24 events**
-— what happened, what it did, why, and how that turned out — **rebuilt from `research.decision` on
-every turn**. Nothing is persisted as memory. There is no memory table and no memory tool, so no
-model can forget to write its memory or buy more of it by being verbose. Every model gets the same
-window on the same terms.
+## 5. Memory: a narrated present, compressed into a remembered past
 
-- **Kept:** any turn the *Sim* lived through — it acted, or it thought and let it pass. A thought
-  occupies a slot exactly like an action and ages out the same way.
-- **Dropped:** turns the *server* refused before anything happened (fast-forward, off-lot, deduped,
-  budget, no-actions). Essential to the record, no part of anyone's lived experience.
+The Sim remembers at three time-scales, plus a personality that is not time-scaled at all.
+Everything the agent reads back is its **own** account, in its own voice; the ground truth is kept
+separately in the research record (§7), so realistic forgetting never loses the researcher any data.
 
-The predicate is "did the Sim do or think something", **not `used_llm`**: the drive layer records
-`usedLlm: false` and produces most of what the Sim does, so filtering on it excluded every action
-the Sim took on its own initiative from its own memory.
+**RECENT LIFE — the current window, in full**
+([`recent-life.ts`](../apps/control-plane/lib/recent-life.ts)). The decisions since the last **memory
+flush** rendered as a first-person chain, rebuilt every turn from **`sim.decision_log`** — the durable
+per-turn record, *not* the batched `research.decision`, because a dropped row here would punch a hole
+indistinguishable from real forgetting. It is not a fixed count; it is the **whole un-flushed window**
+(`memory_flush_interval_days`, below).
 
-A failed action is marked; a successful one is not, and `dispatched` is not a failure — it is the
-normal state of the most recent action, whose result arrives on a later request.
+- A **deliberated** decision reads in the Sim's own words — "want to make eggs because I'm starving".
+- An **autopilot** act (a drive-fallback or game-autonomy action, which carries no authored reason)
+  reads as the bare thing done — "grabbed a plate of leftovers" — so reflex is visibly lighter than
+  choice, and nothing synthetic is invented for it or fed to the reflection.
+- A **thought** the Sim let pass occupies a slot exactly like an act.
+- A **failed** action is marked; a success is silent, and `dispatched` (the game hasn't reported yet)
+  is not a failure.
 
-The window is bounded by `abs_ticks`, the monotonic tick count, and **cannot** be bounded by
-`sim_day`: the game's `DateAndTime.day()` is a weekday index that wraps 0..6, so bounding on it
-emptied the window every Sunday and never caught a reload landing on the same weekday. When a player
-loads an earlier save the clock goes backwards; the bound is what stops the Sim "remembering" a
-future the reload undid.
+The window is bounded by `abs_ticks`, the monotonic tick count, and **cannot** be `sim_day` (a
+weekday index that wraps 0..6, which emptied the window every Sunday). When a player loads an earlier
+save the clock goes backwards; the bound is what stops the Sim remembering a future the reload undid.
+
+**PERIOD and STAGE memory — the compressed past** (`sim.memory`, [`memories.ts`](../apps/control-plane/lib/memories.ts)).
+The **memory flush** runs on its own per-Sim schedule — `memory_flush_interval_days` (sim-days, default
+**7**, one sim-week). Each time that many sim-days have elapsed since the last flush, a scheduled turn
+— distinct from an ordinary decision — distils the decisions since the last flush into one **period
+memory** and resets RECENT LIFE's window; on age-up, a stage's period memories collapse into one lossy
+**stage** summary. Making the cadence configurable, not fixed at a week, lets an event-dense life
+compress often and a quiet one rarely. The compression *is* the forgetting — small things fade, only
+what the Sim would still carry remains — but the rows are never deleted, so the researcher keeps the
+whole trajectory while the agent experiences realistic decay. A duration gate, measured from `abs_ticks`
+(never a hardcoded day table), keeps a short life honest: a stage lived **≤1 sim-day** leaves no
+summary; **more than a day but under one flush interval**, a stage summary only; **≥ one flush
+interval**, a final period memory then the stage summary. The prompt's MEMORIES layer shows the **last
+two prior stages' summaries + this stage's period notes** — resolution rising toward the present —
+while RECENT LIFE carries the live, un-flushed window.
+
+**SOUL — personality, not time-scaled** (`sim.config.soul`). What the Sim has concluded about itself:
+likes, dislikes, self-understanding. The **soul reflection** runs on **its own** per-Sim schedule —
+`soul_reflection_interval_days` (sim-days, default **7**) — deliberately *independent* of the memory
+flush: the two may share a value, but they are **never hardcoded together**, because a Sim can compress
+its recent days often while its sense of self changes only slowly. Each reflection **amends** the soul,
+never rewrites it, and it is capped so it stays a character sketch, not a diary. The soul is
+**agent-only** — humans see it read-only, and the config PATCH refuses it — and must never contradict
+the game-authored facts on the CHARACTER SHEET; it is an addendum to them.
+
+**Two independent schedules, each exactly-once, parallel only when they coincide.** The memory flush
+and the soul reflection are separate scheduled turns on their own intervals, each **exactly-once** via
+a forward-only claim on *its own* period index, so a save-reload or a repeated trigger can never write
+two. When both fall due on the same tick they run as two parallel model calls that never see each
+other's output (`Promise.allSettled`, so one failing cannot sink the other); when their cadences differ
+they simply run apart. The flush call records **what happened this window**; the soul call is fed
+**every period memory so far plus the current window's stream** — the whole remembered life — so its
+self-understanding is drawn from everything the Sim has been, not just the last stretch. The soul
+reflection is also where the Sim, once, at teen, may **choose its aspiration** (a `set_aspiration` tool
+the mod executes as a game write — the goal lives in the game's own aspiration system, never a table
+of ours).
+
+```mermaid
+flowchart TD
+    F["memory_flush_interval_days elapsed"] --> FL["memory flush · not a decision turn"]
+    FL --> WM[("sim.memory · period memory")]
+    R["soul_reflection_interval_days elapsed"] --> RS["soul reflection · not a decision turn"]
+    RS -->|"reads every period memory + the current window"| SM[("sim.config.soul · amended")]
+    AU["age-up"] --> SG["stage summary<br/>this stage's period memories · lossy"]
+    SG --> ST[("sim.memory · stage")]
+    FL -. run in parallel when both fall due .- RS
+```
 
 ## 6. The decision path
 
@@ -162,27 +482,32 @@ design** — each one below was a real defect once.
 |---|---|---|
 | 1 | scope has a real `player_id` + `sim_id` (`"0"` is the mod's no-Sim sentinel) | `no_sim` |
 | 2 | the key's tenant owns this Sim | **403, nothing recorded** |
-| 3 | — *register the Sim, set run identity, `trace.begin()`* — | *from here everything is recorded* |
-| 4 | `status = running` | `disabled` / `unconfigured` |
-| 5 | on lot | `off_lot` |
-| 6 | `game_speed <= 1` | `fast_forward` |
-| 7 | **tempo** — `min_response_interval_s` since the last decision | `throttled` |
+| 3 | `status = enabled` (else a human is playing the Sim) | **no record — left completely alone** |
+| 4 | **tempo** — `min_response_interval_s` (pulse) since the last response; and a heartbeat that arrived while the Sim was not idle | **unrecorded noop — no row** |
+| 5 | — *`trace.begin()`* — | *from here on, everything is recorded* |
+| 6 | on lot | `off_lot` |
+| 7 | `game_speed <= 1` | `fast_forward` |
 | 8 | **dedupe claim** — one claim per `(scope, dedupe_key)` | `deduped` |
 
-Then, on the LLM path only: cumulative USD budget → per-hour call cap → lease. On the drive path: a
-loop guard that refuses the same action after `max_consecutive` in a row.
+Before the model call: cumulative USD budget → per-hour call cap → lease. The USD budget sums the
+**cost OpenRouter reports for each call** (§7) — and because OpenRouter prices every generation by the
+exact model that served it, a Sim whose model is switched **mid-life** is billed each stretch at that
+stretch's model automatically, with no price table to keep and no earlier call re-priced. Budget or
+rate exhaustion does not end the turn — it **falls through to the survival fallback** (§2) rather than a
+dead noop, so the Sim keeps living even when we cannot ask the model. When the fallback runs, a loop guard refuses
+the same action after `max_consecutive` in a row so a stuck need cannot pin the Sim to one act.
 
-Two orderings inside that list are load-bearing:
+Two things about the order are load-bearing:
 
 - **Ownership before the record, everything else after.** An ownership refusal is an authentication
   failure, not a decision outcome. Recording it would let anyone holding *any* valid key inject rows
   into another tenant's research record just by naming their `player_id` (§F3).
-- **The tempo gate sits above the claim, because it must not write.** A throttled event is one the
-  Sim was too busy to notice; burning its dedupe key would silently swallow the next real occurrence
-  once the interval passed. It also sits above the drive/model split: it paces *responses*, not paid
-  calls. `max_llm_calls_per_hour` already caps spend — this is the different question of whether a
-  person would plausibly react to six things in the same second, which is exactly what the world
-  hook produces on a busy lot.
+- **The record holds only events the agent actually saw.** The not-running gate and the tempo/pulse
+  gate sit *above* `trace.begin`, so a paused Sim, a throttled event, or a heartbeat that arrived
+  mid-action all leave **no row at all** — they were never part of the Sim's lived experience, and
+  storing them would let the world hook's flood on a busy lot masquerade as decisions the Sim made.
+  The tempo gate paces *responses*, not paid calls: `max_llm_calls_per_hour` already caps spend; this
+  is the different question of whether a person would plausibly react to six things in one second.
 
 A dedupe key the mod did not supply is derived once, for every event type:
 `${type}:${sim}:${sim_day}:${sim_hour}`. There is no per-type table, because there is no longer any
@@ -203,13 +528,16 @@ reproduce.
 | Table | Purpose |
 |---|---|
 | `dedupe` | one claim per `(scope, dedupe_key)` so an event and the reconciling heartbeat never double-act |
-| `decision_log` | the pacing clock, loop guard, recent-action novelty damping |
+| `decision_log` | the pacing clock, loop guard, novelty damping — **and the durable RECENT LIFE record** (§5), because a memory the next prompt depends on cannot live in a droppable table |
+| `memory` | the Sim's model-written **period and life-stage memories** (§5) |
 | `lease` | at most one model decision in flight per Sim |
 | `llm_call` | rate counter for the per-hour budget — **timestamps only** |
 | `pending` | the parked turn, for the tool round-trip (survives a server restart) |
-| `config` | per-Sim identity and settings: model, budget, tempo, and the Sim-written `soul` |
-| `goal` | one row per life achievement the Sim chose; `added_at`/`achieved_at` timeline |
+| `config` | per-Sim identity and settings: model, budget, tempo, the two **independent reflection intervals** (`memory_flush_interval_days`, `soul_reflection_interval_days` — §5), the life-stage clock, and the Sim-written `soul` |
 | `setting`, `user_setting` | global and per-user settings — **including provider credentials** |
+
+There is deliberately **no goal table**: a life goal is the game's own aspiration, which the Sim
+steers by calling `set_aspiration` during reflection and the game then tracks natively (§5).
 
 `claim()` and `acquireLease()` are **single atomic statements**
 ([`ledger.ts`](../packages/db/ledger.ts)). Splitting them back into read-then-write would break them:
@@ -229,7 +557,7 @@ batch.
 | `sim` / `run` / `session` | who, under which model+config, in which process |
 | `game_event` | every event received, **before any gate** |
 | `decision` | one row per request outcome, gated ones included |
-| `llm_call` | usage, cost, latency, raw response, prompt layers |
+| `llm_call` | **one row per model response** — the **served model**, its **token usage** (prompt / completion / total), and the **cost OpenRouter reports for that generation** (stored verbatim), plus latency, raw response, prompt layers |
 | `tool_call` | the dispatched action and what the game reported back |
 | `observation` | needs, mood, career, relationships snapshot |
 | `text_blob` | content-addressed store for repeated text |
@@ -238,10 +566,21 @@ batch.
 the configuration opens a new run, so two models are never averaged together. A partial unique index
 enforces at most one open run per key, in the database.
 
-Why the split: `sim.llm_call` counts *that* a call happened, synchronously, because the per-hour gate
-must be exact. What it **cost** lives once in `research.llm_call`. Storing cost in both is how they
-drift apart. (The cumulative USD budget does read `research.llm_call`, deliberately: it is a
-slow-moving number and can tolerate a flush interval of lag, where the call cap cannot.)
+Why the split — and how spend is priced. `sim.llm_call` counts *that* a call happened, synchronously,
+because the per-hour call cap must be exact; it is **timestamps only** and carries no cost.
+`research.llm_call` is the single source of truth for spend: **each model response records its served
+model, its token usage, and the cost OpenRouter reports for that generation** — taken verbatim, not
+recomputed. There is **no per-model price table to maintain**, because OpenRouter already prices each
+generation by the exact model and upstream provider that served it (routing and markup included). That
+is what makes spend **model-dynamic for free**: a Sim whose model is **switched mid-life** has every
+call priced by whatever actually answered it, so its lifetime spend is simply the sum of per-generation
+cost over *all* of that Sim's calls — across every run a model change opened (a run is the comparison
+unit above, but the per-Sim budget spans all of them). The served model and token counts are kept
+alongside — for telemetry, per-model efficiency comparisons, and as a cross-check on the billed number;
+for the rare provider that reports no cost (a self-hosted model), the tokens and model are still
+recorded and there is simply no dollar spend to bill. The cumulative USD budget gate (§6) reads this
+sum from `research.llm_call`, deliberately: it is a slow-moving number that tolerates a flush interval
+of lag, where the exact per-hour call cap — reading `sim.llm_call` — cannot.
 
 ### `auth.*` — tenancy
 
@@ -254,25 +593,25 @@ granted to that role, so a query that would leak them cannot be issued in the fi
 
 ## 8. What gets recorded
 
-Every request outcome, including the ones that never reach a model — otherwise "the model chose to do
-nothing" and "the model was never asked" look identical in the data.
+Every request outcome the Sim *lived through*, including the ones that never reach a model — otherwise
+"the model chose to do nothing" and "the model was never asked" look identical in the data
+(`DECISION_OUTCOMES` in [`schema.ts`](../packages/db/schema.ts)):
 
-`act` · `drive` · `noop` · `deduped` · `disabled` · `unconfigured` · `no_sim` · `off_lot` ·
-`fast_forward` · `throttled` · `no_lease` · `budget` · `loop_guard` · `no_actions` ·
-`rejected_action` · `error`
+`act` · `drive` · `reflect` · `noop` · `deduped` · `no_sim` · `off_lot` · `fast_forward` · `no_lease`
+· `budget` · `loop_guard` · `no_actions` · `rejected_action` · `error`
 
-The wire vocabulary is deliberately coarser than the record's — `noop` on the wire covers four
-distinct outcomes. Four worth knowing:
+`reflect` is a first-class outcome, not a noop: the scheduled reflection turn (§5) consolidates memory
+and must be visible in the record as something other than "the model did nothing".
+
+What is deliberately **absent** is the counterpart to §6: a not-running Sim, a throttled event, and a
+mid-action heartbeat leave **no row**, because they were never the Sim's experience — recording them
+would let the world hook's flood on a busy lot masquerade as decisions. The wire vocabulary is
+coarser than the record's — `noop` on the wire covers several outcomes. Two worth knowing:
 
 - **`fast_forward`** — the *engine* refused, because the player fast-forwarded. Recording it as a
   plain noop would credit the model with a decision it never made.
 - **`rejected_action`** — the model named an action the game never offered. Filed under plain `noop`
   this would hide a real per-model failure mode inside the do-nothing bucket.
-- **`throttled`** — the Sim was still busy living the last thing. Distinct from `deduped` (the same
-  event twice) and from `budget` (out of money); collapsing it into either would hide how much of a
-  run the world simply outran.
-- **`unconfigured` vs `disabled`** — a Sim nobody set up, versus one a human deliberately switched
-  off. Different facts.
 
 A crash is an outcome too, recorded as `error` and answered **200**: the mod raises on any non-2xx
 inside the game's tick, so a server fault would otherwise become a visible game fault.
@@ -316,11 +655,12 @@ until a human picks a model and presses start.
 | Path | Role |
 |---|---|
 | [`lib/decide.ts`](../apps/control-plane/lib/decide.ts) | the decision path: wire schema, gates, drive layer, model layer |
-| [`lib/actions.ts`](../apps/control-plane/lib/actions.ts) | dynamic action space, denylist, `safeActCalls`, need-utility scoring |
+| [`lib/actions.ts`](../apps/control-plane/lib/actions.ts) | dynamic action space, denylist, `safeActCalls`, drive-fallback need-utility scoring |
 | [`lib/prompts.ts`](../apps/control-plane/lib/prompts.ts) | the layered prompt |
-| [`lib/recent-life.ts`](../apps/control-plane/lib/recent-life.ts) | the 24-event continuity window |
+| [`lib/recent-life.ts`](../apps/control-plane/lib/recent-life.ts) | RECENT LIFE — the current period's narrated decision chain from `sim.decision_log` |
+| [`lib/memories.ts`](../apps/control-plane/lib/memories.ts) | the compressed past — period + life-stage memory selectors and rendering |
 | [`lib/agent.ts`](../apps/control-plane/lib/agent.ts) | the parked turn and its resume |
-| [`lib/llm.ts`](../apps/control-plane/lib/llm.ts) | Vercel AI SDK → OpenRouter; usage, cost, served model |
+| [`lib/llm.ts`](../apps/control-plane/lib/llm.ts) | Vercel AI SDK → OpenRouter; captures the **served model**, **token usage**, and OpenRouter's **reported cost** per response (§7) |
 | [`lib/auth.ts`](../apps/control-plane/lib/auth.ts) | API-key tenancy, ownership claim, provider credentials |
 | [`lib/better-auth.ts`](../apps/control-plane/lib/better-auth.ts) | human sessions + the `@better-auth/api-key` plugin |
 | [`lib/control.ts`](../apps/control-plane/lib/control.ts) | Sim registration, configuration, start/stop |
@@ -344,14 +684,15 @@ until a human picks a model and presses start.
 | Path | Role |
 |---|---|
 | [`main.py`](../sims4_ai_mod/ai_sim_mod/main.py) | cheat commands, Sim/scope providers |
-| [`event_hooks.py`](../sims4_ai_mod/ai_sim_mod/event_hooks.py) | the AOP world hook → `POST /v1/events`, per-Sim debounce |
-| [`available_actions.py`](../sims4_ai_mod/ai_sim_mod/available_actions.py) | `describe()`, live enumeration, execution |
-| [`lifecycle.py`](../sims4_ai_mod/ai_sim_mod/lifecycle.py) | zone spin-up/teardown wiring |
-| [`heartbeat.py`](../sims4_ai_mod/ai_sim_mod/heartbeat.py) | low-frequency liveness backstop |
+| [`event_hooks.py`](../sims4_ai_mod/ai_sim_mod/event_hooks.py) | the AOP **interaction** hook → `POST /v1/events`, per-Sim debounce, the `caused_by` finish-callback |
+| [`game_events.py`](../sims4_ai_mod/ai_sim_mod/game_events.py) | the game **event-bus** hook (`TestEvent`) → moods, buffs, whims, skills, life events, dynamic types |
+| [`available_actions.py`](../sims4_ai_mod/ai_sim_mod/available_actions.py) | `describe()`, the full pie menu + always-available phone & map (go-anywhere), nearest-first enumeration, execution |
+| [`lifecycle.py`](../sims4_ai_mod/ai_sim_mod/lifecycle.py) | zone spin-up/teardown wiring (installs both event hooks) |
+| [`heartbeat.py`](../sims4_ai_mod/ai_sim_mod/heartbeat.py) | the idle keep-alive — wakes the agent when the Sim goes quiet with no pending event |
 | [`game_thread.py`](../sims4_ai_mod/ai_sim_mod/game_thread.py) | marshals work onto the sim thread |
 | [`injector.py`](../sims4_ai_mod/ai_sim_mod/injector.py) | the function injector used to wrap EA methods |
-| [`sim_context.py`](../sims4_ai_mod/ai_sim_mod/sim_context.py) | the state snapshot sent with every event |
-| [`tool_executor.py`](../sims4_ai_mod/ai_sim_mod/tool_executor.py) | dispatches `act` |
+| [`sim_context.py`](../sims4_ai_mod/ai_sim_mod/sim_context.py) | the state snapshot (dynamic visible motives, aspiration, mood…) sent with every event |
+| [`tool_executor.py`](../sims4_ai_mod/ai_sim_mod/tool_executor.py) | dispatches `act` and the one sanctioned game write, `set_aspiration` |
 | [`http_client.py`](../sims4_ai_mod/ai_sim_mod/http_client.py) | stdlib HTTP, `X-API-Key` |
 | [`player_id.py`](../sims4_ai_mod/ai_sim_mod/player_id.py) | stable opaque `player_id` |
 | [`chat_ui.py`](../sims4_ai_mod/ai_sim_mod/chat_ui.py) | in-game notifications |

@@ -372,8 +372,14 @@ image `postgres:18-alpine`, host port **55433**.
 
 Routes: `/` redirects to **`/sims`**. The other pages are **`/settings`** and **`/sign-in`**.
 
-The model field in `/sims` is **free text**, deliberately — any model slug your provider serves.
-There is no picker. The provider is not exposed and defaults to `openrouter`.
+The model field in `/sims` is a searchable picker populated with the text-and-tool-capable models
+OpenRouter makes available to your saved key. Open **Configure**, search by model name or slug, and
+choose one explicitly — a new Sim remains inert until you do. The provider is not exposed and
+defaults to `openrouter`.
+
+The picker loads only when Configure opens. If OpenRouter is temporarily unavailable, the current
+selection is preserved and you can retry without losing the rest of the form. A Sim configured for
+a non-OpenRouter provider keeps the manual model field instead.
 
 ---
 
