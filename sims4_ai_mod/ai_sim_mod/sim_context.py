@@ -147,24 +147,42 @@ def _safe(fn, default=None):
 
 
 def _get_needs(sim_info):
+    """Every VISIBLE motive the game tracks for THIS Sim — dynamically, never a frozen list.
+
+    The base six plus whatever the Sim's packs/occult add (vampire thirst, werewolf fury, pet needs,
+    …). No hardcoded catalogue: we keep whatever the engine marks visible, prefer its own
+    `is_visible` flag, and fall back to the motive-name signal on a build where that attribute is
+    absent — either way it is the game's own set, not our six. Range is read from the stat, not
+    assumed. `NEED_NAMES` survives only as a friendly-label lookup for the base six (below); it no
+    longer decides WHICH commodities the agent perceives.
+    """
     out = {}
     tracker = getattr(sim_info, "commodity_tracker", None)
     if tracker is None:
         return out
     try:
-        for commodity in tracker:
-            stat_name = ""
-            if hasattr(commodity.stat_type, "__name__"):
-                stat_name = commodity.stat_type.__name__.lower()
-            for key, friendly in NEED_NAMES.items():
-                if key in stat_name:
-                    val = commodity.get_value()
-                    max_val = getattr(commodity, "max_value", 100)
-                    min_val = getattr(commodity, "min_value", -100)
-                    pct = ((val - min_val) / (max_val - min_val)) * 100
-                    out[friendly] = round(max(0, min(100, pct)))
+        commodities = list(tracker)
     except Exception:
-        pass
+        return out
+    for commodity in commodities:
+        try:
+            stat_type = getattr(commodity, "stat_type", None)
+            raw = _tuning_name(stat_type) if stat_type is not None else ""
+            visible = getattr(commodity, "is_visible", None)  # VERIFY: is_visible on live build
+            if visible is None:
+                visible = "motive" in raw.lower()             # dynamic fallback — ALL motives, not 6
+            if not visible or raw == "":
+                continue
+            val = commodity.get_value()
+            max_val = getattr(commodity, "max_value", 100)
+            min_val = getattr(commodity, "min_value", -100)
+            if max_val == min_val:
+                continue
+            pct = ((val - min_val) / (max_val - min_val)) * 100
+            label = NEED_NAMES.get(raw.lower()) or _prettify(raw.replace("motive_", "").replace("Motive_", ""))
+            out[label] = round(max(0, min(100, pct)))
+        except Exception:
+            continue
     return out
 
 

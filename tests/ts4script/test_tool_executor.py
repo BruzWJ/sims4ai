@@ -353,3 +353,123 @@ def test_set_aspiration_unknown_id_fails_without_writing(monkeypatch):
     out = te.execute("set_aspiration", {"aspiration": "Nope"}, sim_info=si)
     assert out["status"] == "failed"
     assert si.primary_aspiration == "unchanged"
+
+
+# ─── the full pie menu, the always-available phone, and nearest-first scanning ───
+
+class _AOP:
+    """An AffordanceObjectPair as potential_interactions yields it: an affordance + its target."""
+    def __init__(self, aff, target):
+        self.affordance = aff
+        self.target = target
+
+
+def _vec(x):
+    return type("V", (), {"x": float(x), "z": 0.0})()
+
+
+def test_snapshot_enumerates_a_component_only_affordance(monkeypatch):
+    # An object whose interaction lives ONLY in a component: NO _super_affordances, but
+    # potential_interactions yields it. The old _super_affordances-only walk returned nothing for it.
+    class ListenToStereo:
+        __name__ = "ListenToStereo"
+
+    class Stereo:
+        id = 55
+        def potential_interactions(self, ctx):
+            return iter([_AOP(ListenToStereo, self)])
+
+    sim = _SimInstance([])
+    _stub_game(monkeypatch, objects=[Stereo()])
+    aa, _te, gt = _fresh_modules()
+    stop, t = _drain(gt)
+    try:
+        actions = aa.snapshot(_sim_info(sim))
+    finally:
+        stop.set(); t.join(timeout=1)
+    # The stereo has no _super_affordances at all, so any action proves potential_interactions was used.
+    assert len(actions) >= 1
+    assert any("Listen" in a["label"] for a in actions)
+
+
+def test_snapshot_offers_the_always_available_phone_in_an_empty_room(monkeypatch):
+    class CallSomeone:
+        __name__ = "CallSomeone"
+
+    class _SimWithPhone(_SimInstance):
+        def potential_phone_interactions(self, ctx):
+            return iter([_AOP(CallSomeone, self)])
+
+    sim = _SimWithPhone([])
+    _stub_game(monkeypatch, objects=[])          # NOTHING nearby
+    aa, _te, gt = _fresh_modules()
+    stop, t = _drain(gt)
+    try:
+        actions = aa.snapshot(_sim_info(sim))
+    finally:
+        stop.set(); t.join(timeout=1)
+    # The phone travels with the Sim: an empty room still offers phone actions.
+    assert any("Call" in a["label"] for a in actions)
+
+
+def test_snapshot_scans_the_nearest_objects_first_and_marks_truncation(monkeypatch):
+    class Poke:
+        __name__ = "Poke"
+
+    def _obj(oid, x):
+        o = type("O", (), {})()
+        o.id = oid
+        o.position = _vec(x)
+        o.potential_interactions = lambda ctx, _o=o: iter([_AOP(Poke, _o)])
+        return o
+
+    near, far = _obj(1, 1.0), _obj(2, 500.0)
+    sim = _SimInstance([])
+    sim.position = _vec(0.0)
+    _stub_game(monkeypatch, objects=[far, near])  # far is FIRST in manager order
+    aa, _te, gt = _fresh_modules()
+    monkeypatch.setattr(aa, "_MAX_OBJECTS", 1)     # only one object survives the cap
+    stop, t = _drain(gt)
+    try:
+        aa.snapshot(_sim_info(sim))
+    finally:
+        stop.set(); t.join(timeout=1)
+    scanned = {getattr(c["target"], "id", None) for c in aa._cache.values() if c.get("affordance") is not None}
+    assert 1 in scanned          # the NEAR object was scanned despite being second in manager order
+    assert 2 not in scanned      # the far one was dropped by the cap
+    assert aa.last_snapshot_truncated() is True
+
+
+def test_snapshot_is_cached_per_sim_never_served_across_sims(monkeypatch):
+    # THE high-severity bug the review caught: a time-only snapshot cache handed Sim B the menu
+    # enumerated for Sim A when both were driven inside the 2s TTL window. Each Sim must get its OWN.
+    class CallAlice:
+        __name__ = "CallAlice"
+
+    class CallBob:
+        __name__ = "CallBob"
+
+    class _SimA(_SimInstance):
+        def potential_phone_interactions(self, ctx):
+            return iter([_AOP(CallAlice, self)])
+
+    class _SimB(_SimInstance):
+        def potential_phone_interactions(self, ctx):
+            return iter([_AOP(CallBob, self)])
+
+    def _info(sid, sim):
+        return type("SI", (), {"sim_id": sid, "first_name": "X", "last_name": "Y",
+                               "career_tracker": None,
+                               "get_sim_instance": staticmethod(lambda: sim)})()
+
+    _stub_game(monkeypatch, objects=[])
+    aa, _te, gt = _fresh_modules()
+    stop, t = _drain(gt)
+    try:
+        menu_a = aa.snapshot(_info(1, _SimA([])))
+        menu_b = aa.snapshot(_info(2, _SimB([])))     # within the same TTL window
+    finally:
+        stop.set(); t.join(timeout=1)
+    assert any("Alice" in a["label"] for a in menu_a)
+    assert any("Bob" in a["label"] for a in menu_b)   # B got ITS OWN phone menu...
+    assert not any("Alice" in a["label"] for a in menu_b)  # ...not A's cached one

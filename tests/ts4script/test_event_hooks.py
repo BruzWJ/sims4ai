@@ -219,3 +219,56 @@ def test_an_unattributable_interaction_is_dropped_not_guessed(monkeypatch):
 
     eh._notice_interaction(_NoSource())
     assert seen == []
+
+
+# ─── living-loop: actions chain into their consequence ───
+
+def test_emit_queue_idle_tags_the_causing_action(monkeypatch):
+    calls = []
+    monkeypatch.setattr(eh, "emit",
+                        lambda etype, payload=None, sim_info=None, now=None: calls.append((etype, payload)) or True)
+    eh.emit_queue_idle(sim_info=_Info("1"), caused_by="a-shower")
+    assert calls == [("queue_idle", {"caused_by": "a-shower"})]
+    # No cause -> a plain idle, no payload.
+    calls[:] = []
+    eh.emit_queue_idle(sim_info=_Info("1"))
+    assert calls == [("queue_idle", None)]
+
+
+def test_wire_finish_callback_emits_caused_by_once_on_natural_finish(monkeypatch):
+    import ai_sim_mod.available_actions as aa
+    emitted = []
+    monkeypatch.setattr(eh, "emit_queue_idle",
+                        lambda sim_info=None, caused_by=None: emitted.append(caused_by))
+
+    registered = {}
+
+    class _Interaction:
+        def register_on_finishing_callback(self, cb):
+            registered["cb"] = cb
+
+    class _Res:
+        interaction = _Interaction()
+
+    aa._wire_finish_callback(_Res(), object(), "a-shower")
+    assert "cb" in registered
+
+    class _FinishedNaturally:
+        is_finishing_naturally = True
+
+    registered["cb"](_FinishedNaturally())
+    assert emitted == ["a-shower"]
+    # The callback can fire more than once; the fire-once guard means only one consequence event.
+    registered["cb"](_FinishedNaturally())
+    assert emitted == ["a-shower"]
+
+
+def test_wire_finish_callback_degrades_when_no_interaction_handle():
+    import ai_sim_mod.available_actions as aa
+
+    class _RejectedRes:
+        interaction = None
+
+    # A rejected push has no live interaction — must not raise, must register nothing.
+    aa._wire_finish_callback(_RejectedRes(), object(), "a-shower")
+    aa._wire_finish_callback(object(), object(), "a-shower")

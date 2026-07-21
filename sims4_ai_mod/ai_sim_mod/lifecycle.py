@@ -11,7 +11,7 @@
 import logging
 import threading
 
-from . import event_hooks, game_thread, heartbeat, http_client, player_id, sim_context
+from . import event_hooks, game_events, game_thread, heartbeat, http_client, player_id, sim_context
 from . import injector as _injector
 
 _log = logging.getLogger("simai.lifecycle")
@@ -55,7 +55,8 @@ def install():
 
 def _on_zone_ready():
     game_thread.start()     # arm the sim-thread drain pump (needs TimeService up)
-    event_hooks.install()   # the world hook
+    event_hooks.install()   # the world hook — interactions
+    game_events.install()   # the state event bus — moods, buffs, whims, needs, life events
     heartbeat.start()       # liveness backstop
     _sync_household()       # make every household Sim visible in the control plane
     event_hooks.emit_all("session_start")
@@ -95,6 +96,7 @@ def _sync_household():
 
 def _on_zone_teardown():
     heartbeat.stop()
+    game_events.teardown()
     game_thread.stop()
 
 

@@ -482,14 +482,16 @@ def emit_all(etype, payload=None, now=None):
     return sent
 
 
-def emit_queue_idle(sim_info=None):
+def emit_queue_idle(sim_info=None, caused_by=None):
     """Called by the finishing-callback on our own pushes (NATURAL finish -> Sim idle).
 
     `sim_info` is the Sim whose queue emptied and is always supplied by that callback. The fallback
     inside `emit()` would otherwise attribute one Sim's idleness to whichever Sim the researcher
-    happened to be watching.
+    happened to be watching. `caused_by` (the action id that just finished) makes this idle the
+    CONSEQUENCE of that action, so the agent reads "you finished X — what now?".
     """
-    return emit("queue_idle", sim_info=sim_info)
+    payload = {"caused_by": caused_by} if caused_by else None
+    return emit("queue_idle", payload=payload, sim_info=sim_info)
 
 
 def reset_for_test():

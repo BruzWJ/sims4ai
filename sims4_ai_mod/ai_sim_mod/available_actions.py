@@ -1,10 +1,13 @@
 # Python 3.7 stdlib only.
 #
 # The dynamic action space. Instead of a hard-coded verb list, we enumerate what the active Sim
-# can ACTUALLY do right now by reading each nearby object's interactions (`_super_affordances`,
-# `_phone_affordances`, `_relation_panel_affordances` — the S4CL technique) and testing each for
-# validity against the Sim (`sim.test_super_affordance`). Whatever passes is offered to the AI as
-# a live menu. New content (incl. DLC / other mods) appears automatically — nothing is hard-coded.
+# can ACTUALLY do right now: the FULL pie menu of every nearby object via `obj.potential_interactions`
+# (the exact call EA's own pie menu makes — component, provided, inventory and forwarded affordances,
+# not just `_super_affordances`), plus the ALWAYS-AVAILABLE phone the Sim carries everywhere
+# (`sim.potential_phone_interactions` — call, text, order, travel, browse), each tested for validity
+# against the Sim (`sim.test_super_affordance`). Objects are scanned NEAREST-FIRST so the cap spends
+# its budget on what is reachable. Whatever passes is offered to the AI as a live menu. New content
+# (DLC / other mods) appears automatically — nothing is hard-coded.
 #
 # We also surface a few reliable "capabilities" that aren't plain affordances (e.g. go to work,
 # which uses the career API). The AI just sees a menu of ids; `execute()` knows how to run each.
@@ -31,7 +34,15 @@ _CACHE_CAP = 512           # bound the resolver cache
 # refreshes its entry rather than minting a new id — which is what makes the sidecar's cross-decision
 # loop guard and novelty damping work, and keeps an in-flight id resolvable through slow round-trips.
 _cache = {}
-_last_snapshot = {"ts": 0.0, "actions": []}
+# PER-SIM snapshot cache: sim_key -> {"ts","actions","truncated"}. It MUST be keyed by Sim — in a
+# household `snapshot()` is called once per driven Sim, often inside the same TTL window, and a
+# time-only cache would hand Sim B the menu (and phone) enumerated for Sim A.
+_last_snapshot = {}
+_recent_truncated = [False]
+
+
+def _sim_key(sim_info):
+    return str(getattr(sim_info, "sim_id", None) or id(sim_info))
 
 
 def _stable_id(kind, ident):
@@ -177,64 +188,167 @@ def _commodities_for(affordance):
 
 
 def _iter_affordances(obj):
-    for attr in ("_super_affordances", "_phone_affordances", "_relation_panel_affordances"):
-        for aff in (getattr(obj, attr, None) or ()):
-            yield aff
+    # Fallback ONLY, for a build without `potential_interactions`: the object's own supers.
+    for aff in (getattr(obj, "_super_affordances", None) or ()):
+        yield aff
+
+
+def _iter_interaction_pairs(obj, context):
+    """(affordance, target) the engine's pie menu would show for this object — the FULL menu, not
+    just `_super_affordances`. Prefers `obj.potential_interactions(context)`, the exact call EA's own
+    pie menu makes (component + provided + inventory + forwarded affordances), so an interaction that
+    lives ONLY in a component — a stereo's "Listen", a crafting station's "Resume" — stops being
+    invisible. Degrades to the plain super-affordance walk. Never raises."""
+    gen = getattr(obj, "potential_interactions", None)
+    if gen is not None:
+        try:
+            for aop in gen(context):
+                aff = getattr(aop, "affordance", None)
+                if aff is not None:
+                    yield aff, (getattr(aop, "target", None) or obj)
+            return
+        except Exception:
+            pass
+    for aff in _iter_affordances(obj):
+        yield aff, obj
+
+
+def _phone_pairs(sim, context):
+    """The ALWAYS-AVAILABLE menu the Sim carries no matter what is nearby: the phone — call, text,
+    order food/services, travel, browse, selfie. `sim.potential_phone_interactions(context)` is the
+    game's own phone menu, trusted as-is (re-testing a curated menu would only wrongly drop valid
+    options). Degrades to nothing. Never raises."""
+    gen = getattr(sim, "potential_phone_interactions", None)
+    if gen is None:
+        return
+    try:
+        for aop in gen(context):
+            aff = getattr(aop, "affordance", None)
+            if aff is not None:
+                yield aff, (getattr(aop, "target", None) or sim)
+    except Exception:
+        pass
+
+
+def _valid_objects(mgr):
+    if mgr is None:
+        return []
+    gen = getattr(mgr, "get_valid_objects_gen", None)
+    if gen is not None:
+        try:
+            return list(gen())
+        except Exception:
+            pass
+    try:
+        return list(mgr.values())
+    except Exception:
+        return []
+
+
+def _proximity_sorted(objs, sim):
+    """Nearest first, so a 60-object cap spends its budget on what is actually around the Sim rather
+    than an arbitrary slice of the object manager. Reuses the exact position reads event_hooks._nearby
+    already ships. Unknown positions sink to the end; on any failure the order is left untouched."""
+    sim_pos = getattr(sim, "position", None)
+    try:
+        sx, sz = float(sim_pos.x), float(sim_pos.z)
+    except Exception:
+        return objs
+
+    def _d2(o):
+        p = getattr(o, "position", None)
+        try:
+            dx = float(p.x) - sx
+            dz = float(p.z) - sz
+            return dx * dx + dz * dz
+        except Exception:
+            return float("inf")
+
+    try:
+        return sorted(objs, key=_d2)
+    except Exception:
+        return objs
 
 
 def _is_sim(obj):
     return hasattr(obj, "sim_info") or obj.__class__.__name__ == "Sim"
 
 
+def last_snapshot_truncated():
+    """True when the LAST snapshot hit the cap and dropped the farthest objects/actions, OR a scan
+    error left it partial — so the caller can tell the agent the menu is 'what's nearest', not
+    'everything there is'."""
+    return bool(_recent_truncated[0])
+
+
 def _gather(sim_info, limit):
-    """Runs ON THE SIM THREAD. Returns (actions, cache) — cache maps id -> resolver entry."""
+    """Runs ON THE SIM THREAD. Returns (actions, cache, truncated). The menu = the always-available
+    phone + the full pie menu of the NEAREST objects + reliable capabilities. `truncated` is True when
+    the cap dropped objects/actions OR a scan error left the menu incomplete — a partial menu must
+    never be reported as complete."""
     actions = []
     cache = {}
+    truncated = False
     try:
         import services
         sim = sim_info.get_sim_instance() if hasattr(sim_info, "get_sim_instance") else None
         if sim is None:
-            return actions, cache
+            return actions, cache, truncated
         context = _autonomy_context(sim)
         if context is None:
-            return actions, cache
+            return actions, cache, truncated
 
+        def _record(affordance, target):
+            entry = describe(affordance, target)
+            if entry["id"] in cache:
+                return
+            actions.append(entry)
+            cache[entry["id"]] = {"kind": "affordance", "affordance": affordance,
+                                  "target": target, "label": entry["label"]}
+
+        # ALWAYS-AVAILABLE FIRST — the phone travels with the Sim and must never be crowded out of the
+        # action cap by a cluttered room.
+        for affordance, target in _phone_pairs(sim, context):
+            if len(actions) >= limit:
+                truncated = True
+                break
+            _record(affordance, target)
+
+        # Nearby objects, NEAREST FIRST, full pie menu each, re-tested against the Sim. The Sim itself
+        # is removed BEFORE the cap so it never costs a real object its slot.
         mgr = services.object_manager()
-        objs = list(mgr.values())[:_MAX_OBJECTS] if mgr is not None else []
-        for obj in objs:
-            if obj is sim:
-                continue
-            for affordance in _iter_affordances(obj):
+        nearest = _proximity_sorted([o for o in _valid_objects(mgr) if o is not sim], sim)
+        if len(nearest) > _MAX_OBJECTS:
+            truncated = True
+        for obj in nearest[:_MAX_OBJECTS]:
+            if len(actions) >= limit:
+                truncated = True
+                break
+            for affordance, target in _iter_interaction_pairs(obj, context):
                 if len(actions) >= limit:
+                    truncated = True
                     break
                 try:
-                    result = sim.test_super_affordance(affordance, obj, context)  # VERIFY truthiness
-                    if not result:
+                    if not sim.test_super_affordance(affordance, target, context):  # VERIFY truthiness
                         continue
                 except Exception:
                     continue
-                entry = describe(affordance, obj)
-                if entry["id"] in cache:
-                    continue                     # same affordance+target already listed this snapshot
-                actions.append(entry)
-                cache[entry["id"]] = {
-                    "kind": "affordance", "affordance": affordance, "target": obj,
-                    "label": entry["label"],
-                }
-            if len(actions) >= limit:
-                break
+                _record(affordance, target)
 
         # Reliable non-affordance capabilities, surfaced as ordinary menu items.
         for cap in _capabilities(sim_info):
             if len(actions) >= limit:
+                truncated = True
                 break
             aid = _stable_id("cap", cap["kind"])
-            cap_entry = dict(cap["menu"], id=aid)
-            actions.append(cap_entry)
-            cache[aid] = {"kind": cap["kind"], "affordance": None, "target": None, "label": cap["menu"]["label"]}
+            actions.append(dict(cap["menu"], id=aid))
+            cache[aid] = {"kind": cap["kind"], "affordance": None, "target": None,
+                          "label": cap["menu"]["label"]}
     except Exception:
-        pass
-    return actions, cache
+        # A scan that aborted mid-way built a PARTIAL menu — never let the caller report it complete,
+        # or the agent reads a cut-short list as 'all there is'.
+        truncated = True
+    return actions, cache, truncated
 
 
 def _friendly_target(obj):
@@ -279,28 +393,69 @@ def _capabilities(sim_info):
 
 
 def snapshot(sim_info, limit=_DEFAULT_LIMIT):
-    """Enumerate available actions for the active Sim. Cached for a short TTL so rapid successive
-    events don't re-scan. Returns a JSON-serializable list of action dicts (without resolvers)."""
-    global _cache, _last_snapshot
+    """Enumerate available actions for ONE Sim. Cached PER SIM for a short TTL so rapid successive
+    events don't re-scan — a household drives every Sim, and one Sim's menu must NEVER be served for
+    another. Returns a JSON-serializable list of action dicts (without resolvers)."""
+    global _cache
     now = time.time()
-    if now - _last_snapshot["ts"] < _SNAPSHOT_TTL_S and _last_snapshot["actions"]:
-        return list(_last_snapshot["actions"])
+    key = _sim_key(sim_info)
+    cached = _last_snapshot.get(key)
+    if cached is not None and now - cached["ts"] < _SNAPSHOT_TTL_S and cached["actions"]:
+        _recent_truncated[0] = cached["truncated"]
+        return list(cached["actions"])
     ok, result = game_thread.run_on_sim_thread_sync(lambda: _gather(sim_info, limit), timeout=6.0)
     if not ok or not result:
         return []
-    actions, cache = result
+    actions, cache, truncated = result
     # Merge into the accumulating cache (ids are stable, so present affordances just refresh). This
     # keeps an in-flight id resolvable even if newer snapshots ran during a slow round-trip. Bound it.
     if len(_cache) > _CACHE_CAP:
         _cache = dict(cache)
     else:
         _cache.update(cache)
-    _last_snapshot = {"ts": now, "actions": actions}
+    _last_snapshot[key] = {"ts": now, "actions": actions, "truncated": truncated}
+    _recent_truncated[0] = truncated
     return list(actions)
 
 
 def _resolve(action_id):
     return _cache.get(action_id)
+
+
+def _wire_finish_callback(res, sim_info, action_id):
+    """When our own pushed interaction finishes NATURALLY, emit a `queue_idle` tagged with the action
+    that caused it, so the agent's next turn reads as the consequence of this one.
+
+    VERIFIED (docs/AUTONOMY-api-verified.md): `push_super_affordance` returns an `EnqueueResult` whose
+    `.interaction` is the live Interaction; `register_on_finishing_callback(cb)` calls `cb(interaction)`
+    when it ends (all end types), and `is_finishing_naturally` distinguishes a clean finish from an
+    interrupt — EA does exactly this in `rabbit_hole_service.py`. The callback can fire more than once,
+    so a fire-once flag guards it. Everything getattr/try-guarded; degrades to the plain (untagged)
+    loop, never raises on the sim thread. Interrupts/cancels are left to the outcome status.
+    """
+    try:
+        interaction = getattr(res, "interaction", None)
+        register = getattr(interaction, "register_on_finishing_callback", None)
+        if interaction is None or register is None:
+            return
+        fired = {"done": False}
+
+        def _on_finish(finished, _aid=action_id, _si=sim_info, _flag=fired):
+            if _flag["done"]:
+                return
+            _flag["done"] = True
+            try:
+                # Default FALSE: an unknown end type is treated as an interrupt, not a phantom
+                # "you finished X". A genuine natural finish still emits where the attribute exists.
+                if getattr(finished, "is_finishing_naturally", False):
+                    from . import event_hooks
+                    event_hooks.emit_queue_idle(sim_info=_si, caused_by=_aid)
+            except Exception:
+                pass
+
+        register(_on_finish)
+    except Exception:
+        pass
 
 
 def execute(sim_info, action_id):
@@ -326,7 +481,13 @@ def execute(sim_info, action_id):
                 return {"status": "gone", "action_id": action_id, "label": entry["label"]}
         except Exception:
             pass
-        ok = bool(sim.push_super_affordance(affordance, target, context))
+        res = sim.push_super_affordance(affordance, target, context)
+        ok = bool(res)
+        if ok:
+            # Hold the live interaction and wake the agent when it FINISHES, so it reads the
+            # consequence of what it just did ("you finished taking a shower — what now?"). The
+            # immediate result below is still just "the push was accepted".
+            _wire_finish_callback(res, sim_info, action_id)
         return {"status": "acted" if ok else "failed", "action_id": action_id, "label": entry["label"]}
 
     ran, res = game_thread.run_on_sim_thread_sync(_do, timeout=6.0)
