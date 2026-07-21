@@ -150,6 +150,55 @@ in-conversation reactions are the sub-interaction (mixer) leaves of §3, surface
 reacting to people is not a separate mechanism: the world put a person in front of the Sim, and the
 Sim's options toward that person are on the menu like anything else.
 
+### The household — every enabled Sim is its own life
+
+The platform does not drive "the Sim the player selected." It drives **every enabled Sim in the active
+household**, each as an independent life. The Sims 4 lets a player control any member of the active
+household (up to eight) by *selecting* one at a time — but that selection is only a **camera**: the
+engine accepts a user-directed interaction pushed to *any* household member, not just the on-camera
+one. So which Sim the player is looking at never decides who is alive.
+
+Each driven Sim is a separate life keyed by `(player_id, sim_id)` (§1, §6 gate 1), with its **own**
+model, budget, tempo, reflection intervals (§5), soul, memory, RECENT LIFE, decision log, lease and
+parked turn. Two Sims share only the household and the world around them; nothing in `sim.*` or
+`research.*` is co-mingled — every gate, lease, budget and record is already scoped to
+`(player_id, sim_id)`, so N household Sims are simply N independent decision loops, and no code path
+treats "the selected Sim" specially.
+
+Enabling is **per Sim, by a human**. On zone load the mod syncs the whole roster (`POST /v1/household`,
+§12) so every member appears in the control plane; each stays `unconfigured` and inert until a human
+picks its model and starts it (§9). A household can therefore mix freely — Sim A driven by one model,
+Sim B by another, Sim C left entirely to the game's own autonomy (a non-enabled Sim is left completely
+alone, §6 gate 3).
+
+The mod enumerates, perceives and executes on `driven()` — every enabled household Sim, never the
+selected one — and both event sources pace **per Sim** so eight lives never take turns (§3 has the
+mechanism). When a decision returns, the mod pushes the chosen affordance onto **that** Sim, whatever
+the camera is on. What makes an **off-camera Sim** work at all is that every read and write names the
+target Sim **explicitly** — the pie-menu snapshot, the position/proximity read, and the
+`push_super_affordance` all take that Sim's own `sim_info`, and **never** the engine's active-Sim
+global (`services.active_sim()`); the interaction queue and the `execute_interaction` / event-bus hooks
+already fire for every Sim in the zone, selected or not, so perception and execution both hold for a
+Sim the player is not looking at. Scope stops at the active household, because that is the only set the
+engine lets us direct: Sims outside it are part of the world each driven Sim **perceives** and
+interacts with (they appear as social targets on the menu), but they are not themselves driven.
+
+This is also the platform's most distinctive research surface: because each Sim carries its own model
+and config (a run is keyed `(sim, model, config)`, §7), a single household can put **different models
+in one shared social world** — living together, every interaction between them recorded from both
+sides — turning a benchmark of isolated agents into a multi-agent arena.
+
+```mermaid
+flowchart TD
+    MOD["mod · one install<br/>perceives the whole household"] --> D{"driven() · enabled household Sims"}
+    D --> A["Sim A · model α<br/>own budget · memory · soul · lease"]
+    D --> B["Sim B · model β<br/>own budget · memory · soul · lease"]
+    D --> C["Sim C · not enabled<br/>game autonomy · left alone"]
+    A --> LA["its own event → decide → act loop (§2)"]
+    B --> LB["its own event → decide → act loop (§2)"]
+    LA -. one shared world · they interact · each records its own side .- LB
+```
+
 ## 3. Everything is dynamic — the actions AND the events
 
 There is **no fixed tool catalog and no catalogue of event types**. Both the menu and the event
@@ -241,8 +290,8 @@ them, at two levels:
 So there is no dedicated need trigger and no threshold to hardcode: the agent sees needs at all times
 and is woken as they worsen, all through the game's own vocabulary.
 
-**Driving is selection-independent.** `driven()` returns every Sim this install may live, not the one
-the player selected — selection is a camera, not a life-support switch. Both event sources filter to
+**Driving is selection-independent** (the household design is §2). `driven()` returns every Sim this
+install may live, not the one the player selected — selection is a camera, not a life-support switch. Both event sources filter to
 driven Sims and share the per-`(sim_id, event_type)` debounce plus a per-Sim floor, so a household
 never takes turns and a party's thousands of pushes cannot flood the model. The action snapshot is
 cached **per Sim** — one Sim's menu (and its phone) must never be served to another.
