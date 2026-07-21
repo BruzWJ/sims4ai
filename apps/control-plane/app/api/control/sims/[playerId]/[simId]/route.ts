@@ -3,7 +3,7 @@
  * cheats, so it is the only thing standing between "a Sim appeared in a household" and "a Sim is
  * spending the operator's money".
  *
- *   PATCH { model?, budgetUsd?, provider?, maxLlmCallsPerHour?, minResponseIntervalS?,
+ *   PATCH { model?, budgetUsd?, provider?, maxLlmCallsPerHour?, minResponseIntervalS?, heartbeatIntervalS?,
  *           profile?, goals?, routine? }                                  configure
  *   POST  { ...same }                                                     configure
  *   POST  { action: 'start' | 'stop' }                                    run control
@@ -99,6 +99,7 @@ const configureBody = z.strictObject({
   maxLlmCallsPerHour: z.number().int().min(1).max(100_000).nullable().optional(),
   // 0 is not a valid pace — it means "no gate", which is what `null` says unambiguously.
   minResponseIntervalS: z.number().int().min(1).max(86_400).nullable().optional(),
+  heartbeatIntervalS: z.number().int().min(1).max(86_400).nullable().optional(),
   budgetUsd: z.union([z.string(), z.number()]).nullable().optional(),
   // NO profile/goals/routine. The soul is the AGENT's, not the operator's: a human editing it
   // would be authoring the personality the experiment exists to observe. Humans can read it in
@@ -143,6 +144,7 @@ function toFields(body: z.infer<typeof configureBody>, budget: string | null): P
   }
   if (body.maxLlmCallsPerHour !== undefined) fields.maxLlmCallsPerHour = body.maxLlmCallsPerHour
   if (body.minResponseIntervalS !== undefined) fields.minResponseIntervalS = body.minResponseIntervalS
+  if (body.heartbeatIntervalS !== undefined) fields.heartbeatIntervalS = body.heartbeatIntervalS
   if (body.budgetUsd !== undefined) fields.budgetUsd = budget
 
   return fields

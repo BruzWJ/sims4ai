@@ -179,7 +179,12 @@ export function buildActTool(actions: readonly AvailableAction[]) {
       type: 'object',
       properties: {
         action_id: { type: 'string', enum: actions.map((a) => a.id) },
-        reason: { type: 'string', description: 'Briefly, why — in your own voice.' },
+        reason: {
+          type: 'string',
+          description:
+            'One sentence, present tense, in your own voice — what you want and why, e.g. ' +
+            '"want to watch tv because I\'m bored". No menu labels, no clock or game words.',
+        },
       },
       required: ['action_id'],
     },

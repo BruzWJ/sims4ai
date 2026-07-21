@@ -46,9 +46,11 @@ import {
   secondsSinceLastDecision,
   spendSince,
   noteDecision,
+  recordDecisionOutcome,
   noteLlmCall,
   recentActionIds,
   releaseLease,
+  type DecisionRecord,
   type Scope,
 } from '../../../packages/db/index'
 import {
@@ -65,7 +67,9 @@ import {
 import { parkTurn as parkAgentTurn, type NewAgentState } from './agent'
 import type { OwnershipResult, Tenant } from './auth'
 import { registerSim, type SimConfig } from './control'
-import { buildAutonomousPrompt, buildSystemPrompt, capSoul, reflectionPrompt } from './prompts'
+import { buildAutonomousPrompt, buildSystemPrompt, capMemory, capSoul, reflectionPrompt, stageSummaryPrompt, weeklyMemoryPrompt } from './prompts'
+import { memoryStageLabel, memoryStageOrdinal, MEMORY_STAGES, TEEN_ORDINAL } from './life-stage'
+import { currentStageView, formatMemories, STAGE_PHRASE, stageMemories, weeklyMemories, weeklyMemoriesForStage } from './memories'
 import { formatRecentLife, loadRecentLife, type LifeEntry } from './recent-life'
 import { generate, type GenerateResult, type ProviderConfig } from './llm'
 // Reached through the leaf modules rather than `./recording`: the index re-exports the Postgres
@@ -134,13 +138,20 @@ export interface DecideResult {
 
 /* ─── event taxonomy ───────────────────────────────────────────────────────── */
 
-/** Answered by the drive layer, with no model call. Everything not in here costs a token. */
+/**
+ * Answered by the drive layer, with no model call. Everything not in here costs a token.
+ *
+ * ONLY `heartbeat` now. This is the living-loop change: `queue_idle` — the Sim finished an action
+ * and is free to choose the next — is the PROACTIVE life decision the whole platform exists to
+ * measure, so it goes to the model, not a deterministic scorer. `need_low` (a need crossed a
+ * threshold) is likewise not routine: hunger is a decision the agent makes, not something the body
+ * silently handles. Drive is not gone — it is DEMOTED to the survival fallback (see `llmDecide`'s
+ * budget/rate caps and the provider-error degrade): it runs only when the model is unavailable.
+ * `heartbeat` stays routine because a 90s "nothing happened" poll is the one genuinely high-frequency
+ * event, and paying a model call for it overnight is the documented way to burn a budget.
+ */
 export const ROUTINE_EVENTS: ReadonlySet<string> = new Set([
-  'queue_idle',
-  'session_start',
-  'sim_respawn',
   'heartbeat',
-  'work_window',
 ])
 
 export const isRoutine = (type: string): boolean => ROUTINE_EVENTS.has(type)
@@ -297,6 +308,12 @@ export interface DecidePorts {
   seedSoulWeek(scope: Scope, week: number): Promise<void>
   claimSoulWeek(scope: Scope, week: number): Promise<boolean>
   writeSoul(scope: Scope, soul: string): Promise<void>
+  /** Life-stage memory. `claimMemoryStage` is the exactly-once age-up gate. */
+  seedMemoryStage(scope: Scope, ordinal: number, absTicks: number | null): Promise<void>
+  claimMemoryStage(scope: Scope, ordinal: number, absTicks: number | null): Promise<boolean>
+  writeMemory(scope: Scope, m: { kind: 'weekly' | 'stage'; stage: string; body: string; simWeek?: number | null; absTicks?: number | null }): Promise<void>
+  markAspirationSet(scope: Scope): Promise<void>
+  loadMemories(scope: Scope): Promise<import('./memories').MemoryRow[]>
 
   claim(dedupeKey: string, scope: Scope, eventId: string, ttlSeconds: number): Promise<'ok' | 'duplicate'>
   acquireLease(scope: Scope, requestId: string, ttlSeconds: number): Promise<boolean>
@@ -314,7 +331,8 @@ export interface DecidePorts {
 
   recentActionIds(scope: Scope): Promise<string[]>
   consecutiveSameAction(scope: Scope, actionId: string): Promise<number>
-  noteDecision(scope: Scope, opts: { trigger: string; actionHash: string | null }): Promise<void>
+  noteDecision(scope: Scope, opts: DecisionRecord): Promise<void>
+  recordDecisionOutcome(scope: Scope, eventId: string, status: string): Promise<void>
   noteLlmCall(scope: Scope, opts: { requestId: string; trigger: string }): Promise<void>
   secondsSinceLastDecision(scope: Scope): Promise<number | null>
   llmCallsLastHour(scope: Scope): Promise<number>
@@ -354,6 +372,26 @@ export function defaultPorts(db: Db): DecidePorts {
       const { writeSoul } = await import('../../../packages/db/ledger')
       return writeSoul(db, scope, soul)
     },
+    async seedMemoryStage(scope, ordinal, absTicks) {
+      const { seedMemoryStage } = await import('../../../packages/db/ledger')
+      return seedMemoryStage(db, scope, ordinal, absTicks)
+    },
+    async claimMemoryStage(scope, ordinal, absTicks) {
+      const { claimMemoryStage } = await import('../../../packages/db/ledger')
+      return claimMemoryStage(db, scope, ordinal, absTicks)
+    },
+    async writeMemory(scope, m) {
+      const { writeMemory } = await import('../../../packages/db/ledger')
+      return writeMemory(db, scope, m)
+    },
+    async markAspirationSet(scope) {
+      const { markAspirationSet } = await import('../../../packages/db/ledger')
+      return markAspirationSet(db, scope)
+    },
+    async loadMemories(scope) {
+      const { loadMemories } = await import('./memories')
+      return loadMemories(db, { playerId: scope[0], simId: scope[1] })
+    },
     async providerCredential(tenant, key) {
       const { providerCredential } = await import('./auth')
       return providerCredential(db, tenant, key)
@@ -367,6 +405,7 @@ export function defaultPorts(db: Db): DecidePorts {
     recentActionIds: (scope) => recentActionIds(db, scope),
     consecutiveSameAction: (scope, actionId) => consecutiveSameAction(db, scope, actionId),
     noteDecision: (scope, opts) => noteDecision(db, scope, opts),
+    recordDecisionOutcome: (scope, eventId, status) => recordDecisionOutcome(db, scope, eventId, status),
     noteLlmCall: (scope, opts) => noteLlmCall(db, scope, opts),
     secondsSinceLastDecision: (scope) => secondsSinceLastDecision(db, scope),
     llmCallsLastHour: (scope) => llmCallsLastHour(db, scope),
@@ -438,6 +477,17 @@ function respond(
   }
 }
 
+/**
+ * A noop that WRITES NOTHING — no event row, no decision row. For events the Sim never actually
+ * saw: throttled by its tempo, or a heartbeat that arrived while it was not idle. Recording those
+ * would fill the record and the Sim's own memory with things it never engaged with.
+ */
+const unrecordedNoop = (eventId: string): DecideResult => ({
+  status: 200,
+  provider: 'drive',
+  body: { request_id: eventId, reply: '', provider: 'drive', tool_calls: [], decision: 'noop' },
+})
+
 const errorEnvelope = (
   status: number, code: string, message: string, hint?: string,
 ): DecideResult => ({
@@ -504,7 +554,7 @@ export async function decideEvent(raw: unknown, deps: DecideDeps): Promise<Decid
   // authentication failure. Recording it would let anyone holding *any* valid key inject rows
   // into another tenant's research record just by naming their player_id. So `begin()` moves
   // inside gatedDecide, immediately after ownership is confirmed and still ahead of every
-  // POLICY gate (off_lot, fast_forward, throttled, deduped, budget…), which is what D1 is about.
+  // POLICY gate (off_lot, fast_forward, deduped, budget…), which is what D1 is about.
 
   try {
     return await gatedDecide(event, dedupeKey, trace, deps)
@@ -607,6 +657,29 @@ async function gatedDecide(
     },
   })
 
+  // ─── Events the Sim never saw are dropped here, ABOVE the recorder ─────────
+  // Both key off time since the last real RESPONSE (a recorded decision) — throttled and skipped
+  // heartbeats are unrecorded, so they never reset this clock, which is exactly right: the Sim's
+  // tempo is measured from what it actually did.
+  const heartbeatGated = event.type === 'heartbeat'
+    && sim.heartbeatIntervalS !== null && sim.heartbeatIntervalS > 0
+  const pulseGated = sim.minResponseIntervalS !== null && sim.minResponseIntervalS > 0
+  if (heartbeatGated || pulseGated) {
+    const since = await ports.secondsSinceLastDecision(scope)
+    if (since !== null) {
+      // Heartbeat backstop: only poke a Sim that has gone idle. A heartbeat within its heartbeat
+      // interval of the last response means the Sim was NOT idle — drop it, record nothing.
+      if (heartbeatGated && since < (sim.heartbeatIntervalS as number)) {
+        return unrecordedNoop(eventId)
+      }
+      // Tempo: a response within the pulse of the last one is one the Sim was too busy to notice.
+      // Dropped UNRECORDED — it is not part of the record or the Sim's memory.
+      if (pulseGated && since < (sim.minResponseIntervalS as number)) {
+        return unrecordedNoop(eventId)
+      }
+    }
+  }
+
   // D1 — ownership is settled and the identity is known, so from here every gate outcome is
   // recorded against this event.
   trace.begin({ dedupeKey, routine: isRoutine(event.type) })
@@ -622,23 +695,6 @@ async function gatedDecide(
   // expensive. Recording it as a plain noop would credit the model with choosing to idle.
   if (event.game_speed > 1) return respond(trace, eventId, 'noop', 'fast_forward')
 
-
-  /**
-   * The Sim's tempo. Above the claim because it must NOT write: a throttled event is one the Sim
-   * was too busy to notice, and burning its dedupe key would silently swallow the next real
-   * occurrence of the same thing once the interval had passed.
-   *
-   * It paces RESPONSES, not paid calls — so it sits above the drive/model split and throttles
-   * both. `max_llm_calls_per_hour` already caps spend; this is the different question of whether
-   * a person would plausibly react to six things in the same second, which is exactly what the
-   * world hook produces on a busy lot.
-   */
-  if (sim.minResponseIntervalS !== null && sim.minResponseIntervalS > 0) {
-    const since = await ports.secondsSinceLastDecision(scope)
-    if (since !== null && since < sim.minResponseIntervalS) {
-      return respond(trace, eventId, 'noop', 'throttled')
-    }
-  }
 
   // Last, because it WRITES: a claim is only spent on an event that would otherwise have been
   // acted on. Claiming above the cheaper gates would burn the key on events that were never
@@ -661,6 +717,20 @@ async function gatedDecide(
    * check on a single string comparison.
    */
   if (event.type === 'heartbeat') {
+    // AGE-UP first: a life stage boundary summarises the past. Read the stage from the game's age
+    // (never day counts). First sight seeds the pointer + start tick; a real transition claims it
+    // exactly-once and summarises the stage just left, gated by that stage's witnessed span.
+    const ageOrd = memoryStageOrdinal(asRecord(event.sim_context)?.['age'])
+    const nowTicks = asInt(event.game_time['abs_ticks'])
+    if (ageOrd !== null && nowTicks !== null) {
+      if (sim.memoryStage === null) {
+        await ports.seedMemoryStage(scope, ageOrd, nowTicks)
+      } else if (ageOrd > sim.memoryStage && await ports.claimMemoryStage(scope, ageOrd, nowTicks)) {
+        await summariseLeftStage(ctx, sim.memoryStage, ageOrd, sim.stageStartTicks, nowTicks)
+      }
+    }
+
+    // WEEKLY reflection: the soul update and the week's memory, once per sim-week.
     const week = simWeekOf(event)
     if (week !== null) {
       if (sim.soulWeek === null) {
@@ -683,6 +753,23 @@ interface DecideCtx {
   config: DecideConfig
   trace: DecisionTrace
   deps: DecideDeps
+}
+
+/**
+ * The clock + causal fields stamped on every durable decision row, pulled from the event the mod
+ * sent. `abs_ticks` is the monotonic save-reload guard the RECENT LIFE render bounds on; `caused_by`
+ * links a consequence turn back to the action that produced it.
+ */
+function decisionClock(event: GameEvent): Pick<
+  DecisionRecord, 'absTicks' | 'simDay' | 'simHour' | 'causedBy'
+> {
+  const gt = event.game_time as Record<string, unknown>
+  return {
+    absTicks: asInt(gt['abs_ticks']),
+    simDay: asInt(gt['sim_day']),
+    simHour: asInt(gt['sim_hour']),
+    causedBy: asString((event.payload as Record<string, unknown>)['caused_by']) || null,
+  }
 }
 
 /* ─── the drive layer: instant, deterministic, free ────────────────────────── */
@@ -734,7 +821,13 @@ async function driveDecide(ctx: DecideCtx, usedLlm = false): Promise<DecideResul
     })
   }
 
-  await ports.noteDecision(scope, { trigger: event.type, actionHash: top.id })
+  // Autopilot: a deterministic act with NO first-person reason. It renders as the bare label
+  // ("grabbed a plate of leftovers"), so reflex reads as background hum and only deliberated
+  // decisions carry interiority — and nothing synthetic reaches the weekly reflection.
+  await ports.noteDecision(scope, {
+    eventId, trigger: event.type, actionHash: top.id, actionLabel: top.label,
+    description: null, usedLlm, ...decisionClock(event),
+  })
   const call: WireToolCall = { id: shortId(), name: 'act', args: { action_id: top.id } }
   trace.toolCall('act', call.args, { callId: call.id })
   // E3: the game reports this act on a LATER request carrying only the request_id. Without the
@@ -759,17 +852,21 @@ async function llmDecide(ctx: DecideCtx): Promise<DecideResult> {
   // The money cap. Collected in the UI and stored per Sim — and until now never consulted, so a
   // Sim configured with a $5 limit would spend without bound. Checked before the call-rate cap
   // because exceeding it is the more consequential of the two.
+  // DRIVE DEMOTION / survival floor: when the model is out of money or over its call-rate, the Sim
+  // must not simply freeze until it starves. It falls through to the deterministic drive layer —
+  // cheap need-satisfying autonomy — instead of a dead noop. The cap REASON is annotated so
+  // telemetry still shows the model was skipped for budget, not that it chose to run on instinct.
   if (sim.budgetUsd !== null) {
     const spent = await ports.spendSince(scope, 0)
     if (exceedsBudget(spent, sim.budgetUsd)) {
-      return respond(trace, eventId, 'capped', 'budget', {
-        error: `budget reached: $${spent} of $${sim.budgetUsd}`,
-      })
+      trace.noteError(`budget cap $${spent}/$${sim.budgetUsd} — drive fallback`)
+      return driveDecide(ctx)
     }
   }
 
   if (await ports.llmCallsLastHour(scope) >= config.maxLlmCallsPerHour) {
-    return respond(trace, eventId, 'capped', 'budget')
+    trace.noteError('llm call-rate cap — drive fallback')
+    return driveDecide(ctx)
   }
   // One decision in flight per Sim. Not a mutex for its own sake: two concurrent decisions would
   // both enumerate the same menu, both act, and the Sim would visibly do two things at once.
@@ -817,28 +914,34 @@ async function llmDecide(ctx: DecideCtx): Promise<DecideResult> {
     // The missing layers were the point of the design: CHARACTER SHEET so the model does not
     // re-derive who it is every turn, GOALS/ROUTINE for direction, and RECENT LIFE so it knows
     // what it just did — without which a Sim repeats itself and reads as amnesiac.
+    // RECENT LIFE = the CURRENT sim-week, all of it. A lower bound at the week's start means it is
+    // empty on the sim-Monday and fills through the week; there is no "last 24" cap — the week is
+    // the window (the user removed the 24-cap deliberately). WEEK_SAFETY_CAP only guards a
+    // pathological week left running at speed.
+    //
+    // The upper bound is the current clock: a save reload rewinds abs_ticks, and showing actions
+    // from a future the reload undid makes the Sim "remember" things that never happened. abs_ticks
+    // NOT sim_day (a weekday index that wraps 0..6). The COERCING `asInt` because the mod ships some
+    // numbers as strings; a strict reader would silently disable the reload guard.
+    const nowTicks = asInt(event.game_time['abs_ticks'])
+    const weekStart = nowTicks === null ? null : Math.floor(nowTicks / TICKS_PER_SIM_WEEK) * TICKS_PER_SIM_WEEK
     const recent = await ports.recentLife(
       { playerId: scope[0], simId: scope[1] },
-      {
-        // Bounded by the CURRENT sim clock: a save reload rewinds it, and showing the Sim
-        // actions from a future the reload undid makes it "remember" things that never happened.
-        // abs_ticks, NOT sim_day: `sim_day` is a weekday index that wraps 0..6, so bounding on it
-        // emptied the window every Sunday and never caught a same-weekday reload.
-        //
-        // The COERCING `asInt` from recording/models, not a local `typeof v === 'number'` one.
-        // The mod ships numbers as strings in places (`sim_context.py` sends `str(now.day())`), and
-        // a strict reader silently yields null — which does not fail, it just disables the reload
-        // guard while the recording path, which coerces, stores a perfectly correct value. The
-        // database would say the clock was fine while the Sim quietly remembered an undone future.
-        // One clock reader, shared.
-        upToAbsTicks: asInt(event.game_time['abs_ticks']),
-      },
+      { upToAbsTicks: nowTicks, sinceAbsTicks: weekStart },
     )
+
+    // MEMORIES = the compressed older past: the last 2 stages' summaries + this stage's earlier
+    // weekly notes. Sits above RECENT LIFE (this week) so resolution rises toward the present. The
+    // ordinal comes from the game's age; a Sim with no prior stages (infant) gets no MEMORIES layer.
+    const ordinal = memoryStageOrdinal(asRecord(event.sim_context)?.['age'])
+    const memories = formatMemories(currentStageView(await ports.loadMemories(scope), ordinal, nowTicks))
+
     system = buildAutonomousPrompt({
       simContext: event.sim_context,
       event,
       actionMenu: menuText,
       soul: sim.soul ?? '',
+      memories,
       recentJournal: formatRecentLife(recent),
     })
     messages = [{ role: 'user', content: '(react to the event above)' }]
@@ -910,7 +1013,13 @@ async function llmDecide(ctx: DecideCtx): Promise<DecideResult> {
     const actionId = String(actCalls[0]?.args?.['action_id'] ?? '')
     const chosen = byId.get(actionId)
 
-    await ports.noteDecision(scope, { trigger: event.type, actionHash: actionId })
+    await ports.noteDecision(scope, {
+      eventId, trigger: event.type, actionHash: actionId, actionLabel: chosen?.label ?? null,
+      // The model's own words ARE the narrative line — "want to make eggs because I'm starving".
+      // Its free text is primary; the tool's `reason` arg is the fallback for text-less providers.
+      description: reply.text && reply.text !== '' ? reply.text : asString(actCalls[0]?.args?.['reason']),
+      usedLlm: true, ...decisionClock(event),
+    })
     const calls: WireToolCall[] = actCalls.map((tc) => ({
       id: tc.id ?? '',
       name: 'act',
@@ -991,7 +1100,13 @@ async function llmDecide(ctx: DecideCtx): Promise<DecideResult> {
 
   // No act survived. Either the model wrote a reflection, or it named actions that do not exist.
   const text = reply.text ?? ''
-  await ports.noteDecision(scope, { trigger: event.type, actionHash: null })
+  // A thought/noop still occupies a line — "too wiped for the gym, letting it pass". The prompt
+  // asks the model to always say why even when it does nothing; an empty reply degrades to a bare
+  // "let it pass" at render time.
+  await ports.noteDecision(scope, {
+    eventId, trigger: event.type, actionHash: null, actionLabel: null,
+    description: text === '' ? null : text, usedLlm: true, ...decisionClock(event),
+  })
   await ports.releaseLease(scope, eventId)
 
   // D3/F1: a model that named an action the game never offered is NOT a model that chose to idle.
@@ -1108,6 +1223,91 @@ function simWeekOf(event: GameEvent): number | null {
  * The week is ALREADY CLAIMED by the time this runs, so a failure here costs the Sim that week's
  * reflection rather than allowing a retry loop that pays for the same week repeatedly.
  */
+const DAY_TICKS = 2_160_000
+
+/**
+ * One summarisation model call — used for the weekly memory and the stage summary. Returns the
+ * capped text, or '' on any failure (a missing summary is a lost memory, never a crash). Counted
+ * through noteLlmCall exactly like every other call, so it debits the per-hour cap.
+ */
+async function summariseCall(
+  ctx: DecideCtx, apiKey: string, userPrompt: string, trigger: string, system: string,
+): Promise<string> {
+  const { event, scope, sim, config, trace, deps } = ctx
+  try {
+    await deps.ports.noteLlmCall(scope, { requestId: event.event_id, trigger })
+    const reply = await deps.ports.generate(
+      {
+        provider: sim.provider ?? 'openrouter',
+        model: sim.model as string,
+        apiKey,
+        ...(config.baseUrl === null ? {} : { baseUrl: config.baseUrl }),
+      },
+      { system, messages: [{ role: 'user', content: userPrompt }], maxTokens: config.maxTokens },
+    )
+    trace.llmCall({ ...reply.meta }, { responseText: safeJson({ text: reply.text }) })
+    return capMemory(reply.text ?? '')
+  } catch (e) {
+    trace.llmCall(null, { outcome: 'provider_error', error: brief(e) })
+    return ''
+  }
+}
+
+/**
+ * On age-up, summarise the life stage the Sim just LEFT — but only if it lasted long enough to be
+ * worth remembering. The gate is keyed on the stage's WITNESSED span (measured from our own
+ * abs_ticks), so one rule covers every age and every lifespan with no per-age day table.
+ *
+ * Reached ONLY after claimMemoryStage won, so it runs exactly once per real transition.
+ */
+async function summariseLeftStage(
+  ctx: DecideCtx, oldOrd: number, newOrd: number, oldStart: number | null, nowTicks: number,
+): Promise<void> {
+  // GUARDS — advance the pointer only, write NOTHING:
+  // - not a single-step age-up: autonomy is default-off, so the mod can skip infant→…→teen; the
+  //   span would then run from an ancestor stage and wrongly force the long branch over stages the
+  //   agent never witnessed. We cannot honestly summarise an unwitnessed life.
+  // - unknown start (enabled mid-stage, or a pre-migration NULL): cannot measure → skip, not zero.
+  // - non-positive span (a save reload rewound the clock): garbage → skip.
+  const span = oldStart === null ? null : nowTicks - oldStart
+  if (newOrd !== oldOrd + 1 || span === null || span <= 0) return
+
+  const days = span / DAY_TICKS
+  if (days <= 1) return // too short to remember — neither weekly nor stage
+
+  const label = memoryStageLabel(oldOrd)
+  if (label === null) return
+
+  const { scope, sim, config, deps, event } = ctx
+  const apiKey = await deps.ports.providerCredential(deps.tenant, credentialKeyFor(sim.provider, config.credentialKey))
+  if (apiKey === null || sim.model === null) return
+
+  const phrase = STAGE_PHRASE[label] ?? label
+  const rows = await deps.ports.loadMemories(scope)
+  const priorOrd = MEMORY_STAGES.indexOf(label)
+  const priorStages = formatMemories(stageMemories(rows).filter((r) => (MEMORY_STAGES as readonly string[]).indexOf(r.stage) < priorOrd))
+
+  if (days >= 7) {
+    // A full stage: it accrued weekly memories. Write the FINAL week's weekly first, so the stage
+    // summary that follows can fold in every week — including the one just ending.
+    const finalWeek = await summariseCall(ctx, apiKey, weeklyMemoryPrompt(), 'reflect_memory', buildSystemPrompt({ simContext: event.sim_context }))
+    if (finalWeek !== '') {
+      await deps.ports.writeMemory(scope, { kind: 'weekly', stage: label, simWeek: simWeekOf(event), body: finalWeek, absTicks: nowTicks })
+    }
+    const fresh = await deps.ports.loadMemories(scope)
+    const stageWeeks = formatMemories(weeklyMemoriesForStage(fresh, label))
+    const summary = await summariseCall(ctx, apiKey, stageSummaryPrompt(phrase, priorStages, stageWeeks), 'reflect_stage', buildSystemPrompt({ simContext: event.sim_context }))
+    if (summary !== '') await deps.ports.writeMemory(scope, { kind: 'stage', stage: label, body: summary, absTicks: nowTicks })
+    return
+  }
+
+  // A short stage (1 < days < 7): no weekly memories accrued. Summarise it directly — the model
+  // has the current week's live event stream in its context, which for a stage this short is the
+  // whole of it.
+  const summary = await summariseCall(ctx, apiKey, stageSummaryPrompt(phrase, priorStages, ''), 'reflect_stage', buildSystemPrompt({ simContext: event.sim_context }))
+  if (summary !== '') await deps.ports.writeMemory(scope, { kind: 'stage', stage: label, body: summary, absTicks: nowTicks })
+}
+
 async function reflect(ctx: DecideCtx): Promise<DecideResult> {
   const { event, scope, sim, config, trace, deps } = ctx
   const { ports } = deps
@@ -1136,10 +1336,18 @@ async function reflect(ctx: DecideCtx): Promise<DecideResult> {
     { playerId: scope[0], simId: scope[1] },
     { upToAbsTicks: nowTicks, sinceAbsTicks: sinceTicks, limit: REFLECTION_WINDOW },
   )
+  const recentJournal = formatRecentLife(recent)
+
+  // The SOUL call sees ALL of the Sim's prior weekly memories plus this week's stream — the whole
+  // remembered life — so its self-understanding is drawn from everything it has been, not just the
+  // last seven days. The WEEKLY-MEMORY call (below) sees only this week; it is recording what
+  // happened, not distilling who the Sim is.
+  const priorWeeklies = formatMemories(weeklyMemories(await ports.loadMemories(scope)))
   const system = buildSystemPrompt({
     simContext: event.sim_context,
     soul: '',
-    recentJournal: formatRecentLife(recent),
+    memories: priorWeeklies,
+    recentJournal,
   })
 
   // The ambitions the mod read out of the game, minus the one the Sim already pursues — you cannot
@@ -1152,41 +1360,64 @@ async function reflect(ctx: DecideCtx): Promise<DecideResult> {
     return a === null ? null : asString(a['name'])
   })()
   const options = ambitionsFromContext(event.sim_context).filter((a) => a.label !== active)
-  const tools = options.length > 0 ? [buildSetAspirationTool(options)] : undefined
+  // SET ONCE, at child→teen. Offered only when: the agent has not already committed
+  // (`aspirationSet`), the Sim is teen or older (the game's first aspiration gate), and it has no
+  // active track yet. After the pick, `markAspirationSet` gates the offer off for the rest of the
+  // life — the Sim lives with the goal it chose. No game write is needed to enforce "once"; it is
+  // simply never offered again.
+  const ageOrdinal = memoryStageOrdinal(asRecord(event.sim_context)?.['age'])
+  const mayChooseAspiration =
+    !sim.aspirationSet && ageOrdinal !== null && ageOrdinal >= TEEN_ORDINAL && active === null && options.length > 0
+  const tools = mayChooseAspiration ? [buildSetAspirationTool(options)] : undefined
 
-  let reply: Awaited<ReturnType<typeof ports.generate>>
-  try {
-    // Counted BEFORE the call, exactly as the action path does: a reflection that times out still
-    // cost the provider something and must count against the per-hour cap.
+  // TWO INDEPENDENT CALLS, in parallel. The soul (who the Sim is) and the week's memory (what
+  // happened) are different jobs; neither's output feeds the other. `allSettled` so a failure of
+  // one never sinks the other — a lost soul update must not also cost the week's memory.
+  const soulCall = async (): Promise<Awaited<ReturnType<typeof ports.generate>>> => {
     await ports.noteLlmCall(scope, { requestId: eventId, trigger: 'reflect' })
-    reply = await ports.generate(
-      {
-        provider: sim.provider ?? 'openrouter',
-        model: sim.model,
-        apiKey,
-        ...(config.baseUrl === null ? {} : { baseUrl: config.baseUrl }),
-      },
+    const r = await ports.generate(
+      { provider: sim.provider ?? 'openrouter', model: sim.model as string, apiKey, ...(config.baseUrl === null ? {} : { baseUrl: config.baseUrl }) },
       {
         system,
-        messages: [{ role: 'user', content: reflectionPrompt(sim.soul ?? '', tools !== undefined) }],
+        messages: [{ role: 'user', content: reflectionPrompt(sim.soul ?? '', mayChooseAspiration) }],
         maxTokens: config.maxTokens,
         ...(tools === undefined ? {} : { tools }),
       },
     )
-    trace.llmCall({ ...reply.meta }, {
-      responseText: safeJson({ text: reply.text, tool_calls: reply.toolCalls }),
-    })
-  } catch (e) {
-    trace.llmCall(null, { outcome: 'provider_error', error: brief(e) })
-    return respond(trace, eventId, 'noop', 'reflect', { usedLlm: true, error: brief(e) })
+    trace.llmCall({ ...r.meta }, { responseText: safeJson({ text: r.text, tool_calls: r.toolCalls }) })
+    return r
   }
+  // The weekly-memory call sees THIS week only (no prior weeklies, no soul) — it records the week.
+  const weeklyCall = () => summariseCall(
+    { ...ctx, event: { ...event, sim_context: event.sim_context } },
+    apiKey, weeklyMemoryPrompt(), 'reflect_memory',
+    buildSystemPrompt({ simContext: event.sim_context, recentJournal }),
+  )
+
+  const [soulResult, weeklyResult] = await Promise.allSettled([soulCall(), weeklyCall()])
+
+  // Write the week's memory if it came back. Independent of the soul outcome.
+  if (weeklyResult.status === 'fulfilled' && weeklyResult.value !== '') {
+    const week = simWeekOf(event)
+    await ports.writeMemory(scope, { kind: 'weekly', stage: memoryStageLabel(memoryStageOrdinal(asRecord(event.sim_context)?.['age']) ?? -1) ?? 'adult', body: weeklyResult.value, simWeek: week, absTicks: nowTicks })
+  }
+
+  if (soulResult.status === 'rejected') {
+    trace.llmCall(null, { outcome: 'provider_error', error: brief(soulResult.reason) })
+    return respond(trace, eventId, 'noop', 'reflect', { usedLlm: true, error: brief(soulResult.reason) })
+  }
+  const reply = soulResult.value
 
   // Did the model choose an ambition? A set_aspiration tool call is forwarded to the mod VERBATIM;
   // the mod performs the one sanctioned game write and reports the result. Nothing is stored here.
-  const chosen = safeSetAspiration(reply.toolCalls, new Set(options.map((o) => o.aspiration)))
+  const chosen = mayChooseAspiration
+    ? safeSetAspiration(reply.toolCalls, new Set(options.map((o) => o.aspiration)))
+    : []
   const soul = capSoul(reply.text ?? '')
 
   if (soul !== '') await ports.writeSoul(scope, soul)
+  // Set-once: the moment a valid choice is made, never offer it again.
+  if (chosen.length > 0) await ports.markAspirationSet(scope)
 
   const picked = chosen.length > 0 ? String(chosen[0]?.args['aspiration'] ?? '') : ''
   return respond(trace, eventId, 'noop', 'reflect', {

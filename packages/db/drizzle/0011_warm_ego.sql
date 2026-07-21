@@ -1,0 +1,10 @@
+ALTER TABLE "sim"."decision_log" ADD COLUMN "event_id" text;--> statement-breakpoint
+ALTER TABLE "sim"."decision_log" ADD COLUMN "action_label" text;--> statement-breakpoint
+ALTER TABLE "sim"."decision_log" ADD COLUMN "description" text;--> statement-breakpoint
+ALTER TABLE "sim"."decision_log" ADD COLUMN "used_llm" boolean;--> statement-breakpoint
+ALTER TABLE "sim"."decision_log" ADD COLUMN "caused_by" text;--> statement-breakpoint
+ALTER TABLE "sim"."decision_log" ADD COLUMN "status" text;--> statement-breakpoint
+ALTER TABLE "sim"."decision_log" ADD COLUMN "abs_ticks" bigint;--> statement-breakpoint
+ALTER TABLE "sim"."decision_log" ADD COLUMN "sim_day" integer;--> statement-breakpoint
+ALTER TABLE "sim"."decision_log" ADD COLUMN "sim_hour" integer;--> statement-breakpoint
+CREATE INDEX "decision_log_event_idx" ON "sim"."decision_log" USING btree ("scope","event_id");

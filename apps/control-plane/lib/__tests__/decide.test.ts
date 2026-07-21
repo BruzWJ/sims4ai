@@ -100,7 +100,7 @@ const actReply = (id: string, callId = 't1'): GenerateResult =>
 const simCfg = (o: Partial<SimConfig> = {}): SimConfig => ({
   userId: null, playerId: 'p1', simId: 's1', simName: 'Bella', householdId: null, householdName: null, status: 'enabled',
   provider: 'openrouter', model: 'test/model', autonomy: 'live',
-  maxLlmCallsPerHour: null, minResponseIntervalS: null, budgetUsd: null, params: {}, soul: null, soulWeek: null, ...o,
+  maxLlmCallsPerHour: null, minResponseIntervalS: null, heartbeatIntervalS: null, budgetUsd: null, params: {}, soul: null, soulWeek: null, memoryStage: null, stageStartTicks: null, aspirationSet: false, ...o,
 })
 
 /** Hunger 10 is below the critical threshold, so this scores far above `actThreshold`. */
@@ -161,6 +161,11 @@ function harness(over: Partial<DecidePorts> = {}, extra: Partial<DecideDeps> = {
     seedSoulWeek: async () => {},
     claimSoulWeek: async () => true,
     writeSoul: async () => {},
+    seedMemoryStage: async () => {},
+    claimMemoryStage: async () => true,
+    writeMemory: async () => {},
+    markAspirationSet: async () => {},
+    loadMemories: async () => [],
     claim: async () => 'ok',
     acquireLease: async () => true,
     releaseLease: async () => { },
@@ -208,11 +213,13 @@ const wire = (body: unknown): EventResponseBody => body as EventResponseBody
 /* ─── pure helpers ─────────────────────────────────────────────────────────── */
 
 describe('event taxonomy', () => {
-  it('routes only the pump/heartbeat family to the free path', () => {
-    for (const t of ['queue_idle', 'session_start', 'sim_respawn', 'heartbeat', 'work_window']) {
-      expect(isRoutine(t)).toBe(true)
-    }
-    for (const t of ['social_incoming', 'arrived', 'need_critical', 'life_event']) {
+  it('routes ONLY the heartbeat to the free path — idle and needs now reach the model', () => {
+    // The living-loop change: heartbeat (the 90s "nothing happened" poll) is the one high-frequency
+    // event the deterministic drive layer still answers. queue_idle (finished an action, choose the
+    // next) and need_low (got hungry) are proactive life decisions the model must make.
+    expect(isRoutine('heartbeat')).toBe(true)
+    for (const t of ['queue_idle', 'need_low', 'session_start', 'sim_respawn', 'work_window',
+      'social_incoming', 'arrived', 'life_event']) {
       expect(isRoutine(t)).toBe(false)
     }
   })
@@ -455,7 +462,7 @@ describe('gates', () => {
 describe('drive path (routine events)', () => {
   it('acts without any model call', async () => {
     const h = harness()
-    const r = await decideEvent(evt({ type: 'queue_idle' }), h.deps)
+    const r = await decideEvent(evt({ type: 'heartbeat' }), h.deps)
     expect(wire(r.body).decision).toBe('act_fast')
     expect(wire(r.body).provider).toBe('drive')
     expect(wire(r.body).tool_calls[0]?.args).toEqual({ action_id: 'a-eat' })
@@ -626,22 +633,27 @@ describe('llm path', () => {
 
   /* ─── budget and lease ───────────────────────────────────────────────────── */
 
-  it('budget refuses before the lease is even taken', async () => {
+  it('over the call-rate cap, falls through to the drive survival floor — not a dead noop', async () => {
+    // Drive demotion: out of model calls, the Sim still gets a deterministic need-satisfying act
+    // instead of freezing until it starves. No lease taken, no model called.
     const h = harness({ llmCallsLastHour: async () => 40 })
     const r = await decideEvent(evt(), h.deps)
-    expect(wire(r.body).decision).toBe('capped')
-    expect(decisionOf(h)?.outcome).toBe('budget')
+    expect(wire(r.body).decision).toBe('act_fast')
+    expect(decisionOf(h)?.outcome).toBe('drive')
+    expect(decisionOf(h)?.usedLlm).toBe(false)
     expect(h.log).not.toContain('acquireLease')
     expect(h.log).not.toContain('generate')
   })
 
-  it('the per-Sim budget column is what the cap is read from', async () => {
+  it('the per-Sim call-rate column is what the cap is read from', async () => {
     const h = harness({
       registerSim: async () => simCfg({ maxLlmCallsPerHour: 2 }),
       llmCallsLastHour: async () => 2,
     })
     await decideEvent(evt(), h.deps)
-    expect(decisionOf(h)?.outcome).toBe('budget')
+    // Cap hit via the per-Sim column → drive fallback, no model call.
+    expect(decisionOf(h)?.outcome).toBe('drive')
+    expect(decisionOf(h)?.usedLlm).toBe(false)
   })
 
   it('no_lease when a decision is already in flight', async () => {
@@ -886,7 +898,7 @@ describe('parking the turn (the resume half of an act)', () => {
   it('the drive path acts WITHOUT parking, because it has nothing to resume', async () => {
     const spy = parkSpy()
     const h = harness({ parkTurn: spy.parkTurn })
-    const r = await decideEvent(evt({ type: 'queue_idle' }), h.deps)
+    const r = await decideEvent(evt({ type: 'heartbeat' }), h.deps)
 
     expect(wire(r.body).decision).toBe('act_fast')
     expect(wire(r.body).tool_calls).toHaveLength(1)
@@ -1048,23 +1060,23 @@ describe('minResponseIntervalS — the Sim\'s tempo', () => {
       },
     )
 
-  it('skips an event that arrives inside the interval', async () => {
+  it('drops an event inside the interval WITHOUT recording it', async () => {
     const h = paced(30, 5)
     const r = await decideEvent(evt(), h.deps)
 
     expect(wire(r.body).decision).toBe('noop')
-    expect(decisionOf(h)?.outcome).toBe('throttled')
-    // Nothing was spent and nothing was dispatched — that is the whole point of the gate.
+    // The whole point: a throttled event the Sim never saw leaves NO row — not in the record and
+    // not in the Sim's memory. Nothing spent, nothing dispatched, nothing written.
+    expect(decisionOf(h)).toBeUndefined()
     expect(h.log).not.toContain('generate')
     expect(wire(r.body).tool_calls).toEqual([])
   })
 
   it('lets an event through once the interval has passed', async () => {
     const h = paced(30, 31)
-    const r = await decideEvent(evt(), h.deps)
+    await decideEvent(evt(), h.deps)
 
-    expect(decisionOf(h)?.outcome).not.toBe('throttled')
-    expect(h.log).toContain('generate')
+    expect(h.log).toContain('generate') // interval passed → the event is processed
   })
 
   it('never throttles a Sim that has not acted yet', async () => {
@@ -1092,12 +1104,13 @@ describe('minResponseIntervalS — the Sim\'s tempo', () => {
    * the next real occurrence of the same thing — arriving after the interval, when the Sim could
    * finally have reacted — is swallowed as a duplicate of an event that never produced anything.
    */
-  it('does not spend the dedupe claim on a throttled event', async () => {
+  it('does not record OR claim a throttled event — it is dropped above the recorder', async () => {
     const h = paced(30, 5)
     await decideEvent(evt(), h.deps)
 
     expect(h.log).toContain('secondsSinceLastDecision')
-    expect(h.log).not.toContain('claim')
+    expect(h.log).not.toContain('claim') // no dedupe claim burned
+    expect(decisionOf(h)).toBeUndefined() // and no row written
   })
 
   it('throttles the drive layer too, not just paid calls', async () => {
@@ -1106,8 +1119,43 @@ describe('minResponseIntervalS — the Sim\'s tempo', () => {
     const h = paced(30, 5)
     const r = await decideEvent(evt({ type: 'queue_idle' }), h.deps)
 
-    expect(decisionOf(h)?.outcome).toBe('throttled')
+    expect(decisionOf(h)).toBeUndefined() // drive path throttled too, and unrecorded
     expect(wire(r.body).tool_calls).toEqual([])
+  })
+})
+
+describe('heartbeat backstop (per-Sim idle gate)', () => {
+  const hb = (intervalS: number | null, since: number | null) =>
+    harness({
+      registerSim: async () => simCfg({ heartbeatIntervalS: intervalS }),
+      secondsSinceLastDecision: async () => since,
+    })
+
+  it('drops a heartbeat that arrives while the Sim was recently active, unrecorded', async () => {
+    const h = hb(300, 100) // poked 100s after the last response, but the interval is 300s
+    const r = await decideEvent(evt({ type: 'heartbeat' }), h.deps)
+    expect(wire(r.body).decision).toBe('noop')
+    expect(decisionOf(h)).toBeUndefined() // idle-gated → nothing written
+    expect(h.log).not.toContain('generate')
+    expect(h.log).not.toContain('begin')
+  })
+
+  it('lets a heartbeat through once the Sim has been idle for the interval', async () => {
+    const h = hb(300, 400)
+    await decideEvent(evt({ type: 'heartbeat' }), h.deps)
+    expect(decisionOf(h)).toBeDefined() // idle long enough → processed and recorded
+  })
+
+  it('only gates heartbeats — an ordinary event is unaffected by the heartbeat interval', async () => {
+    const h = hb(300, 5) // interval 300s, only 5s since last — but this is NOT a heartbeat
+    await decideEvent(evt({ type: 'social_incoming' }), h.deps)
+    expect(decisionOf(h)).toBeDefined() // ordinary event unaffected by the heartbeat interval
+  })
+
+  it('is off when the interval is unset', async () => {
+    const h = hb(null, 0)
+    await decideEvent(evt({ type: 'heartbeat' }), h.deps)
+    expect(decisionOf(h)).toBeDefined()
   })
 })
 
@@ -1137,6 +1185,22 @@ describe('reflection', () => {
     expect(h.log).not.toContain('generate')
   })
 
+  it('writes the week\'s memory in parallel with the soul, independently', async () => {
+    const memories: { kind: string; body: string }[] = []
+    let soulWritten = ''
+    let calls = 0
+    const h = harness({
+      registerSim: async () => simCfg({ soulWeek: 4, model: 'anthropic/claude' }),
+      writeMemory: async (_s: unknown, m: { kind: string; body: string }) => { memories.push(m) },
+      writeSoul: async (_s: unknown, soul: string) => { soulWritten = soul },
+      generate: async () => { calls += 1; return { text: calls === 1 ? 'I am who I am.' : 'This week I moved house.', meta: {} } },
+    } as never)
+    await decideEvent(beat(WEEK * 5, { age: 'Age.ADULT' }), h.deps)
+    expect(calls).toBe(2) // two calls: soul + weekly memory
+    expect(memories.map((m) => m.kind)).toContain('weekly')
+    expect(soulWritten).not.toBe('') // both landed
+  })
+
   it('reflects on the WHOLE WEEK since it last reflected, not the 24-slot window', async () => {
     // The soul is not memory — the events are. The reflection looks back over everything lived
     // since the last reflection and decides if any of it changes who the Sim is, so it must pull
@@ -1160,14 +1224,15 @@ describe('reflection', () => {
     const h = harness({
       registerSim: async () => simCfg({ soulWeek: 4, model: 'anthropic/claude' }),
       recentLife: async () => [
-        { trigger: 'social', action: 'Argue With Neighbour', reason: 'they took the parking spot',
-          status: null, simDay: 3, simHour: 9 } as never,
+        { action: 'Argue With Neighbour', reason: 'wanted to argue, they took the parking spot',
+          status: null, causedBy: null, simDay: 3, simHour: 9 } as never,
       ],
       generate: async (_p: unknown, req: { system: string }) => { seenSystem = req.system; return { text: 'I hold grudges.', meta: {} } },
     } as never)
     await decideEvent(beat(WEEK * 5), h.deps)
     expect(h.log).toContain('recentLife')
-    expect(seenSystem).toContain('Argue With Neighbour') // it saw what it did
+    // The narrated render shows the Sim's own line, not the mechanical affordance label.
+    expect(seenSystem).toContain('wanted to argue, they took the parking spot')
     expect(seenSystem).toContain('CHARACTER SHEET')       // and who it is
   })
 
@@ -1221,8 +1286,8 @@ describe('reflection', () => {
 
 
 describe('reflection — setting an aspiration (a game write, no table)', () => {
-  const ctxWithOptions = (activeName?: string) => ({
-    sim_name: 'Bella', age: 'Adult',
+  const ctxWithOptions = (activeName?: string, age = 'Age.TEEN') => ({
+    sim_name: 'Bella', age,
     ...(activeName ? { aspiration: { name: activeName } } : {}),
     aspiration_options: [
       { aspiration: 'AspirationTrack_Author', label: 'Bestselling Author', category: 'Creativity' },
@@ -1249,19 +1314,46 @@ describe('reflection — setting an aspiration (a game write, no table)', () => 
     expect(h.log).not.toContain('addGoal')
   })
 
-  it('offers a set_aspiration tool only for options the Sim is not already pursuing', async () => {
-    let tools: { parameters: { properties: { aspiration: { enum: string[] } } } }[] | undefined
+  it('does not offer the tool at all once the Sim has an active aspiration', async () => {
+    let tools: unknown
     const h = harness({
-      registerSim: async () => simCfg({ soulWeek: 4, model: 'anthropic/claude' }),
-      generate: async (_p: unknown, req: { tools?: unknown }) => {
-        tools = req.tools as never
-        return { text: 'unchanged.', toolCalls: [], meta: {} }
-      },
+      registerSim: async () => simCfg({ soulWeek: 4, model: 'anthropic/claude', aspirationSet: false }),
+      generate: async (_p: unknown, req: { tools?: unknown }) => { tools = req.tools; return { text: 'x', toolCalls: [], meta: {} } },
     } as never)
-    // Already pursuing "Bestselling Author" → it must not be offered.
-    await decideEvent(beat(WEEK * 5, ctxWithOptions('Bestselling Author')), h.deps)
-    const en = tools?.[0]?.parameters.properties.aspiration.enum ?? []
-    expect(en).toEqual(['AspirationTrack_Fortune'])
+    // An active aspiration means it was already chosen — set-once, never re-offered.
+    await decideEvent(beat(WEEK * 5, ctxWithOptions('Bestselling Author', 'Age.TEEN')), h.deps)
+    expect(tools).toBeUndefined()
+  })
+
+  it('does NOT offer the tool before teen — aspiration is set once, at child→teen', async () => {
+    let tools: unknown
+    const h = harness({
+      registerSim: async () => simCfg({ soulWeek: 4, model: 'anthropic/claude', aspirationSet: false }),
+      generate: async (_p: unknown, req: { tools?: unknown }) => { tools = req.tools; return { text: 'x', toolCalls: [], meta: {} } },
+    } as never)
+    await decideEvent(beat(WEEK * 5, ctxWithOptions(undefined, 'Age.CHILD')), h.deps)
+    expect(tools).toBeUndefined() // a child is not offered an aspiration
+  })
+
+  it('does NOT offer the tool once the aspiration is already set', async () => {
+    let tools: unknown
+    const h = harness({
+      registerSim: async () => simCfg({ soulWeek: 4, model: 'anthropic/claude', aspirationSet: true }),
+      generate: async (_p: unknown, req: { tools?: unknown }) => { tools = req.tools; return { text: 'x', toolCalls: [], meta: {} } },
+    } as never)
+    await decideEvent(beat(WEEK * 5, ctxWithOptions(undefined, 'Age.TEEN')), h.deps)
+    expect(tools).toBeUndefined() // set once, never again
+  })
+
+  it('marks the aspiration set once the teen chooses one', async () => {
+    let marked = false
+    const h = harness({
+      registerSim: async () => simCfg({ soulWeek: 4, model: 'anthropic/claude', aspirationSet: false }),
+      markAspirationSet: async () => { marked = true },
+      generate: async () => ({ text: 'I want to write.', toolCalls: [{ id: 'x', name: 'set_aspiration', args: { aspiration: 'AspirationTrack_Author' } }], meta: {} }),
+    } as never)
+    await decideEvent(beat(WEEK * 5, ctxWithOptions(undefined, 'Age.TEEN')), h.deps)
+    expect(marked).toBe(true)
   })
 
   it('ignores a set_aspiration for an option that was not offered', async () => {
@@ -1275,5 +1367,64 @@ describe('reflection — setting an aspiration (a game write, no table)', () => 
     } as never)
     const r = await decideEvent(beat(WEEK * 5, ctxWithOptions()), h.deps)
     expect(wire(r.body).tool_calls).toHaveLength(0) // invalid pick dropped
+  })
+})
+
+describe('stage memory — the duration gate (measured from our own abs_ticks)', () => {
+  const DAY = 2_160_000
+  const aged = (fromOrd: number, toAge: string, startTicks: number | null, nowTicks: number) => {
+    const writes: { kind: string; stage: string }[] = []
+    let claimed = -1
+    const h = harness({
+      registerSim: async () => simCfg({ model: 'anthropic/claude', memoryStage: fromOrd, stageStartTicks: startTicks }),
+      claimMemoryStage: async (_s: unknown, o: number) => { claimed = o; return true },
+      writeMemory: async (_s: unknown, m: { kind: string; stage: string }) => { writes.push(m) },
+      generate: async () => ({ text: 'it happened.', meta: {} }),
+    } as never)
+    return { h, writes, claimedOrd: () => claimed, run: () =>
+      decideEvent(beat(nowTicks, { age: toAge }), h.deps) }
+  }
+
+  it('a stage of ONE day or less produces NO memory', async () => {
+    // Newborn (1 day) → toddler-ish. Span half a day → below the floor.
+    const t = aged(0, 'Age.TODDLER', 1_000_000, 1_000_000 + DAY / 2)
+    await t.run()
+    expect(t.writes).toEqual([]) // gated: nothing written
+    expect(t.claimedOrd()).toBe(1) // but the pointer advanced
+  })
+
+  it('a reload rewind (negative span) produces NO memory', async () => {
+    // stageStartTicks in the future relative to now → garbage span → skip.
+    const t = aged(2, 'Age.TEEN', 100 * DAY, 100 * DAY - 5 * DAY)
+    await t.run()
+    expect(t.writes).toEqual([])
+  })
+
+  it('a skipped, non-contiguous age-up produces NO memory — we cannot summarise an unwitnessed life', async () => {
+    // memoryStage=0 (infant), jumps straight to teen (ord 3). Not oldOrd+1 → skip.
+    const t = aged(0, 'Age.TEEN', 1_000_000, 1_000_000 + 40 * DAY)
+    await t.run()
+    expect(t.writes).toEqual([])
+    expect(t.claimedOrd()).toBe(3) // pointer still advances to where the game says
+  })
+
+  it('an unknown start tick produces NO memory rather than treating it as zero', async () => {
+    const t = aged(2, 'Age.TEEN', null, 100 * DAY)
+    await t.run()
+    expect(t.writes).toEqual([])
+  })
+
+  it('a short but real stage (1 < days < 7) writes ONE stage summary and no weekly', async () => {
+    const t = aged(1, 'Age.CHILD', 10 * DAY, 13 * DAY) // 3 days
+    await t.run()
+    expect(t.writes.map((w) => w.kind)).toEqual(['stage'])
+    expect(t.writes[0]?.stage).toBe('toddler') // the stage it LEFT
+  })
+
+  it('a full stage (>= 7 days) writes the final weekly THEN the stage summary', async () => {
+    const t = aged(2, 'Age.TEEN', 10 * DAY, 24 * DAY) // 14 days
+    await t.run()
+    expect(t.writes.map((w) => w.kind)).toEqual(['weekly', 'stage'])
+    expect(t.writes[1]?.stage).toBe('child')
   })
 })

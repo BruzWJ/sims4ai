@@ -63,9 +63,11 @@ Think and speak in short plain sentences, first person, one to three at a time.`
 export const AUTONOMOUS_DECISION = `Something has your attention. Decide what you do about it.
 
 - To do something, call exactly one tool. One thing at a time — you have one body.
-- To do nothing, say what you are thinking and call nothing. Doing nothing is a real answer,
-  not a failure to answer.
-- Keep whatever you say short and first-person.`
+- To do nothing, call nothing. Doing nothing is a real answer, not a failure to answer.
+- EITHER WAY, say it in ONE first-person, present-tense sentence — what you want and why
+  ("want to watch tv because I'm restless"; "too tired to cook, letting it pass"). Always give the
+  reason, even when you do nothing. No menu labels, no clock or game words. That one line is what
+  you will remember later.`
 
 
 /**
@@ -130,7 +132,7 @@ export function needTag(value: number): string {
 
 export const CHARACTER_SHEET_HEADER = '=== CHARACTER SHEET · who you are (stable) ==='
 export const LIVE_STATE_HEADER = '=== RIGHT NOW · live state (changes constantly) ==='
-export const RECENT_LIFE_HEADER = '=== RECENT LIFE · what you just did ==='
+export const RECENT_LIFE_HEADER = "=== RECENT LIFE · what you've been doing, and why ==="
 export const EVENT_HEADER = '=== EVENT ==='
 
 /**
@@ -355,6 +357,8 @@ export interface PromptInput {
   simContext?: unknown
   /** The agent-written soul — what the Sim has concluded about itself. */
   soul?: string | undefined
+  /** The compressed older past: past stages + earlier weeks. Rendered as the MEMORIES layer. */
+  memories?: string | undefined
   /** The last few journal lines. */
   recentJournal?: string | undefined
   /**
@@ -375,6 +379,7 @@ const menuOf = (input: PromptInput): string =>
 const commonLayers = (input: PromptInput): string =>
   formatCharacterSheet(input.simContext, trimmed(input.soul)) +
   formatLiveState(input.simContext) +
+  memoriesLayer(trimmed(input.memories)) +
   recentLifeLayer(trimmed(input.recentJournal)) +
   menuOf(input)
 
@@ -486,4 +491,53 @@ ${current.trim()}
 export function capSoul(text: string): string {
   const lines = text.trim().split('\n').map((l) => l.trimEnd()).filter((l) => l.trim() !== '')
   return lines.slice(0, SOUL_MAX_LINES).join('\n').slice(0, SOUL_MAX_CHARS).trim()
+}
+
+/* ─── memory ───────────────────────────────────────────────────────────────── */
+
+export const MEMORIES_HEADER = '=== YOUR LIFE SO FAR · what you remember of before ==='
+
+/** The compressed older past: past stages' summaries + this stage's weekly notes. Sits ABOVE the
+ *  current week (RECENT LIFE), so resolution rises toward the present. */
+export function memoriesLayer(text = ''): string {
+  const body = text.trim()
+  return body === '' ? '' : `\n\n${MEMORIES_HEADER}\n${body}`
+}
+
+/** A memory summary is a few sentences, not a life story. Bounds the prompt and forces selection. */
+export const MEMORY_MAX_CHARS = 600
+export function capMemory(text: string): string {
+  return text.trim().slice(0, MEMORY_MAX_CHARS).trim()
+}
+
+/**
+ * The WEEKLY MEMORY prompt — factual, what happened. Distinct from the soul reflection: this is a
+ * record to look back on, not a conclusion about who you are.
+ */
+export function weeklyMemoryPrompt(): string {
+  return [
+    'A week of your life has just passed.',
+    '',
+    'Write down what actually happened, plainly — what you did, who you saw, what changed, what went '
+    + 'well and what went wrong. First person, past tense, a few sentences. This is a record of the '
+    + 'week to look back on later, not a reflection on who you are: keep it to events and facts, and '
+    + 'do not repeat what you already wrote in earlier weeks.',
+  ].join('\n')
+}
+
+/**
+ * The STAGE SUMMARY prompt — lossy compression of a whole life stage into what the Sim will still
+ * carry. `phrase` is a natural-language stage name ("a child"); the two blocks are the prior-stage
+ * memory it already carries and this stage's week-by-week notes.
+ */
+export function stageSummaryPrompt(phrase: string, priorStages: string, stageWeeks: string): string {
+  const lines = [`That part of your life is over — you are no longer ${phrase}.`, '']
+  if (priorStages.trim() !== '') lines.push('What you still carry from before that:', priorStages.trim(), '')
+  if (stageWeeks.trim() !== '') lines.push(`What happened while you were ${phrase}, week by week:`, stageWeeks.trim(), '')
+  lines.push(
+    'Sum up that whole stretch of your life in a few plain sentences — what mattered, the people, '
+    + 'how you changed. Most of the small things are meant to fade now; keep only what you would still '
+    + 'carry with you. First person, past tense. This is what you will remember of that time.',
+  )
+  return lines.join('\n')
 }

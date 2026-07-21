@@ -92,13 +92,50 @@ export async function hasLease(db: Db, scope: Scope): Promise<boolean> {
 
 /* ─── decision log: counter, loop guard, novelty damping ───────────────────── */
 
+export interface DecisionRecord {
+  eventId?: string | null
+  trigger?: string | null
+  actionHash?: string | null
+  /** Humanised affordance label — what the render falls back to for an autopilot act with no reason. */
+  actionLabel?: string | null
+  /** The agent's own first-person line. Null for autopilot acts, which read as the bare label. */
+  description?: string | null
+  usedLlm?: boolean | null
+  causedBy?: string | null
+  absTicks?: number | null
+  simDay?: number | null
+  simHour?: number | null
+}
+
 export async function noteDecision(
-  db: Db, scope: Scope, opts: { trigger?: string | null; actionHash?: string | null } = {},
+  db: Db, scope: Scope, opts: DecisionRecord = {},
 ): Promise<void> {
   await db.execute(sql`
-    INSERT INTO sim.decision_log (scope, trigger, action_hash, ts)
-    VALUES (${scopeKey(scope)}, ${opts.trigger ?? null}, ${opts.actionHash ?? null},
-            ${nowSeconds()})`)
+    INSERT INTO sim.decision_log
+      (scope, event_id, trigger, action_hash, action_label, description, used_llm, caused_by,
+       abs_ticks, sim_day, sim_hour, ts)
+    VALUES (${scopeKey(scope)}, ${opts.eventId ?? null}, ${opts.trigger ?? null},
+            ${opts.actionHash ?? null}, ${opts.actionLabel ?? null}, ${opts.description ?? null},
+            ${opts.usedLlm ?? null}, ${opts.causedBy ?? null}, ${opts.absTicks ?? null},
+            ${opts.simDay ?? null}, ${opts.simHour ?? null}, ${nowSeconds()})`)
+}
+
+/**
+ * Write back the game's outcome onto the decision it belongs to, keyed by the originating event.
+ *
+ * The act is dispatched on one request and the game reports the result on a LATER one carrying only
+ * the request_id (= the event_id we stamped on the row). Forward-only in spirit: we only ever move a
+ * row from no-status to a real status, so a duplicate or out-of-order report cannot un-mark a
+ * failure the Sim already learned about. A missing row (never happens on a real act) is a silent
+ * no-op, never an error.
+ */
+export async function recordDecisionOutcome(
+  db: Db, scope: Scope, eventId: string, status: string,
+): Promise<void> {
+  if (eventId === '' || status === '') return
+  await db.execute(sql`
+    UPDATE sim.decision_log SET status = ${status}
+    WHERE scope = ${scopeKey(scope)} AND event_id = ${eventId} AND status IS NULL`)
 }
 
 /**
@@ -267,3 +304,49 @@ export async function writeSoul(db: Db, scope: Scope, soul: string): Promise<voi
     WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}`)
 }
 
+
+/* ─── memory & life stage ──────────────────────────────────────────────────── */
+
+/** Record the stage a Sim was first SEEN in, without summarising — there is no prior stage yet. */
+export async function seedMemoryStage(
+  db: Db, scope: Scope, ordinal: number, absTicks: number | null,
+): Promise<void> {
+  await db.execute(sql`
+    UPDATE sim.config SET memory_stage = ${ordinal}, stage_start_ticks = ${absTicks}
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND memory_stage IS NULL`)
+}
+
+/**
+ * Claim an age-up: advance the recorded stage forward, exactly once.
+ *
+ * `< ordinal`, not `<>`: a save reload can rewind the age, and a rewind must never re-claim a
+ * transition already summarised. Returns true only for the caller that won the advance.
+ */
+export async function claimMemoryStage(
+  db: Db, scope: Scope, ordinal: number, absTicks: number | null,
+): Promise<boolean> {
+  const rows = await db.execute(sql`
+    UPDATE sim.config SET memory_stage = ${ordinal}, stage_start_ticks = ${absTicks}
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
+      AND memory_stage IS NOT NULL AND memory_stage < ${ordinal}
+    RETURNING 1`)
+  return (rows as unknown as unknown[]).length > 0
+}
+
+/** Write a memory row. `ON CONFLICT DO NOTHING` pairs with memory_weekly_uq for weekly idempotency. */
+export async function writeMemory(
+  db: Db, scope: Scope,
+  m: { kind: 'weekly' | 'stage'; stage: string; body: string; simWeek?: number | null; absTicks?: number | null },
+): Promise<void> {
+  await db.execute(sql`
+    INSERT INTO sim.memory (player_id, sim_id, kind, stage, body, sim_week, abs_ticks)
+    VALUES (${scope[0]}, ${scope[1]}, ${m.kind}, ${m.stage}, ${m.body}, ${m.simWeek ?? null}, ${m.absTicks ?? null})
+    ON CONFLICT DO NOTHING`)
+}
+
+/** Mark the aspiration chosen — the set-once flag. The offer is gated off after this. */
+export async function markAspirationSet(db: Db, scope: Scope): Promise<void> {
+  await db.execute(sql`
+    UPDATE sim.config SET aspiration_set = true
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}`)
+}

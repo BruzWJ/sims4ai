@@ -1,0 +1,1 @@
+ALTER TABLE "sim"."config" ADD COLUMN "stage_start_ticks" bigint;

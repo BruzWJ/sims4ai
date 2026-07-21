@@ -36,13 +36,38 @@ export const dedupe = sim.table('dedupe', {
   claimedAt: doublePrecision('claimed_at').notNull(),
 }, (t) => ({ pk: primaryKey({ columns: [t.scope, t.dedupeKey] }) }))
 
+/**
+ * Every RESPONDED decision, durable and synchronous — the source of RECENT LIFE.
+ *
+ * This lives in `sim.*`, NOT `research.*`, precisely because the prompt depends on it: the agent's
+ * whole current-week narrative is rebuilt from these rows every turn, and a batched writer that may
+ * drop a row would punch a hole in the Sim's memory indistinguishable from real decay. `research.*`
+ * still holds the raw event/decision record for analysis; this is the operational memory.
+ *
+ * One row per responded turn — an act, a thought, or a noop. `description` is the agent's own
+ * first-person line (null for autopilot acts, which render as the bare `actionLabel`). `status` is
+ * written back later, keyed by `eventId`, when the game reports the outcome. `causedBy` links a
+ * consequence turn back to the action that produced it (the causal chain).
+ */
 export const decisionLog = sim.table('decision_log', {
   id: bigint('id', { mode: 'number' }).primaryKey().generatedAlwaysAsIdentity(),
   scope: text('scope').notNull(),
+  eventId: text('event_id'),
   trigger: text('trigger'),
   actionHash: text('action_hash'),
+  actionLabel: text('action_label'),
+  description: text('description'),
+  usedLlm: boolean('used_llm'),
+  causedBy: text('caused_by'),
+  status: text('status'),
+  absTicks: bigint('abs_ticks', { mode: 'number' }),
+  simDay: integer('sim_day'),
+  simHour: integer('sim_hour'),
   ts: doublePrecision('ts').notNull(),
-}, (t) => ({ scopeIdx: index('decision_log_scope_idx').on(t.scope, t.id.desc()) }))
+}, (t) => ({
+  scopeIdx: index('decision_log_scope_idx').on(t.scope, t.id.desc()),
+  eventIdx: index('decision_log_event_idx').on(t.scope, t.eventId),
+}))
 
 export const lease = sim.table('lease', {
   scope: text('scope').primaryKey(),
@@ -143,6 +168,17 @@ export const simConfig = sim.table('config', {
    * one are different lives, not different budgets.
    */
   minResponseIntervalS: integer('min_response_interval_s'),
+  /**
+   * How long the Sim must be IDLE before the heartbeat backstop pokes it, in real seconds. NULL
+   * means the backstop is ungated (every heartbeat lands). Per-Sim so a contemplative Sim and a
+   * busy one can be watched at different tempos.
+   *
+   * Enforced SERVER-SIDE: the mod fires heartbeats at its own base cadence, and the server drops
+   * any that arrive within this interval of the Sim's last response — UNRECORDED, because a Sim
+   * that was not idle has nothing to note. So this can only make the effective heartbeat SLOWER
+   * than the mod's base rate, never faster.
+   */
+  heartbeatIntervalS: integer('heartbeat_interval_s'),
   /** numeric, read as a string — never a float. See PORTING.md A1. */
   budgetUsd: numeric('budget_usd', { precision: 12, scale: 4 }),
   params: jsonb('params').notNull().default({}),
@@ -169,6 +205,22 @@ export const simConfig = sim.table('config', {
    * nothing yet to reflect on, and a soul written about an empty life is noise.
    */
   soulWeek: integer('soul_week'),
+  /**
+   * Highest memory-stage ordinal (0=infant … 6=elder) this Sim has been OBSERVED in — read from
+   * the game's age, never computed from days. NULL = never seen. When the observed ordinal exceeds
+   * this, the stage just left is summarised into a stage memory. See lib/life-stage.ts.
+   */
+  memoryStage: integer('memory_stage'),
+  /**
+   * abs_ticks at which the CURRENT memory_stage began, written by the SAME atomic statement that
+   * moves memory_stage. NULL = unknown (never seen, or a pre-existing row). Used only to measure
+   * the just-left stage's span at age-up (nowTicks − stageStartTicks) — which decides whether that
+   * stage is long enough to be worth remembering. Measured, never read from the game's aging tuning
+   * (that is player-configurable and gives the SCHEDULED length, not the length actually lived).
+   */
+  stageStartTicks: bigint('stage_start_ticks', { mode: 'number' }),
+  /** True once the agent committed to a life aspiration (set-once at child→teen). */
+  aspirationSet: boolean('aspiration_set').notNull().default(false),
   firstSeen: timestamp('first_seen', { withTimezone: true }).notNull().defaultNow(),
   lastSeen: timestamp('last_seen', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -176,6 +228,43 @@ export const simConfig = sim.table('config', {
   pk: primaryKey({ columns: [t.playerId, t.simId] }),
   statusIdx: index('config_status_idx').on(t.status),
   userIdx: index('config_user_idx').on(t.userId),
+}))
+
+/**
+ * The Sim's practical, time-sensitive memory — what it DID and what HAPPENED. Distinct from the
+ * `soul` (personality/self-reflection, not time-sensitive), which lives on `config`.
+ *
+ * Two kinds, both model-written:
+ *   'weekly' — one summary of a sim-week, written at the week boundary.
+ *   'stage'  — one lossy summary of a whole life stage, written on age-up from (prior-stage
+ *              memory + that stage's weekly memories). The compression IS the forgetting.
+ *
+ * A prompt carries the last two stages' stage-memories + the current stage's weekly-memories + the
+ * current week's live event stream (built from research.decision, never stored here). In `sim.*`,
+ * not `research.*`: it is read on the hot path and must not be dropped by a batch.
+ */
+export const simMemory = sim.table('memory', {
+  id: bigint('id', { mode: 'number' }).primaryKey().generatedAlwaysAsIdentity(),
+  playerId: text('player_id').notNull(),
+  simId: text('sim_id').notNull(),
+  /** 'weekly' | 'stage'. */
+  kind: text('kind').notNull(),
+  /** The collapsed memory-stage this row belongs to: infant|toddler|child|teen|youngadult|adult|elder. */
+  stage: text('stage').notNull(),
+  /** The model-written summary — the only content. */
+  body: text('body').notNull(),
+  /** Weekly rows: the sim-week, floor(abs_ticks / TICKS_PER_SIM_WEEK). NULL for stage rows. */
+  simWeek: integer('sim_week'),
+  /** Monotonic clock at write time — orders rows within a stage and survives save reloads. */
+  absTicks: bigint('abs_ticks', { mode: 'number' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  simIdx: index('memory_sim_idx').on(t.playerId, t.simId, t.kind),
+  // Exactly-once weekly: the DB backstop so a save reload re-entering a summarised week cannot
+  // append a duplicate weekly row.
+  weeklyUq: uniqueIndex('memory_weekly_uq')
+    .on(t.playerId, t.simId, t.simWeek)
+    .where(sql`${t.kind} = 'weekly'`),
 }))
 
 
@@ -436,10 +525,6 @@ export const DECISION_OUTCOMES = [
   // The Sim spent a turn thinking about itself rather than acting. A first-class outcome because
   // it costs a model call and must be visible in the record as something other than a noop.
   'reflect',
-  // The Sim was still busy living the last thing. Distinct from `deduped` (the same event twice)
-  // and from `budget` (out of money): this one is pacing, and collapsing it into either would
-  // hide how much of a run the world simply outran.
-  'throttled',
 ] as const
 export type DecisionOutcome = (typeof DECISION_OUTCOMES)[number]
 

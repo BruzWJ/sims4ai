@@ -28,7 +28,7 @@ const url = testDbUrl()
 const cfg = (o: Partial<SimConfig>): SimConfig => ({
   userId: null, playerId: 'p', simId: 's', simName: null, householdId: null, householdName: null, status: 'unconfigured',
   provider: null, model: null, autonomy: 'live',
-  maxLlmCallsPerHour: null, minResponseIntervalS: null, budgetUsd: null, params: {}, soul: null, soulWeek: null, ...o,
+  maxLlmCallsPerHour: null, minResponseIntervalS: null, heartbeatIntervalS: null, budgetUsd: null, params: {}, soul: null, soulWeek: null, memoryStage: null, stageStartTicks: null, aspirationSet: false, ...o,
 })
 
 describe('isPlayable / isEnabled', () => {
@@ -255,6 +255,61 @@ describeDb('control plane (postgres)', () => {
 })
 
 /* ─── the soul's exactly-once guarantee ────────────────────────────────────── */
+
+describeDb('memory & life stage (postgres)', () => {
+  const clientM = postgres(url, { max: 4 })
+  const dbM = drizzle(clientM)
+  const P = `mem-${process.pid}-${Date.now()}`
+  const sc = (id: string): [string, string] => [P, id]
+  const clean = () => Promise.all([
+    dbM.execute(sql`DELETE FROM sim.config WHERE player_id LIKE ${`${P}%`}`),
+    dbM.execute(sql`DELETE FROM sim.memory WHERE player_id LIKE ${`${P}%`}`),
+  ])
+  beforeEach(async () => { await clean() })
+  afterAll(async () => { await clean(); await clientM.end() })
+
+  it('seeds the first-seen stage without claiming an age-up', async () => {
+    const { seedMemoryStage, claimMemoryStage } = await import('../../../../packages/db/ledger')
+    await registerSim(dbM, { playerId: P, simId: 's1' }, {})
+    await seedMemoryStage(dbM, sc('s1'), 2, 1000) // seen first as a child
+    // Seeded at 2 → claiming 2 must NOT win (no transition); only a later stage does.
+    expect(await claimMemoryStage(dbM, sc('s1'), 2, 2000)).toBe(false)
+    expect(await claimMemoryStage(dbM, sc('s1'), 3, 3000)).toBe(true)  // child → teen
+  })
+
+  it('claims an age-up exactly once across concurrent events', async () => {
+    const { seedMemoryStage, claimMemoryStage } = await import('../../../../packages/db/ledger')
+    await registerSim(dbM, { playerId: P, simId: 's2' }, {})
+    await seedMemoryStage(dbM, sc('s2'), 2, 1000)
+    const results = await Promise.all([3, 3, 3, 3].map((o) => claimMemoryStage(dbM, sc('s2'), o, 3000)))
+    expect(results.filter(Boolean)).toHaveLength(1) // reflection/heartbeat can race — one winner
+  })
+
+  it('a save reload that rewinds the age does not re-claim a summarised stage', async () => {
+    const { seedMemoryStage, claimMemoryStage } = await import('../../../../packages/db/ledger')
+    await registerSim(dbM, { playerId: P, simId: 's3' }, {})
+    await seedMemoryStage(dbM, sc('s3'), 1, 1000)
+    expect(await claimMemoryStage(dbM, sc('s3'), 4, 4000)).toBe(true)
+    expect(await claimMemoryStage(dbM, sc('s3'), 2, 2000)).toBe(false) // rewind — no re-claim
+  })
+
+  it('weekly memory is idempotent — a reload cannot append a duplicate week', async () => {
+    const { writeMemory } = await import('../../../../packages/db/ledger')
+    await registerSim(dbM, { playerId: P, simId: 's4' }, {})
+    await writeMemory(dbM, sc('s4'), { kind: 'weekly', stage: 'child', body: 'first', simWeek: 5 })
+    await writeMemory(dbM, sc('s4'), { kind: 'weekly', stage: 'child', body: 'dup', simWeek: 5 })
+    const rows = await dbM.execute(sql`SELECT body FROM sim.memory WHERE player_id = ${P} AND sim_id = 's4' AND kind = 'weekly'`)
+    expect((rows as unknown as unknown[]).length).toBe(1) // the unique index held
+  })
+
+  it('markAspirationSet flips the set-once flag', async () => {
+    const { markAspirationSet } = await import('../../../../packages/db/ledger')
+    await registerSim(dbM, { playerId: P, simId: 's5' }, {})
+    await markAspirationSet(dbM, sc('s5'))
+    const c = (await listSims(dbM)).find((x) => x.playerId === P && x.simId === 's5')
+    expect(c?.aspirationSet).toBe(true)
+  })
+})
 
 describeDb('soul week (postgres)', () => {
   const client2 = postgres(url, { max: 4 })

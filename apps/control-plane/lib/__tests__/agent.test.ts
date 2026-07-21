@@ -147,6 +147,7 @@ function harness(
     noteLlmCall: async () => {},
     renewLease: async () => {},
     releaseLease: async () => {},
+    recordDecisionOutcome: async () => {},
     generate: async (_cfg: unknown, opts: { system: string; messages: never[] }) => {
       calls.push({ system: opts.system, messages: opts.messages })
       return textReply('Sul sul! That sandwich was worth it.')

@@ -227,6 +227,7 @@ export interface ResumePorts {
   noteLlmCall(scope: Scope, opts: { requestId: string; trigger: string }): Promise<void>
   renewLease(scope: Scope, requestId: string, ttlSeconds: number): Promise<void>
   releaseLease(scope: Scope, requestId: string): Promise<void>
+  recordDecisionOutcome(scope: Scope, eventId: string, status: string): Promise<void>
   generate: typeof generate
 }
 
@@ -247,6 +248,10 @@ export function defaultResumePorts(db: Db, tenant: Tenant): ResumePorts {
     },
     renewLease: (scope, requestId, ttl) => renewLease(db, scope, requestId, ttl),
     releaseLease: (scope, requestId) => releaseLease(db, scope, requestId),
+    async recordDecisionOutcome(scope, eventId, status) {
+      const { recordDecisionOutcome } = await import('../../../packages/db/index')
+      await recordDecisionOutcome(db, scope, eventId, status)
+    },
     generate,
   }
 }
@@ -334,6 +339,13 @@ async function runResume(
   const requestId = state.requestId
   const hop = state.hop + 1
   const maxHops = deps.maxHops ?? MAX_TOOL_HOPS
+
+  // Write the game's outcome back onto the durable decision row this turn came from (keyed by the
+  // originating event_id = requestId), so RECENT LIFE can mark a `[failed]`/`[gone]` action. Done
+  // before anything below can bail — the outcome belongs to the record whether or not the turn goes
+  // on to resume. The ledger is forward-only, so a duplicate/out-of-order report cannot un-mark it.
+  const [outcomeStatus] = resultStatus(results)
+  await ports.recordDecisionOutcome(scope, requestId, outcomeStatus)
 
   // The bound the Python lacked. Ending the turn is the right refusal: the acts already dispatched
   // ran in the game and are already recorded, and the alternative is an unmetered loop on a paid

@@ -52,11 +52,15 @@ export interface SimConfig {
   autonomy: string
   maxLlmCallsPerHour: number | null
   minResponseIntervalS: number | null
+  heartbeatIntervalS: number | null
   /** Decimal STRING, never a float — PORTING.md A1. Money does not survive binary rounding. */
   budgetUsd: string | null
   /** The agent-written "soul" — the Sim's understanding of itself. Read-only to humans. */
   soul: string | null
   soulWeek: number | null
+  memoryStage: number | null
+  stageStartTicks: number | null
+  aspirationSet: boolean
   params: Record<string, unknown>
 }
 
@@ -72,7 +76,7 @@ export interface SimConfig {
  */
 
 const COLUMNS = sql`user_id, player_id, sim_id, sim_name, household_id, household_name, status, provider, model,
-                    autonomy, max_llm_calls_per_hour, min_response_interval_s, budget_usd, params, soul, soul_week`
+                    autonomy, max_llm_calls_per_hour, min_response_interval_s, heartbeat_interval_s, budget_usd, params, soul, soul_week, memory_stage, stage_start_ticks, aspiration_set`
 
 /**
  * Resolve this Sim's config, creating an `unconfigured` row on first sight.
@@ -147,6 +151,9 @@ export async function configureSim(
   if ('autonomy' in fields) sets.push(sql`autonomy = ${fields.autonomy ?? 'live'}`)
   if ('minResponseIntervalS' in fields) {
     sets.push(sql`min_response_interval_s = ${fields.minResponseIntervalS ?? null}`)
+  }
+  if ('heartbeatIntervalS' in fields) {
+    sets.push(sql`heartbeat_interval_s = ${fields.heartbeatIntervalS ?? null}`)
   }
   if ('maxLlmCallsPerHour' in fields) {
     sets.push(sql`max_llm_calls_per_hour = ${fields.maxLlmCallsPerHour ?? null}`)
@@ -246,10 +253,14 @@ interface ConfigRow {
   autonomy: string
   max_llm_calls_per_hour: number | null
   min_response_interval_s: number | null
+  heartbeat_interval_s: number | null
   budget_usd: string | number | null
   params: unknown
   soul: string | null
   soul_week: number | null
+  memory_stage: number | null
+  stage_start_ticks: number | null
+  aspiration_set: boolean
 }
 
 /** `db.execute` is typed as anonymous records; the column list is fixed by `COLUMNS` above. */
@@ -301,10 +312,16 @@ function toConfig(row: ConfigRow): SimConfig {
     minResponseIntervalS: row.min_response_interval_s == null
       ? null
       : Number(row.min_response_interval_s),
+    heartbeatIntervalS: row.heartbeat_interval_s == null
+      ? null
+      : Number(row.heartbeat_interval_s),
     // String(), never parseFloat() — PORTING.md A1. numeric(12,4) holds more precision than a
     // double does, and the error compounds across thousands of calls.
     budgetUsd: row.budget_usd == null ? null : String(row.budget_usd),
     soulWeek: row.soul_week == null ? null : Number(row.soul_week),
+    memoryStage: row.memory_stage == null ? null : Number(row.memory_stage),
+    stageStartTicks: row.stage_start_ticks == null ? null : Number(row.stage_start_ticks),
+    aspirationSet: row.aspiration_set === true,
     soul: (row.soul as string | null) ?? null,
     params: (params ?? {}) as Record<string, unknown>,
   }
