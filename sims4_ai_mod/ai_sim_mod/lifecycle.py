@@ -183,7 +183,7 @@ def _on_zone_ready():
     if prior_generation is not None:
         _on_zone_teardown(zone_generation=prior_generation)
 
-    if not game_thread.start():  # arm the sim-thread drain pump (needs TimeService up)
+    if not game_thread.start(dispatch_coordinator.poll_on_sim_thread):
         _log.warning("[Sims4AI] zone-ready: game-thread pump did not start")
         return False
     zone_generation = game_thread.generation()

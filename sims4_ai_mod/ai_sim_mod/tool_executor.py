@@ -16,13 +16,6 @@ import uuid
 from . import available_actions, dispatch_coordinator, game_thread, http_client, sim_context
 
 
-def _act(sim_info, args, dispatch_id):
-    action_id = args["action_id"]
-    return available_actions.execute_on_thread(
-        sim_info, action_id, dispatch_id, args["preempt"]
-    )
-
-
 def _resolve_aspiration_track(aspiration_id):
     """The AspirationTrack CLASS for a stable id (its `__name__`), from the instance manager the
     options list was enumerated from. Returns None if it cannot be found — never guesses."""
@@ -37,7 +30,7 @@ def _resolve_aspiration_track(aspiration_id):
     return None
 
 
-def _set_aspiration(sim_info, args, _dispatch_id):
+def _set_aspiration(sim_info, args, track):
     """Make an aspiration the Sim's active life goal. The single sanctioned game write.
 
     Only accepts an id that is CURRENTLY a valid, available option for this Sim — the same gate the
@@ -46,22 +39,15 @@ def _set_aspiration(sim_info, args, _dispatch_id):
     if sim_info is None:
         return {"status": "failed", "error": "no sim"}
     aspiration_id = args["aspiration"]
-    try:
-        track = _resolve_aspiration_track(aspiration_id)
-        if track is None:
-            return {"status": "failed", "error": "unknown aspiration: %s" % aspiration_id}
-        valid = getattr(track, "is_valid_for_sim", None)
-        if valid is not None and not valid(sim_info):
-            return {"status": "failed", "error": "not valid for this sim"}
-        # THE WRITE. The property setter initialises the tracker, fires AspirationChanged and
-        # applies the track's provided traits — exactly EA's own aspiration-panel path.
-        sim_info.primary_aspiration = track
-        return {"status": "acted", "aspiration": aspiration_id}
-    except Exception as e:
-        return {"status": "failed", "error": str(e)[:200]}
-
-
-_DISPATCH = {"act": _act, "set_aspiration": _set_aspiration}
+    if track is None:
+        return {"status": "failed", "error": "unknown aspiration: %s" % aspiration_id}
+    valid = getattr(track, "is_valid_for_sim", None)
+    if valid is not None and not valid(sim_info):
+        return {"status": "failed", "error": "not valid for this sim"}
+    # THE WRITE. The property setter initialises the tracker, fires AspirationChanged and
+    # applies the track's provided traits — exactly EA's own aspiration-panel path.
+    sim_info.primary_aspiration = track
+    return {"status": "acted", "aspiration": aspiration_id}
 
 _RESPONSE_KEYS = {"request_id", "reply", "provider", "tool_calls", "decision"}
 _RECEIPT_KEYS = {"receipt_id", "request_id", "result_fingerprint", "dispatch_ids"}
@@ -146,26 +132,69 @@ def _validate_response(response, request_id, require_receipt=False):
     return response
 
 
-def execute(name, args, sim_info=None, generation=None, dispatch_id=None):
-    if not _is_canonical_uuid(dispatch_id):
-        _invalid_response("server returned a non-UUID dispatch id")
-    _validate_tool_args(name, args)
-
+def execute_batch(calls, sim_info=None, generation=None):
+    """Execute one validated response as one ordered Sim-thread mutation boundary."""
     def _run():
-        try:
-            result = _DISPATCH[name](sim_info, args, dispatch_id)
-        except Exception as e:
-            result = {"status": "failed", "error": str(e)[:200]}
-        sim = sim_info.get_sim_instance() if sim_info is not None else None
-        if sim is not None and available_actions._is_idle(sim):
-            result.update(available_actions.fresh_state_on_thread(sim_info))
-            result["sim_context"] = sim_context.build_context_dict(sim_info)
-        return result
+        prepared = {}
+        for call in calls:
+            try:
+                if call["name"] == "act":
+                    prepared[call["id"]] = available_actions.resolve_on_thread(
+                        sim_info, call["args"]["action_id"]
+                    )
+                else:
+                    prepared[call["id"]] = _resolve_aspiration_track(call["args"]["aspiration"])
+            except Exception as e:
+                prepared[call["id"]] = e
 
-    ok, result = game_thread.run_on_sim_thread_sync(
+        results = {}
+        act_id = None
+        for call in calls:
+            dispatch_id = call["id"]
+            try:
+                resolver = prepared[dispatch_id]
+                if isinstance(resolver, Exception):
+                    raise resolver
+                if call["name"] == "act":
+                    args = call["args"]
+                    native = available_actions.execute_resolved_on_thread(
+                        sim_info, args["action_id"], resolver,
+                        dispatch_id, args["preempt"],
+                    )
+                else:
+                    native = _set_aspiration(sim_info, call["args"], resolver)
+                results[dispatch_id] = dict(native)
+            except Exception as e:
+                results[dispatch_id] = {"status": "failed", "error": str(e)[:200]}
+            if call["name"] == "act":
+                act_id = dispatch_id
+
+        if act_id is None:
+            return results
+        try:
+            sim = sim_info.get_sim_instance() if sim_info is not None else None
+            if sim is None or not available_actions._is_idle(sim):
+                return results
+            context = sim_context.build_context_dict(sim_info)
+            fresh = available_actions.fresh_state_on_thread(sim_info)
+            enriched = dict(results[act_id])
+            enriched.update(fresh)
+            enriched["sim_context"] = context
+            results = dict(results)
+            results[act_id] = enriched
+        except Exception:
+            return results
+        return results
+
+    ok, results = game_thread.run_on_sim_thread_sync(
         _run, timeout=8.0, generation=generation
     )
-    return result if ok else {"status": "failed", "error": str(result)[:200]}
+    if ok:
+        return results
+    return {
+        call["id"]: {"status": "failed", "error": str(results)[:200]}
+        for call in calls
+    }
 
 
 def run_response_loop(response, request_id, sim_info=None, generation=None):
@@ -175,13 +204,7 @@ def run_response_loop(response, request_id, sim_info=None, generation=None):
     current = _validate_response(response, request_id)
     while current["tool_calls"]:
         calls = current["tool_calls"]
-        results = {}
-        for call in calls:
-            dispatch_id = call["id"]
-            results[dispatch_id] = execute(
-                call["name"], call["args"], sim_info=sim_info,
-                generation=generation, dispatch_id=dispatch_id,
-            )
+        results = execute_batch(calls, sim_info=sim_info, generation=generation)
         # post_tools_result serializes this dictionary once and retries those same bytes. Nothing
         # above this line is repeated, so transport ambiguity can never execute the tool twice.
         current = _validate_response(http_client.post_tools_result({

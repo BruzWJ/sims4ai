@@ -302,21 +302,21 @@ def test_cmd_chat_passes_response_tool_call_id_as_dispatch_id(fake_game, monkeyp
     ))
     executed = []
 
-    def fake_execute(name, args, **kwargs):
-        executed.append((name, args, kwargs))
-        return {"status": "acted"}
+    def fake_execute(calls, **kwargs):
+        executed.append((calls, kwargs))
+        return {calls[0]["id"]: {"status": "acted"}}
 
-    monkeypatch.setattr(m.tool_executor, "execute", fake_execute)
+    monkeypatch.setattr(m.tool_executor, "execute_batch", fake_execute)
 
     m.cmd_chat("hello", _connection=None)
     assert len(workers) == 1
     workers[0]()
 
-    assert executed == [(
-        "act", {"action_id": "a1", "reason": "greet", "preempt": False}, {
-            "sim_info": sim_info, "generation": 44, "dispatch_id": "00000000-0000-4000-8000-000000000301",
-        },
-    )]
+    assert executed == [([{
+        "id": "00000000-0000-4000-8000-000000000301",
+        "name": "act",
+        "args": {"action_id": "a1", "reason": "greet", "preempt": False},
+    }], {"sim_info": sim_info, "generation": 44})]
     assert posted_results[0]["results"] == {"00000000-0000-4000-8000-000000000301": {"status": "acted"}}
 
 

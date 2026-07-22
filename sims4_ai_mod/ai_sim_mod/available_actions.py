@@ -195,31 +195,7 @@ def _aop_id(aop):
 
 
 def _autonomy_context(sim, preempt, pick=None, group_id=None):
-    """The sole InteractionContext used to test and execute model-selected AOPs.
-
-    ─── SOURCE AND PRIORITY ARE A RESEARCH DECISION, NOT A STYLE ONE ───────────
-    This used to build an engine-autonomy context at `Priority.Low`, queued LAST, which is the worst of the
-    available choices for a platform whose entire output is "what did this model decide":
-
-      - The game's own autonomy uses that same source. An action our model chose was therefore
-        SOURCE-INDISTINGUISHABLE from one the game chose, in the queue and in any log. Autonomy
-        re-pings a Sim with an empty queue after 1.5-2.5 sim-minutes
-        (`FULL_AUTONOMY_DELAY_WITH_NO_PRIMARY_SIS`), so the gaps between our decisions were being
-        filled by the engine and the record could not tell the two apart.
-      - `can_priority_displace` requires strictly greater, so at `Priority.Low` our action
-        displaced nothing and was displaced by everything.
-      - Landing in the interaction queue's `_autonomy` bucket meant `_on_user_driven_action()`
-        cancelled it whenever anything user-directed arrived.
-
-    `SOURCE_SCRIPT_WITH_USER_INTENT` is what `is_user_directed` tests for, alongside
-    `SOURCE_PIE_MENU`. Executing with it means the Sim is doing this because something DECIDED it,
-    which is true — and it arms `AUTONOMY_DELAY_AFTER_USER_INTERACTION` (25 sim-minutes), so the
-    engine stops choosing for a Sim our model is actively living. That is the same context and
-    priority WickedWhims uses to drive non-selected Sims.
-
-    A build missing any of these exact constants cannot safely run a menu action. It reports an
-    unavailable menu instead of substituting script, autonomy, or numeric source semantics.
-    """
+    """Build the one user-directed context used to test and execute model-selected AOPs."""
     try:
         from interactions.context import InteractionContext, QueueInsertStrategy
         from interactions.priority import Priority
@@ -903,7 +879,7 @@ def snapshot(sim_info, limit=_DEFAULT_LIMIT, fresh=False):
             "available_actions_health": _health_payload(health)}
 
 
-def _resolve(sim_info, action_id):
+def resolve_on_thread(sim_info, action_id):
     return _cache.get(_sim_key(sim_info), {}).get(action_id)
 
 
@@ -968,9 +944,8 @@ def _wire_finish_callback(res, sim_info, dispatch_id, label):
         pass
 
 
-def execute_on_thread(sim_info, action_id, dispatch_id, preempt):
-    """Run one current-menu action. Caller owns Sim-thread marshalling."""
-    entry = _resolve(sim_info, action_id)
+def execute_resolved_on_thread(sim_info, action_id, entry, dispatch_id, preempt):
+    """Run one action resolver captured from the offered menu before its response batch mutated."""
     if entry is None:
         return {"status": "unavailable", "action_id": action_id, "warning": "action no longer in menu"}
     sim = sim_info.get_sim_instance()

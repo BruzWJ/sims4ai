@@ -32,6 +32,7 @@ _OWNER = None
 _SIM_THREAD_IDENT = None
 _GENERATION = 0
 _ACTIVE = False
+_AFTER_DRAIN = None
 
 
 class _Owner(object):
@@ -88,11 +89,19 @@ def _drain(_handle=None):
             job()
         except Exception as e:  # a bad job must never kill the pump
             _log.warning("[Sims4AI] game-thread job raised: %s", e)
+    with _LOCK:
+        after_drain = _AFTER_DRAIN if _ACTIVE else None
+        generation = _GENERATION
+    if after_drain is not None:
+        try:
+            after_drain(generation)
+        except Exception as e:
+            _log.warning("[Sims4AI] game-thread after-drain callback raised: %s", e)
 
 
-def start():
+def start(after_drain):
     """Arm the repeating drain alarm. MUST be called from the sim thread. Idempotent."""
-    global _ALARM_HANDLE, _OWNER, _SIM_THREAD_IDENT, _GENERATION, _ACTIVE
+    global _ALARM_HANDLE, _OWNER, _SIM_THREAD_IDENT, _GENERATION, _ACTIVE, _AFTER_DRAIN
     with _LOCK:
         if _ALARM_HANDLE is not None:
             return True
@@ -119,6 +128,7 @@ def start():
             _OWNER = None
             return False
         _ALARM_HANDLE = handle
+        _AFTER_DRAIN = after_drain
         _GENERATION += 1
         _ACTIVE = True
         return True
@@ -126,7 +136,7 @@ def start():
 
 def stop():
     """Cancel the drain alarm and reset state. Call from the sim thread (zone teardown)."""
-    global _ALARM_HANDLE, _OWNER, _SIM_THREAD_IDENT, _GENERATION, _ACTIVE
+    global _ALARM_HANDLE, _OWNER, _SIM_THREAD_IDENT, _GENERATION, _ACTIVE, _AFTER_DRAIN
     with _LOCK:
         # Invalidate first. A worker which finishes while teardown is cancelling the alarm will be
         # rejected rather than entering the queue, and an already queued job carries the old value.
@@ -140,6 +150,7 @@ def stop():
             _ALARM_HANDLE = None
         _OWNER = None
         _SIM_THREAD_IDENT = None
+        _AFTER_DRAIN = None
         while True:
             try:
                 _JOBS.get_nowait()

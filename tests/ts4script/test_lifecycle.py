@@ -116,7 +116,7 @@ def test_unhealthy_player_identity_keeps_zone_suppressed_and_sends_nothing(monke
     outbound = []
     installs = []
     error = lifecycle.player_id.PlayerIdentityError("identity file is unreadable")
-    monkeypatch.setattr(lifecycle.game_thread, "start", lambda: True)
+    monkeypatch.setattr(lifecycle.game_thread, "start", lambda _after_drain: True)
     monkeypatch.setattr(lifecycle.game_thread, "generation", lambda: 19)
     monkeypatch.setattr(lifecycle.event_hooks, "clear_runtime_state", lambda: None)
     monkeypatch.setattr(
@@ -189,7 +189,12 @@ def test_context_contract_failure_marks_lifecycle_unhealthy(monkeypatch):
 
 def test_zone_ready_records_component_health_for_event_transport(monkeypatch):
     suppressed = []
-    monkeypatch.setattr(lifecycle.game_thread, "start", lambda: True)
+    pump_callbacks = []
+    monkeypatch.setattr(
+        lifecycle.game_thread,
+        "start",
+        lambda after_drain: pump_callbacks.append(after_drain) or True,
+    )
     monkeypatch.setattr(lifecycle.game_thread, "generation", lambda: 21)
     monkeypatch.setattr(lifecycle.event_hooks, "clear_runtime_state", lambda: None)
     monkeypatch.setattr(
@@ -231,6 +236,7 @@ def test_zone_ready_records_component_health_for_event_transport(monkeypatch):
     snapshot = lifecycle.health(21)
 
     assert suppressed == [True, False]
+    assert pump_callbacks == [lifecycle.dispatch_coordinator.poll_on_sim_thread]
     assert synced == [(True, 21)]
     assert snapshot["zone_generation"] == 21
     assert snapshot["healthy"] is True
@@ -241,7 +247,7 @@ def test_zone_ready_records_component_health_for_event_transport(monkeypatch):
 
 
 def test_required_state_bus_failure_is_visible_but_does_not_block_zone(monkeypatch):
-    monkeypatch.setattr(lifecycle.game_thread, "start", lambda: True)
+    monkeypatch.setattr(lifecycle.game_thread, "start", lambda _after_drain: True)
     monkeypatch.setattr(lifecycle.game_thread, "generation", lambda: 22)
     monkeypatch.setattr(lifecycle.event_hooks, "clear_runtime_state", lambda: None)
     monkeypatch.setattr(lifecycle.event_hooks, "set_suppressed", lambda _flag: None)

@@ -13,7 +13,6 @@ from . import game_thread
 
 _LOCK = threading.Lock()
 _DISPATCHES = {}
-_POLL_INTERVAL_S = 0.1
 
 
 def register(dispatch_id, sim_info, label, zone_generation):
@@ -31,8 +30,6 @@ def register(dispatch_id, sim_info, label, zone_generation):
             "finished": False,
             "interrupted": False,
             "acknowledged": False,
-            "poll_queued": False,
-            "timer": None,
         }
     return True
 
@@ -54,9 +51,6 @@ def finished(dispatch_id):
         if state is None or state["interrupted"]:
             return False
         state["finished"] = True
-        ready = state["acknowledged"]
-    if ready:
-        _queue_poll(key)
     return True
 
 
@@ -89,9 +83,6 @@ def acknowledge(dispatch_id, has_menu=False):
         if has_menu or state["interrupted"]:
             _remove_locked(key)
             return True
-        ready = state["finished"]
-    if ready:
-        _queue_poll(key)
     return True
 
 
@@ -203,57 +194,27 @@ def _current_locked(key):
     return state
 
 
-def _queue_poll(key, delayed=False):
+def poll_on_sim_thread(zone_generation):
+    """After-drain callback owned by the one generation-fenced game-thread alarm."""
     with _LOCK:
-        state = _current_locked(key)
-        if state is None or not state["finished"] or not state["acknowledged"]:
-            return False
-        if state["poll_queued"] or state["timer"] is not None:
-            return True
-        generation = state["zone_generation"]
-        if delayed:
-            timer = threading.Timer(_POLL_INTERVAL_S, _timer_fire, args=(key, generation))
-            timer.daemon = True
-            state["timer"] = timer
-            timer.start()
-            return True
-        state["poll_queued"] = True
+        keys = [
+            key for key, state in _DISPATCHES.items()
+            if state["zone_generation"] == zone_generation
+            and state["finished"] and state["acknowledged"]
+            and not state["interrupted"]
+        ]
+    for key in keys:
+        _poll_one_on_sim_thread(key, zone_generation)
 
-    if game_thread.submit(lambda: _poll_on_sim_thread(key), generation=generation):
-        return True
-    retry = False
+
+def _poll_one_on_sim_thread(key, zone_generation):
     with _LOCK:
         state = _DISPATCHES.get(key)
-        if state is not None:
-            state["poll_queued"] = False
-            if game_thread.generation() != state["zone_generation"]:
-                _remove_locked(key)
-            else:
-                retry = True
-    if retry:
-        return _queue_poll(key, delayed=True)
-    return False
-
-
-def _timer_fire(key, generation):
-    with _LOCK:
-        state = _DISPATCHES.get(key)
-        if state is None or state["zone_generation"] != generation:
-            return
-        state["timer"] = None
-    _queue_poll(key)
-
-
-def _poll_on_sim_thread(key):
-    with _LOCK:
-        state = _current_locked(key)
-        if state is None:
-            return
-        state["poll_queued"] = False
-        if not state["finished"] or not state["acknowledged"]:
+        if (state is None or state["zone_generation"] != zone_generation
+                or not state["finished"] or not state["acknowledged"]
+                or state["interrupted"]):
             return
         sim_info = state["sim_info"]
-        generation = state["zone_generation"]
         label = state["label"]
     try:
         sim = sim_info.get_sim_instance()
@@ -262,7 +223,6 @@ def _poll_on_sim_thread(key):
     except Exception:
         idle = False
     if not idle:
-        _queue_poll(key, delayed=True)
         return
     try:
         from . import event_hooks
@@ -274,9 +234,7 @@ def _poll_on_sim_thread(key):
     except Exception:
         scheduled = False
     if scheduled:
-        _remove(key, generation=generation)
-    else:
-        _queue_poll(key, delayed=True)
+        _remove(key, generation=zone_generation)
 
 
 def _remove(key, generation=None):
@@ -289,13 +247,11 @@ def _remove(key, generation=None):
 
 
 def _remove_locked(key):
-    state = _DISPATCHES.pop(key, None)
-    if state is not None and state["timer"] is not None:
-        state["timer"].cancel()
+    _DISPATCHES.pop(key, None)
 
 
 def clear(zone_generation=None):
-    """Cancel observers on teardown; stale timer jobs remain generation-fenced."""
+    """Forget observers on teardown; the owning pump callback is generation-fenced."""
     with _LOCK:
         keys = [
             key for key, state in _DISPATCHES.items()

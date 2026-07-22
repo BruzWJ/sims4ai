@@ -185,62 +185,44 @@ def _fresh_modules():
 
 
 def _execute_with_pump(gt, te, name, args, sim_info):
+    dispatch_id = "00000000-0000-4000-8000-000000000201"
     stop, thread = _drain(gt)
     try:
-        return te.execute(
-            name,
-            args,
-            sim_info=sim_info,
-            dispatch_id="00000000-0000-4000-8000-000000000201",
-        )
+        return te.execute_batch([
+            {"id": dispatch_id, "name": name, "args": args},
+        ], sim_info=sim_info)[dispatch_id]
     finally:
         stop.set()
         thread.join(timeout=1)
 
 
-def test_unknown_tool_is_an_invalid_server_response(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    _aa, te, gt = _fresh_modules()
-    with pytest.raises(te.http_client.ControlPlaneError, match="unknown tool") as error:
-        _execute_with_pump(gt, te, "nope", {}, _sim_info(None))
-    assert error.value.code == "INVALID_RESPONSE"
-
-
-def test_act_without_action_id_is_an_invalid_server_response(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    _aa, te, gt = _fresh_modules()
-    with pytest.raises(te.http_client.ControlPlaneError, match="invalid act arguments") as error:
-        _execute_with_pump(gt, te, "act", {}, _sim_info(None))
-    assert error.value.code == "INVALID_RESPONSE"
-
-
-def test_valid_action_without_dispatch_id_is_rejected_before_execution(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    aa, te, _gt = _fresh_modules()
-    calls = []
-    monkeypatch.setattr(
-        aa, "execute_on_thread",
-        lambda *_args, **_kwargs: calls.append((_args, _kwargs)) or {"status": "acted"},
+def _execute_action(aa, sim_info, action_id, dispatch_id, preempt=False):
+    resolver = aa.resolve_on_thread(sim_info, action_id)
+    return aa.execute_resolved_on_thread(
+        sim_info, action_id, resolver, dispatch_id=dispatch_id, preempt=preempt,
     )
 
-    with pytest.raises(te.http_client.ControlPlaneError, match="non-UUID dispatch id"):
-        te.execute(
-            "act",
-            {"action_id": "valid-action", "reason": "", "preempt": False},
-            sim_info=_sim_info(_SimInstance([])),
-            dispatch_id=None,
-        )
-    assert calls == []
+
+@pytest.mark.parametrize(("call", "message"), [
+    ({"id": "00000000-0000-4000-8000-000000000201", "name": "nope", "args": {}},
+     "unknown tool"),
+    ({"id": "00000000-0000-4000-8000-000000000201", "name": "act", "args": {}},
+     "invalid act arguments"),
+    ({"id": None, "name": "act",
+      "args": {"action_id": "valid-action", "reason": "", "preempt": False}},
+     "non-UUID dispatch id"),
+])
+def test_invalid_tool_call_is_rejected_by_response_validation(monkeypatch, call, message):
+    _stub_game(monkeypatch, objects=[])
+    _aa, te, _gt = _fresh_modules()
+    with pytest.raises(te.http_client.ControlPlaneError, match=message) as error:
+        te._validate_tool_call(call)
+    assert error.value.code == "INVALID_RESPONSE"
 
 
 def test_act_rejects_every_noncanonical_argument_shape_before_execution(monkeypatch):
     _stub_game(monkeypatch, objects=[])
-    aa, te, _gt = _fresh_modules()
-    calls = []
-    monkeypatch.setattr(
-        aa, "execute_on_thread",
-        lambda *_args, **_kwargs: calls.append((_args, _kwargs)) or {"status": "acted"},
-    )
+    _aa, te, _gt = _fresh_modules()
 
     invalid = [
         {"action_id": "valid-action", "reason": ""},
@@ -261,11 +243,11 @@ def test_act_rejects_every_noncanonical_argument_shape_before_execution(monkeypa
 
     for args in invalid:
         with pytest.raises(te.http_client.ControlPlaneError, match="invalid act arguments"):
-            te.execute(
-                "act", args, sim_info=_sim_info(_SimInstance([])),
-                dispatch_id="00000000-0000-4000-8000-000000000201",
-            )
-    assert calls == []
+            te._validate_tool_call({
+                "id": "00000000-0000-4000-8000-000000000201",
+                "name": "act",
+                "args": args,
+            })
 
 
 def test_snapshot_omits_objects_without_the_exact_menu_contract(monkeypatch):
@@ -288,44 +270,6 @@ def test_snapshot_omits_objects_without_the_exact_menu_contract(monkeypatch):
     assert actions == []
 
 
-def test_act_runs_the_enumerated_affordance(monkeypatch):
-    pushed = []
-    sim = _SimInstance(pushed)
-    class EspressoMachine:
-        id = 42
-
-        def __init__(self):
-            self.aop = _AOP(MakeEspressoSuperInteraction, self)
-
-        def potential_interactions(self, _context):
-            return iter((self.aop,))
-
-    obj = EspressoMachine()
-    _stub_game(monkeypatch, objects=[obj])
-    aa, te, gt = _fresh_modules()
-
-    stop, t = _drain(gt)
-    try:
-        actions = aa.snapshot(_sim_info(sim))["available_actions"]
-        aid = actions[0]["id"]
-        out = te.execute(
-            "act",
-            {"action_id": aid, "reason": "drink coffee", "preempt": False},
-            sim_info=_sim_info(sim),
-            dispatch_id="00000000-0000-4000-8000-000000000201",
-        )
-    finally:
-        stop.set()
-        t.join(timeout=1)
-
-    assert out["status"] == "acted"
-    assert out["action_id"] == aid
-    assert len(sim.test_calls) == 3                       # menu + revalidation + fresh menu
-    assert len(pushed) == 1
-    assert pushed[0][0:2] == (MakeEspressoSuperInteraction, obj)
-    assert pushed[0][3] == {}
-
-
 def test_act_unavailable_when_id_not_in_menu(monkeypatch):
     _stub_game(monkeypatch, objects=[])
     _aa, te, gt = _fresh_modules()
@@ -339,30 +283,7 @@ def test_act_unavailable_when_id_not_in_menu(monkeypatch):
     assert out["status"] == "unavailable", out
 
 
-def test_action_id_is_stable_across_snapshots(monkeypatch):
-    # The same affordance+target must keep the SAME id across re-scans, or the control plane's
-    # loop guard and novelty damping (which key on the id) are silently defeated.
-    sim = _SimInstance([])
-    class EspressoMachine:
-        id = 42
-        def potential_interactions(self, _context):
-            return iter((_AOP(MakeEspressoSuperInteraction, self),))
-    obj = EspressoMachine()
-    _stub_game(monkeypatch, objects=[obj])
-    aa, _te, gt = _fresh_modules()
-    stop, t = _drain(gt)
-    try:
-        first = aa.snapshot(_sim_info(sim))["available_actions"]
-        time.sleep(2.1)                       # let the TTL lapse so it actually re-scans
-        second = aa.snapshot(_sim_info(sim))["available_actions"]
-    finally:
-        stop.set()
-        t.join(timeout=1)
-    assert first[0]["id"] == second[0]["id"]
-
-
-def test_stale_id_from_prior_snapshot_still_resolves(monkeypatch):
-    # An id chosen from snapshot N must still execute after snapshot N+1 ran (slow round-trip).
+def test_action_id_stays_stable_and_resolvable_across_snapshots(monkeypatch):
     sim = _SimInstance([])
     class EspressoMachine:
         id = 42
@@ -373,19 +294,19 @@ def test_stale_id_from_prior_snapshot_still_resolves(monkeypatch):
     aa, te, gt = _fresh_modules()
     stop, t = _drain(gt)
     try:
-        actions = aa.snapshot(_sim_info(sim))["available_actions"]
-        aid = actions[0]["id"]
+        first = aa.snapshot(_sim_info(sim))["available_actions"]
         time.sleep(2.1)
-        aa.snapshot(_sim_info(sim))           # a newer snapshot happens before we execute
-        out = te.execute(
-            "act",
-            {"action_id": aid, "reason": "drink coffee", "preempt": False},
-            sim_info=_sim_info(sim),
-            dispatch_id="00000000-0000-4000-8000-000000000202",
-        )
+        second = aa.snapshot(_sim_info(sim))["available_actions"]
+        aid = first[0]["id"]
+        out = te.execute_batch([{
+            "id": "00000000-0000-4000-8000-000000000202",
+            "name": "act",
+            "args": {"action_id": aid, "reason": "drink coffee", "preempt": False},
+        }], sim_info=_sim_info(sim))["00000000-0000-4000-8000-000000000202"]
     finally:
         stop.set()
         t.join(timeout=1)
+    assert aid == second[0]["id"]
     assert out["status"] == "acted"
 
 
@@ -404,12 +325,13 @@ def test_act_reports_gone_when_revalidation_fails(monkeypatch):
     stop, t = _drain(gt)
     try:
         actions = aa.snapshot(_sim_info(sim))["available_actions"]
-        out = te.execute(
-            "act",
-            {"action_id": actions[0]["id"], "reason": "drink coffee", "preempt": False},
-            sim_info=_sim_info(sim),
-            dispatch_id="00000000-0000-4000-8000-000000000203",
-        )
+        out = te.execute_batch([{
+            "id": "00000000-0000-4000-8000-000000000203",
+            "name": "act",
+            "args": {
+                "action_id": actions[0]["id"], "reason": "drink coffee", "preempt": False,
+            },
+        }], sim_info=_sim_info(sim))["00000000-0000-4000-8000-000000000203"]
     finally:
         stop.set()
         t.join(timeout=1)
@@ -465,64 +387,27 @@ def test_describe_names_an_affordance_it_has_never_seen(monkeypatch):
     assert out["id"]
 
 
-def test_ordinary_actions_use_the_exact_user_directed_high_context(monkeypatch):
-    """The source and priority our actions carry is a research decision, not a style one.
-
-    It used to be SOURCE_AUTONOMY at Priority.Low, queued LAST — the same source the game's own
-    autonomy uses. An action the model chose was therefore indistinguishable from one the engine
-    chose, in the queue and in any log, while being displaced by everything (`can_priority_displace`
-    requires strictly greater). Since autonomy re-pings a Sim with an empty queue after 1.5-2.5
-    sim-minutes, the gaps between decisions were filled by the engine and the record could not say
-    which was which.
-    """
+@pytest.mark.parametrize("preempt", [False, True])
+def test_actions_use_the_exact_user_directed_context(monkeypatch, preempt):
     _stub_game(monkeypatch, objects=[])
     aa, _te, _gt = _fresh_modules()
-
     captured = {}
     import interactions.context as ic
     from interactions.priority import Priority
-
     def _capture(self, sim, source, priority, **kw):
         captured['source'] = source
         captured['priority'] = priority
         captured['insert'] = kw.get('insert_strategy')
         captured['run_priority'] = kw.get('run_priority')
-
     monkeypatch.setattr(ic.InteractionContext, '__init__', _capture)
-    ctx = aa._autonomy_context(object(), False)
+    ctx = aa._autonomy_context(object(), preempt)
 
     assert ctx is not None, 'a None context crashes every caller'
-    # SOURCE_SCRIPT_WITH_USER_INTENT is what `is_user_directed` tests for. It also arms the
-    # engine's 25-sim-minute autonomy delay, so the game stops choosing for a Sim we are living.
     assert captured['source'] == ic.InteractionContext.SOURCE_SCRIPT_WITH_USER_INTENT
     assert captured['source'] != ic.InteractionContext.SOURCE_AUTONOMY
-    assert captured['priority'] is Priority.High
+    assert captured['priority'] is (Priority.Critical if preempt else Priority.High)
     assert captured['run_priority'] is Priority.High
     assert captured['insert'] == ic.QueueInsertStrategy.NEXT
-
-
-def test_preempting_actions_push_critical_but_run_high(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-
-    captured = {}
-    import interactions.context as ic
-    from interactions.priority import Priority
-
-    def _capture(self, sim, source, priority, **kw):
-        captured['source'] = source
-        captured['priority'] = priority
-        captured['insert'] = kw.get('insert_strategy')
-        captured['run_priority'] = kw.get('run_priority')
-
-    monkeypatch.setattr(ic.InteractionContext, '__init__', _capture)
-    ctx = aa._autonomy_context(object(), True)
-
-    assert ctx is not None
-    assert captured['source'] is ic.InteractionContext.SOURCE_SCRIPT_WITH_USER_INTENT
-    assert captured['priority'] is Priority.Critical
-    assert captured['run_priority'] is Priority.High
-    assert captured['insert'] is ic.QueueInsertStrategy.NEXT
 
 
 # ── set_aspiration: the one sanctioned game write ───────────────────────────
@@ -574,32 +459,21 @@ def test_set_aspiration_writes_primary_aspiration(monkeypatch):
     assert si.write_thread == gt.sim_thread_ident()
 
 
-def test_set_aspiration_refuses_a_track_invalid_for_this_sim(monkeypatch):
+@pytest.mark.parametrize("known", [True, False])
+def test_set_aspiration_rejects_invalid_or_unknown_track(monkeypatch, known):
     _stub_game(monkeypatch, objects=[])
     _aa, te, gt = _fresh_modules()
     track = type("AspirationTrack_Adult", (), {"is_valid_for_sim": staticmethod(lambda _s: False)})
-    _stub_aspiration_manager(monkeypatch, [track])
+    _stub_aspiration_manager(monkeypatch, [track] if known else [])
 
-    class SI:
-        primary_aspiration = None
-        get_sim_instance = staticmethod(lambda: None)
-    si = SI()
-    out = _execute_with_pump(
-        gt, te, "set_aspiration", {"aspiration": "AspirationTrack_Adult"}, si
-    )
-    assert out["status"] == "failed"
-    assert si.primary_aspiration is None    # no write on refusal
-
-
-def test_set_aspiration_unknown_id_fails_without_writing(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    _aa, te, gt = _fresh_modules()
-    _stub_aspiration_manager(monkeypatch, [])
     class SI:
         primary_aspiration = "unchanged"
         get_sim_instance = staticmethod(lambda: None)
     si = SI()
-    out = _execute_with_pump(gt, te, "set_aspiration", {"aspiration": "Nope"}, si)
+    out = _execute_with_pump(
+        gt, te, "set_aspiration",
+        {"aspiration": "AspirationTrack_Adult" if known else "Nope"}, si,
+    )
     assert out["status"] == "failed"
     assert si.primary_aspiration == "unchanged"
 
@@ -655,8 +529,8 @@ def test_component_pie_leaves_use_the_exact_aop_pipeline(monkeypatch):
         assert {"Choice", "Cook soup", "Cook cake"} == set(labels)
         assert labels["Cook soup"]["id"] != labels["Cook cake"]["id"]
         assert station.expansion == {"surface": "object"}
-        out = aa.execute_on_thread(
-            _sim_info(sim), labels["Cook cake"]["id"],
+        out = _execute_action(
+            aa, _sim_info(sim), labels["Cook cake"]["id"],
             dispatch_id="00000000-0000-4000-8000-000000000206", preempt=False,
         )
         assert out["status"] == "acted"
@@ -923,8 +797,8 @@ def test_aop_contract_does_not_require_sim_level_test_or_push_methods(monkeypatc
     assert len(actions) == 1
     assert health == {"status": "ready", "reasons": []}
     aa._cache[aa._sim_key(_sim_info(sim))] = cache
-    assert aa.execute_on_thread(
-        _sim_info(sim), actions[0]["id"],
+    assert _execute_action(
+        aa, _sim_info(sim), actions[0]["id"],
         dispatch_id="00000000-0000-4000-8000-000000000205", preempt=False,
     )["status"] == "acted"
     assert sim.executed[0][0] is sim.aop
@@ -1021,8 +895,9 @@ def test_inventory_sale_uses_stack_remove_currency_telemetry_and_destroy(monkeyp
         stop.set(); thread.join(timeout=1)
 
     assert "§36" in sale["label"]
-    out = aa.execute_on_thread(
-        info, sale["id"], dispatch_id="00000000-0000-4000-8000-000000000205", preempt=False
+    out = _execute_action(
+        aa, info, sale["id"],
+        dispatch_id="00000000-0000-4000-8000-000000000205", preempt=False,
     )
     assert out["status"] == "acted"
     assert calls["remove"] == (77, 3, True)
@@ -1073,14 +948,16 @@ def test_reward_is_revalidated_at_execution_and_refreshes_native_store(monkeypat
     aa._cache[aa._sim_key(info)] = {action["id"]: resolver}
 
     reward.valid = False
-    assert aa.execute_on_thread(
-        info, action["id"], dispatch_id="00000000-0000-4000-8000-000000000206", preempt=False
+    assert _execute_action(
+        aa, info, action["id"],
+        dispatch_id="00000000-0000-4000-8000-000000000206", preempt=False,
     )["status"] == "gone"
     assert tracker.purchases == []
 
     reward.valid = True
-    assert aa.execute_on_thread(
-        info, action["id"], dispatch_id="00000000-0000-4000-8000-000000000207", preempt=False
+    assert _execute_action(
+        aa, info, action["id"],
+        dispatch_id="00000000-0000-4000-8000-000000000207", preempt=False,
     )["status"] == "acted"
     assert tracker.purchases == [5150]
     assert tracker.sent == 1
@@ -1109,8 +986,9 @@ def test_calendar_action_executes_a_fully_bound_plan_without_opening_ui(monkeypa
         },
     )
 
-    assert aa.execute_on_thread(
-        info, action["id"], dispatch_id="00000000-0000-4000-8000-000000000208", preempt=False
+    assert _execute_action(
+        aa, info, action["id"],
+        dispatch_id="00000000-0000-4000-8000-000000000208", preempt=False,
     )["status"] == "acted"
     assert calls == [(resolver, info)]
     assert action["label"] == "Schedule Birthday Party in one hour"
@@ -1288,8 +1166,9 @@ def test_navigation_is_tested_in_snapshot_and_executes_the_cached_exact_aop(monk
     assert resolver["pick"] is built["pick"]
     assert resolver["group_id"] == 1
 
-    assert aa.execute_on_thread(
-        info, action["id"], dispatch_id="00000000-0000-4000-8000-000000000209", preempt=False
+    assert _execute_action(
+        aa, info, action["id"],
+        dispatch_id="00000000-0000-4000-8000-000000000209", preempt=False,
     )["status"] == "acted"
     assert len(calls["build"]) == 1
     assert len(calls["generated"]) == 1
@@ -1465,81 +1344,125 @@ def test_snapshot_is_cached_per_sim_never_served_across_sims(monkeypatch):
     assert not any("Alice" in a["label"] for a in menu_b)  # ...not A's cached one
 
 
-def test_response_loop_executes_each_dispatch_once_and_requires_receipts(monkeypatch):
-    import ai_sim_mod.tool_executor as te
-
-    executed = []
+@pytest.mark.parametrize("failure", ["prepare", "execute"])
+def test_response_loop_batches_in_order_and_keeps_dispatch_failures_independent(monkeypatch, failure):
+    _stub_game(monkeypatch, objects=[])
+    aa, te, gt = _fresh_modules()
+    request_id = "00000000-0000-4000-8000-000000000403"
+    aspiration_id = "00000000-0000-4000-8000-000000000201"
+    act_id = "00000000-0000-4000-8000-000000000202"
+    next_id = "00000000-0000-4000-8000-000000000203"
+    old_plan = {"kind": "calendar_schedule", "scheduled_ticks": 100}
+    plans = {"calendar-old": old_plan, "nap": {"kind": "aop"}}
+    order = []
+    jobs = []
     posted = []
-
-    def execute(name, args, **kwargs):
-        executed.append((name, args, kwargs["dispatch_id"]))
-        return {"status": "acted", "ordinal": len(executed)}
+    original_run = gt.run_on_sim_thread_sync
+    monkeypatch.setattr(
+        gt, "run_on_sim_thread_sync",
+        lambda job, **kwargs: jobs.append(job) or original_run(job, **kwargs),
+    )
+    def resolve_aspiration(_aspiration):
+        order.append("resolve aspiration")
+        if failure == "prepare":
+            raise RuntimeError("aspiration preparation failed")
+        return object()
+    def set_aspiration(*_args):
+        order.append("aspiration")
+        raise RuntimeError("aspiration write failed")
+    monkeypatch.setattr(te, "_resolve_aspiration_track", resolve_aspiration)
+    monkeypatch.setattr(te, "_set_aspiration", set_aspiration)
+    monkeypatch.setattr(
+        aa, "resolve_on_thread",
+        lambda _info, action_id: order.append(("resolve", action_id)) or plans[action_id],
+    )
+    monkeypatch.setattr(
+        aa, "execute_resolved_on_thread",
+        lambda _info, action_id, resolver, _dispatch, _preempt:
+        order.append(("act", action_id, resolver))
+        or {"status": "acted", "action_id": action_id},
+    )
+    monkeypatch.setattr(
+        te.sim_context, "build_context_dict",
+        lambda _info: order.append("context") or {"name": "Bella"},
+    )
+    def refresh(_info):
+        order.append("refresh")
+        plans["calendar-old"] = {"kind": "calendar_schedule", "scheduled_ticks": 101}
+        return {"available_actions": []}
+    monkeypatch.setattr(aa, "fresh_state_on_thread", refresh)
 
     def post_tools_result(body):
         posted.append(body)
-        dispatch_id = next(iter(body["results"]))
-        next_calls = [] if dispatch_id == "00000000-0000-4000-8000-000000000202" else [
+        next_calls = [] if len(posted) == 2 else [
             {
-                "id": "00000000-0000-4000-8000-000000000202",
+                "id": next_id,
                 "name": "act",
                 "args": {"action_id": "nap", "reason": "tired", "preempt": False},
             },
         ]
-        return _wire_response("00000000-0000-4000-8000-000000000403", next_calls, body["results"])
+        return _wire_response(request_id, next_calls, body["results"])
 
-    monkeypatch.setattr(te, "execute", execute)
     monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
-
     final = te.run_response_loop(_wire_response(
-        "00000000-0000-4000-8000-000000000403",
+        request_id,
         [
+            {"id": aspiration_id, "name": "set_aspiration", "args": {"aspiration": "Creative"}},
             {
-                "id": "00000000-0000-4000-8000-000000000201",
+                "id": act_id,
                 "name": "act",
-                "args": {"action_id": "eat", "reason": "hungry", "preempt": False},
+                "args": {"action_id": "calendar-old", "reason": "plan", "preempt": False},
             },
         ],
-    ), "00000000-0000-4000-8000-000000000403", sim_info=object(), generation=8)
+    ), request_id, sim_info=_sim_info(_SimInstance([])), generation=gt.generation())
 
-    assert executed == [
-        (
-            "act",
-            {"action_id": "eat", "reason": "hungry", "preempt": False},
-            "00000000-0000-4000-8000-000000000201",
-        ),
-        (
-            "act",
-            {"action_id": "nap", "reason": "tired", "preempt": False},
-            "00000000-0000-4000-8000-000000000202",
-        ),
+    expected = ["resolve aspiration", ("resolve", "calendar-old")]
+    if failure == "execute":
+        expected.append("aspiration")
+    assert order == expected + [
+        ("act", "calendar-old", old_plan), "context", "refresh",
+        ("resolve", "nap"), ("act", "nap", plans["nap"]), "context", "refresh",
     ]
-    assert posted == [
-        {
-            "request_id": "00000000-0000-4000-8000-000000000403",
-            "results": {"00000000-0000-4000-8000-000000000201": {"status": "acted", "ordinal": 1}},
-        },
-        {
-            "request_id": "00000000-0000-4000-8000-000000000403",
-            "results": {"00000000-0000-4000-8000-000000000202": {"status": "acted", "ordinal": 2}},
-        },
-    ]
+    assert len(jobs) == 2
+    assert posted[0]["results"][aspiration_id]["status"] == "failed"
+    assert posted[0]["results"][act_id]["status"] == "acted"
+    assert posted[1]["results"][next_id]["status"] == "acted"
     assert final["tool_calls"] == []
 
 
-def test_response_loop_does_not_execute_again_when_delivery_remains_ambiguous(monkeypatch):
-    import pytest
-    import ai_sim_mod.tool_executor as te
-
+@pytest.mark.parametrize("failure", ["context", "menu"])
+def test_enrichment_failure_preserves_acted_result_through_ambiguous_delivery(monkeypatch, failure):
+    _stub_game(monkeypatch, objects=[])
+    aa, te, _gt = _fresh_modules()
     executed = []
+    posted = []
+    monkeypatch.setattr(aa, "resolve_on_thread", lambda *_args: {"kind": "exact"})
     monkeypatch.setattr(
-        te,
-        "execute",
-        lambda name, args, **kwargs: executed.append(kwargs["dispatch_id"]) or {"status": "acted"},
+        aa, "execute_resolved_on_thread",
+        lambda _info, action_id, _resolver, _dispatch, _preempt:
+        executed.append(action_id) or {"status": "acted", "action_id": action_id},
     )
+    if failure == "context":
+        monkeypatch.setattr(
+            te.sim_context, "build_context_dict",
+            lambda _info: (_ for _ in ()).throw(RuntimeError("context failed")),
+        )
+        monkeypatch.setattr(
+            aa, "fresh_state_on_thread",
+            lambda _info: (_ for _ in ()).throw(AssertionError("menu ran after failed context")),
+        )
+    else:
+        monkeypatch.setattr(te.sim_context, "build_context_dict", lambda _info: {})
+        monkeypatch.setattr(
+            aa, "fresh_state_on_thread",
+            lambda _info: (_ for _ in ()).throw(RuntimeError("menu failed")),
+        )
     monkeypatch.setattr(
         te.http_client,
         "post_tools_result",
-        lambda _body: (_ for _ in ()).throw(te.http_client.ControlPlaneUnreachable("response lost")),
+        lambda body: posted.append(body) or (_ for _ in ()).throw(
+            te.http_client.ControlPlaneUnreachable("response lost")
+        ),
     )
 
     with pytest.raises(te.http_client.ControlPlaneUnreachable):
@@ -1552,6 +1475,9 @@ def test_response_loop_does_not_execute_again_when_delivery_remains_ambiguous(mo
                     "args": {"action_id": "eat", "reason": "hungry", "preempt": False},
                 },
             ],
-        ), "00000000-0000-4000-8000-000000000403")
+        ), "00000000-0000-4000-8000-000000000403", sim_info=_sim_info(_SimInstance([])))
 
-    assert executed == ["00000000-0000-4000-8000-000000000201"]
+    assert executed == ["eat"]
+    assert posted[0]["results"] == {
+        "00000000-0000-4000-8000-000000000201": {"status": "acted", "action_id": "eat"},
+    }

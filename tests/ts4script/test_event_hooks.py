@@ -262,11 +262,11 @@ def test_emit_worker_forwards_the_idle_fresh_menu_in_the_tool_result(monkeypatch
         return _wire_response(body["request_id"], [], body["results"])
 
     monkeypatch.setattr(eh.http_client, "post_tools_result", fake_tools_result)
-    def fake_execute(*_args, **kwargs):
-        captured["dispatch_id"] = kwargs.get("dispatch_id")
-        return dict(fresh)
+    def fake_execute(calls, **_kwargs):
+        captured["dispatch_id"] = calls[0]["id"]
+        return {calls[0]["id"]: dict(fresh)}
 
-    monkeypatch.setattr(eh.tool_executor, "execute", fake_execute)
+    monkeypatch.setattr(eh.tool_executor, "execute_batch", fake_execute)
     body = eh._build_event(
         "queue_idle",
         {"caused_by": "previous"},
@@ -302,7 +302,11 @@ def test_emit_worker_does_not_fabricate_a_menu_for_a_busy_result(monkeypatch):
                 and _wire_response(body["request_id"], [], body["results"])
         ),
     )
-    monkeypatch.setattr(eh.tool_executor, "execute", lambda *_a, **_kw: {"status": "acted"})
+    monkeypatch.setattr(
+        eh.tool_executor,
+        "execute_batch",
+        lambda calls, **_kw: {calls[0]["id"]: {"status": "acted"}},
+    )
     body = _event_body()
 
     eh._emit_worker("heartbeat", body, sim_info=_Info("1"))
@@ -349,8 +353,9 @@ def test_emit_worker_posts_captured_result_if_zone_changes_during_tool_execution
     )
     monkeypatch.setattr(
         eh.tool_executor,
-        "execute",
-        lambda *_a, **_kw: state.update(generation=8) or {"status": "failed"},
+        "execute_batch",
+        lambda calls, **_kw: state.update(generation=8)
+            or {calls[0]["id"]: {"status": "failed"}},
     )
     monkeypatch.setattr(eh.game_thread, "generation", lambda: state["generation"])
     monkeypatch.setattr(
@@ -598,6 +603,7 @@ def test_finish_callback_wakes_once_after_queue_settles_idle(monkeypatch):
     assert emitted == []
     assert registered["unregistered"] == [registered["callback"]]
     dispatch_coordinator.acknowledge("00000000-0000-4000-8000-000000000042", has_menu=False)
+    dispatch_coordinator.poll_on_sim_thread(1)
 
     assert emitted == [(info, "00000000-0000-4000-8000-000000000042", "Take Shower")]
 
