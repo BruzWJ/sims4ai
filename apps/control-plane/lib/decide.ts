@@ -570,11 +570,7 @@ async function gatedDecide(
     return await authorizedDecide(event, dedupeKey, trace, deps, scope)
   } catch (error) {
     const message = brief(error)
-    try {
-      await ports.releaseLease(scope, eventId)
-    } catch {
-      // The original failure is the useful one; cleanup must not replace it.
-    }
+    await releaseLeaseBestEffort(ports, scope, eventId)
     trace.begin({ dedupeKey })
     trace.decision('error', { error: message })
     const result = errorEnvelope(200, 'DECISION_ERROR', message)
@@ -1066,31 +1062,21 @@ async function modelDecide(ctx: DecideCtx): Promise<DecideResult> {
       rejected ? 'noop' : 'error',
       responseOptions,
     )
-    let scheduledParked = false
-    if (scheduled.length > 0) {
-      const parked = await parkDispatches(
-        ctx, scheduled, snapshot, false, decision, successResult,
-      )
-      if (parked === 'no_lease') {
-        return settleNoLease(ctx, true, 'lease expired before scheduled dispatch', reply.meta.provider)
-      }
-      if (parked === 'persistence_error') {
-        return settlePersistenceError(
-          ctx, true, 'could not persist scheduled dispatches',
-        )
-      }
-      scheduledParked = true
-      await recordParkedDispatches(scheduled)
-    } else {
-      await ports.noteDecision(scope, decision, ingressSettlement(deps, successResult))
-      await ports.releaseLease(scope, eventId)
+    const persisted = await persistTerminalTurn(
+      ctx, scheduled, snapshot, decision, successResult,
+    )
+    if (persisted === 'no_lease') {
+      return settleNoLease(ctx, true, 'lease expired before scheduled dispatch', reply.meta.provider)
+    }
+    if (persisted === 'persistence_error') {
+      return settlePersistenceError(ctx, true, 'could not persist scheduled dispatches')
     }
     return respond(
       trace,
       eventId,
       rejected ? 'noop' : 'error',
       rejected ? 'rejected_action' : 'error',
-      { ...responseOptions, toolCalls: scheduledParked ? responseOptions.toolCalls : [] },
+      responseOptions,
     )
   }
   if (output.kind === 'noop') {
@@ -1117,22 +1103,14 @@ async function modelDecide(ctx: DecideCtx): Promise<DecideResult> {
       toolCalls: scheduled.map((item) => item.call),
     }
     const successResult = responseResult(eventId, 'noop', responseOptions)
-    if (scheduled.length > 0) {
-      const parked = await parkDispatches(
-        ctx, scheduled, snapshot, false, decision, successResult,
-      )
-      if (parked === 'no_lease') {
-        return settleNoLease(ctx, true, 'lease expired before scheduled dispatch', reply.meta.provider)
-      }
-      if (parked === 'persistence_error') {
-        return settlePersistenceError(
-          ctx, true, 'could not persist scheduled dispatches',
-        )
-      }
-      await recordParkedDispatches(scheduled)
-    } else {
-      await ports.noteDecision(scope, decision, ingressSettlement(deps, successResult))
-      await ports.releaseLease(scope, eventId)
+    const persisted = await persistTerminalTurn(
+      ctx, scheduled, snapshot, decision, successResult,
+    )
+    if (persisted === 'no_lease') {
+      return settleNoLease(ctx, true, 'lease expired before scheduled dispatch', reply.meta.provider)
+    }
+    if (persisted === 'persistence_error') {
+      return settlePersistenceError(ctx, true, 'could not persist scheduled dispatches')
     }
     return respond(trace, eventId, 'noop', 'noop', responseOptions)
   }
@@ -1215,94 +1193,38 @@ async function driveDecide(
     recentIds: await ports.recentActionIds(scope),
     extraBlocked: config.blockedTools,
   })
-  if (top === null) {
+  const loopGuard = top !== null
+    && await ports.consecutiveSameAction(scope, top.id) >= config.maxConsecutive
+  if (top === null || loopGuard) {
+    const wire = top === null ? 'noop' : 'loop_capped'
+    const outcome = top === null ? 'no_actions' : 'loop_guard'
+    const extras = options.extras ?? []
     const decision = turnDecision(ctx, {
-      source: 'fallback_no_actions',
+      source: top === null ? 'fallback_no_actions' : 'loop_guard',
+      ...(top === null ? {} : { actionHash: top.id, actionLabel: top.label }),
       usedLlm: options.usedLlm,
     })
-    const extras = options.extras ?? []
     const responseOptions = {
       usedLlm: options.usedLlm,
       error: causeDetail,
+      ...(top === null ? {} : { actionId: top.id, actionLabel: top.label }),
       toolCalls: extras.map((item) => item.call),
     }
-    const successResult = responseResult(eventId, 'noop', responseOptions)
-    let parked = false
-    if (extras.length > 0) {
-      const prompt = options.prompt ?? await promptState(
-        ctx,
-        event.game_time.abs_ticks,
-        ctx.sim.memoryWindowStartTicks,
-        ctx.sim.memoryCursorId,
-      )
-      const result = await parkDispatches(
-        ctx, extras, prompt, false, decision, successResult,
-      )
-      if (result === 'no_lease') {
-        return settleNoLease(ctx, options.usedLlm, 'lease expired before scheduled dispatch')
-      }
-      if (result === 'persistence_error') {
-        return settlePersistenceError(
-          ctx, options.usedLlm, `${causeDetail}; could not persist scheduled dispatches`,
-        )
-      }
-      parked = true
-      await recordParkedDispatches(extras)
+    const successResult = responseResult(eventId, wire, responseOptions)
+    const persisted = await persistTerminalTurn(
+      ctx, extras, options.prompt, decision, successResult,
+    )
+    if (persisted === 'no_lease') {
+      return settleNoLease(ctx, options.usedLlm, 'lease expired before scheduled dispatch')
     }
-    if (!parked) {
-      await ports.noteDecision(scope, decision, ingressSettlement(deps, successResult))
-      await ports.releaseLease(scope, eventId)
+    if (persisted === 'persistence_error') {
+      return settlePersistenceError(
+        ctx, options.usedLlm, `${causeDetail}; could not persist scheduled dispatches`,
+      )
     }
-    return respond(trace, eventId, 'noop', 'no_actions', {
+    return respond(trace, eventId, wire, outcome, {
       ...responseOptions,
-      toolCalls: parked ? responseOptions.toolCalls : [],
-    })
-  }
-  if (await ports.consecutiveSameAction(scope, top.id) >= config.maxConsecutive) {
-    const decision = turnDecision(ctx, {
-      source: 'loop_guard',
-      actionHash: top.id,
-      actionLabel: top.label,
-      usedLlm: options.usedLlm,
-    })
-    const extras = options.extras ?? []
-    const responseOptions = {
-      usedLlm: options.usedLlm,
-      error: causeDetail,
-      actionId: top.id,
-      actionLabel: top.label,
-      toolCalls: extras.map((item) => item.call),
-    }
-    const successResult = responseResult(eventId, 'loop_capped', responseOptions)
-    let parked = false
-    if (extras.length > 0) {
-      const prompt = options.prompt ?? await promptState(
-        ctx,
-        event.game_time.abs_ticks,
-        ctx.sim.memoryWindowStartTicks,
-        ctx.sim.memoryCursorId,
-      )
-      const result = await parkDispatches(
-        ctx, extras, prompt, false, decision, successResult,
-      )
-      if (result === 'no_lease') {
-        return settleNoLease(ctx, options.usedLlm, 'lease expired before scheduled dispatch')
-      }
-      if (result === 'persistence_error') {
-        return settlePersistenceError(
-          ctx, options.usedLlm, `${causeDetail}; could not persist scheduled dispatches`,
-        )
-      }
-      parked = true
-      await recordParkedDispatches(extras)
-    }
-    if (!parked) {
-      await ports.noteDecision(scope, decision, ingressSettlement(deps, successResult))
-      await ports.releaseLease(scope, eventId)
-    }
-    return respond(trace, eventId, 'loop_capped', 'loop_guard', {
-      ...responseOptions,
-      toolCalls: parked ? responseOptions.toolCalls : [],
+      toolCalls: persisted === 'parked' ? responseOptions.toolCalls : [],
     })
   }
 
@@ -1421,6 +1343,31 @@ async function parkDispatches(
   return parked ? 'parked' : 'persistence_error'
 }
 
+async function persistTerminalTurn(
+  ctx: DecideCtx,
+  dispatches: ScheduledDispatch[],
+  prompt: PromptState | undefined,
+  decision: DecisionRecord,
+  response: DecideResult,
+): Promise<ParkResult | 'settled'> {
+  if (dispatches.length > 0) {
+    const snapshot = prompt ?? await promptState(
+      ctx,
+      ctx.event.game_time.abs_ticks,
+      ctx.sim.memoryWindowStartTicks,
+      ctx.sim.memoryCursorId,
+    )
+    const parked = await parkDispatches(ctx, dispatches, snapshot, false, decision, response)
+    if (parked === 'parked') await recordParkedDispatches(dispatches)
+    return parked
+  }
+  await ctx.deps.ports.noteDecision(
+    ctx.scope, decision, ingressSettlement(ctx.deps, response),
+  )
+  await releaseLeaseBestEffort(ctx.deps.ports, ctx.scope, ctx.event.event_id)
+  return 'settled'
+}
+
 async function releaseUnsettledSoulWork(
   ctx: DecideCtx,
   dispatches: readonly ScheduledDispatch[],
@@ -1428,7 +1375,11 @@ async function releaseUnsettledSoulWork(
   const work = dispatches.find((dispatch) => dispatch.soulWork !== undefined)?.soulWork
   if (work === undefined || work.settled) return
   work.settled = true
-  await ctx.deps.ports.releaseScheduledWork(work.reservation)
+  try {
+    await ctx.deps.ports.releaseScheduledWork(work.reservation)
+  } catch (error) {
+    console.error('[decide] failed to release scheduled work', error)
+  }
 }
 
 async function recordParkedDispatches(dispatches: readonly ScheduledDispatch[]): Promise<void> {
@@ -1981,8 +1932,19 @@ async function settleNoLease(
     source: 'no_lease',
     usedLlm,
   }), ingressSettlement(ctx.deps, result))
-  await ctx.deps.ports.releaseLease(ctx.scope, ctx.event.event_id)
   return respond(ctx.trace, ctx.event.event_id, 'busy', 'no_lease', responseOptions)
+}
+
+async function releaseLeaseBestEffort(
+  ports: DecidePorts,
+  scope: Scope,
+  requestId: string,
+): Promise<void> {
+  try {
+    await ports.releaseLease(scope, requestId)
+  } catch (error) {
+    console.error('[decide] failed to release lease', error)
+  }
 }
 
 async function settlePersistenceError(
@@ -1990,7 +1952,7 @@ async function settlePersistenceError(
   usedLlm: boolean,
   error: string,
 ): Promise<DecideResult> {
-  await ctx.deps.ports.releaseLease(ctx.scope, ctx.event.event_id)
+  await releaseLeaseBestEffort(ctx.deps.ports, ctx.scope, ctx.event.event_id)
   ctx.trace.decision('error', { usedLlm, error })
   return errorEnvelope(200, 'INGRESS_FINALIZATION_FAILED', error, undefined, true)
 }

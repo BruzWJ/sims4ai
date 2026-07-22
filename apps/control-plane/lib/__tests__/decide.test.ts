@@ -910,7 +910,10 @@ describe('lease-loss settlement', () => {
 
 describe('one model-first loop', () => {
   it('does not spend rate capacity when the provider credential is missing', async () => {
-    const h = harness({ providerCredential: async () => null })
+    const h = harness({
+      providerCredential: async () => null,
+      releaseLease: async () => { throw new Error('lease cleanup failed') },
+    })
     const result = await decideEvent(event({ available_actions: [] }), h.deps)
 
     expect(wire(result).tool_calls).toEqual([])
@@ -921,6 +924,20 @@ describe('one model-first loop', () => {
       outcome: 'no_actions',
       error: 'fallback:model_unavailable',
     })
+  })
+
+  it('keeps a committed loop guard when lease cleanup fails', async () => {
+    const h = harness({
+      providerCredential: async () => null,
+      consecutiveSameAction: async () => 8,
+      releaseLease: async () => { throw new Error('lease cleanup failed') },
+    })
+    const result = await decideEvent(event({
+      sim_context: { age: 'Age.TEEN', is_idle: true, needs: { hunger: 5 } },
+    }), h.deps)
+
+    expect(wire(result).decision).toBe('loop_capped')
+    expect(decision(h)?.outcome).toBe('loop_guard')
   })
 
   it('asks the model for an idle heartbeat', async () => {
@@ -939,10 +956,15 @@ describe('one model-first loop', () => {
   })
 
   it('keeps a noncritical model noop instead of overwriting it with drive', async () => {
-    const h = harness({ generate: async () => reply({ text: 'I want to stay here.' }) })
+    const h = harness({
+      generate: async () => reply({ text: 'I want to stay here.' }),
+      releaseLease: async () => { throw new Error('lease cleanup failed') },
+    })
     const result = await decideEvent(event(), h.deps)
     expect(wire(result).tool_calls).toEqual([])
+    expect(wire(result).decision).toBe('noop')
     expect(decision(h)?.outcome).toBe('noop')
+    expect(h.log).toContain('releaseLease')
   })
 
   it('uses drive after a model noop only when a visible motive is critical', async () => {
@@ -1187,6 +1209,7 @@ describe('safe dispatch and durable continuation', () => {
           args: { action_id: 'teleport', reason: 'I go.' },
         }],
       }),
+      releaseLease: async () => { throw new Error('lease cleanup failed') },
     })
     const result = await decideEvent(event(), h.deps)
     expect(wire(result).tool_calls).toEqual([])
@@ -1705,11 +1728,12 @@ describe('independent scheduled memory', () => {
       .toEqual(calls.map((call) => call.id).sort())
   })
 
-  it('does not journal a scheduled game write that could not be parked', async () => {
+  it('does not journal a scheduled game write when parking and cleanup fail', async () => {
     const triggers: (string | null | undefined)[] = []
     const now = 8 * DAY
     const h = harness({
       parkTurn: async () => false,
+      releaseScheduledWork: async () => { throw new Error('scheduled cleanup failed') },
       noteDecision: async (_scope, options) => { triggers.push(options.trigger) },
       generate: async (_provider, options) => options.tools === undefined
         ? reply()
