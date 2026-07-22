@@ -237,15 +237,6 @@ export async function setSimStatus(
   return firstConfig(rows)
 }
 
-/** Configured enough to actually run: a model has been chosen. */
-export function isPlayable(c: SimConfig): boolean {
-  return Boolean(c.model)
-}
-
-export function isEnabled(c: SimConfig): boolean {
-  return c.status === ENABLED
-}
-
 /* ─── row mapping ──────────────────────────────────────────────────────────── */
 
 interface ConfigRow {

@@ -4,52 +4,27 @@ import { drizzle } from 'drizzle-orm/postgres-js'
 import postgres from 'postgres'
 import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 
+import { groupHouseholds } from '../../app/(control)/sims/sim-list'
 import {
   configureSim,
   getSim,
-  isEnabled,
-  isPlayable,
   listSims,
   registerSim,
   setSimStatus,
-  type SimConfig,
 } from '../control'
 import { testDbUrl } from './test-db'
 
 const url = testDbUrl()
-const cfg = (o: Partial<SimConfig>): SimConfig => ({
-  userId: 'owner',
-  playerId: 'p',
-  simId: 's',
-  simName: null,
-  householdId: null,
-  householdName: null,
-  status: 'unconfigured',
-  provider: null,
-  model: null,
-  maxLlmCallsPerHour: null,
-  minResponseIntervalS: null,
-  memoryFlushIntervalDays: 7,
-  soulReflectionIntervalDays: 7,
-  budgetUsd: null,
-  params: {},
-  soul: null,
-  memoryFlushPeriod: null,
-  soulReflectionPeriod: null,
-  memoryWindowStartTicks: null,
-  memoryCursorId: 0,
-  soulReflectionAtTicks: null,
-  memoryStage: null,
-  stageStartTicks: null,
-  ...o,
-})
-
-describe('control predicates', () => {
-  it('requires a model to be playable and enabled status to run', () => {
-    expect(isPlayable(cfg({}))).toBe(false)
-    expect(isPlayable(cfg({ model: 'model' }))).toBe(true)
-    expect(isEnabled(cfg({ status: 'paused' }))).toBe(false)
-    expect(isEnabled(cfg({ status: 'enabled' }))).toBe(true)
+describe('household grouping', () => {
+  it('keeps same-name household IDs separate and unnamed households last', () => {
+    const groups = groupHouseholds([
+      { playerId: 'p', householdId: 'house-a', householdName: 'Goth' },
+      { playerId: 'p', householdId: null, householdName: null },
+      { playerId: 'p', householdId: 'house-b', householdName: 'Goth' },
+    ])
+    expect(groups.map(({ name, rows }) => [name, rows.length])).toEqual([
+      ['Goth', 1], ['Goth', 1], [null, 1],
+    ])
   })
 })
 

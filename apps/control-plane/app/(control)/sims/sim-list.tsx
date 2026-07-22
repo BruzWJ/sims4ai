@@ -61,6 +61,7 @@ export interface SimRow {
   playerId: string
   simId: string
   simName: string | null
+  householdId: string | null
   householdName: string | null
   status: SimStatus
   provider: string | null
@@ -79,10 +80,24 @@ export interface SimRow {
 
 const rowKey = (s: SimRow) => `${s.playerId} ${s.simId}`
 
-/** Mirrors `isPlayable()` in lib/control.ts and the `model IS NOT NULL` guard in `setSimStatus`.
- *  Not imported, because that helper takes a full `SimConfig` and this row is intentionally not
- *  one. If the server-side rule ever changes, this must change with it. */
-const isPlayable = (s: SimRow) => Boolean(s.model)
+export function groupHouseholds<
+  T extends Pick<SimRow, 'playerId' | 'householdId' | 'householdName'>,
+>(sims: T[]) {
+  const by = new Map<string, T[]>()
+  for (const sim of sims) {
+    const key = `${sim.playerId}\u001F${sim.householdId === null ? 'unknown' : `id:${sim.householdId}`}`
+    const rows = by.get(key)
+    if (rows) rows.push(sim)
+    else by.set(key, [sim])
+  }
+  return [...by].map(([key, rows]) => ({
+    key,
+    name: rows.find((sim) => sim.householdName !== null)?.householdName ?? null,
+    rows,
+  })).sort((a, b) => (
+    a.name === null ? 1 : b.name === null ? -1 : a.name.localeCompare(b.name) || a.key.localeCompare(b.key)
+  ))
+}
 
 export function SimList({ sims }: { sims: SimRow[] }) {
   const router = useRouter()
@@ -116,18 +131,7 @@ export function SimList({ sims }: { sims: SimRow[] }) {
    * Sims whose household the game cannot name collect under one trailing group rather than
    * vanishing.
    */
-  const households = React.useMemo(() => {
-    const by = new Map<string, SimRow[]>()
-    for (const s of sims) {
-      const key = s.householdName ?? ''
-      const list = by.get(key)
-      if (list) list.push(s)
-      else by.set(key, [s])
-    }
-    return [...by.entries()]
-      .sort(([a], [b]) => (a === '' ? 1 : b === '' ? -1 : a.localeCompare(b)))
-      .map(([name, rows]) => ({ name: name === '' ? null : name, rows }))
-  }, [sims])
+  const households = React.useMemo(() => groupHouseholds(sims), [sims])
 
   if (sims.length === 0) return <EmptyState />
 
@@ -135,7 +139,7 @@ export function SimList({ sims }: { sims: SimRow[] }) {
     <>
       <div className="flex flex-col gap-6">
       {households.map((household) => (
-      <div key={household.name ?? '__none'} className="flex flex-col gap-2">
+      <div key={household.key} className="flex flex-col gap-2">
         {households.length > 1 && (
           <div className="flex items-baseline gap-2 px-1">
             <h2 className="text-sm font-medium">
@@ -305,7 +309,7 @@ function RowActions({
 }) {
   const router = useRouter()
   const running = sim.status === 'enabled'
-  const playable = isPlayable(sim)
+  const playable = Boolean(sim.model)
 
   async function control(action: 'start' | 'stop') {
     onBusy(rowKey(sim))

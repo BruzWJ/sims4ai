@@ -40,6 +40,7 @@ export default async function SimsPage() {
     playerId: s.playerId,
     simId: s.simId,
     simName: s.simName,
+    householdId: s.householdId,
     householdName: s.householdName,
     status: s.status,
     provider: s.provider,
