@@ -44,7 +44,6 @@ export const ingressReceipt = sim.table('ingress_receipt', {
   requestId: text('request_id').notNull(),
   requestHash: text('request_hash').notNull(),
   claimToken: uuid('claim_token'),
-  receivedAt: doublePrecision('received_at').notNull(),
   claimedAt: doublePrecision('claimed_at').notNull(),
   responseJson: text('response_json'),
   httpStatus: integer('http_status'),
@@ -54,6 +53,9 @@ export const ingressReceipt = sim.table('ingress_receipt', {
   pk: primaryKey({
     columns: [t.kind, t.userId, t.playerId, t.simId, t.requestId],
   }),
+  completedIdx: index('ingress_receipt_completed_idx')
+    .on(t.completedAt)
+    .where(sql`${t.completedAt} IS NOT NULL`),
   responseShapeCheck: check('ingress_receipt_response_shape_check', sql`
     (${t.responseJson} IS NULL AND ${t.httpStatus} IS NULL AND ${t.completedAt} IS NULL)
     OR (${t.responseJson} IS NOT NULL AND ${t.httpStatus} IS NOT NULL
@@ -177,8 +179,6 @@ export const pending = sim.table('pending', {
   version: integer('version').notNull().default(0),
   claimToken: uuid('claim_token'),
   claimedAt: doublePrecision('claimed_at'),
-  parkedAt: doublePrecision('parked_at').notNull(),
-  completedAt: doublePrecision('completed_at'),
 })
 
 /* ─── auth.* — tenancy ─────────────────────────────────────────────────────────

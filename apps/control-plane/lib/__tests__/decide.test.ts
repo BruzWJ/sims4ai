@@ -21,6 +21,7 @@ import {
   type EventResponseBody,
 } from '../decide'
 import { LlmCapacityExhaustedError, type CallMeta, type GenerateResult } from '../llm'
+import { BufferedRecorder } from '../recording/buffered'
 import type { DecisionRecord, LlmCallRecord, ResearchRecord } from '../recording/models'
 import type { RecordSink } from '../recording/sink'
 import { QueueRecorder, type Recorder } from '../recording/writer'
@@ -898,12 +899,16 @@ describe('lease-loss settlement', () => {
         }],
       }),
     })
+    const buffered = new BufferedRecorder(failed.recorder)
+    failed.deps.recorder = buffered
     const failedResult = await decideEvent(event(), failed.deps)
     expect(failedResult.body).toMatchObject({
       error: { code: 'INGRESS_FINALIZATION_FAILED', retryable: true },
     })
     expect(failed.operational()).toEqual([])
-    expect(decisions(failed).filter((record) => record.outcome === 'error')).toHaveLength(1)
+    expect(failed.recorder.records).toEqual([
+      expect.objectContaining({ kind: 'llm_call', costUsd: '0.00002' }),
+    ])
     expect(failed.log).toContain('parkTurn')
   })
 })
@@ -1084,7 +1089,6 @@ describe('one model-first loop', () => {
         requestId: '00000000-0000-4000-8000-000000000401',
         requestHash: 'a'.repeat(64),
         token: '01900000-0000-7000-8000-000000000301',
-        receivedAt: 1_700_000_000,
       }
       h.deps.ingress = ingress
 

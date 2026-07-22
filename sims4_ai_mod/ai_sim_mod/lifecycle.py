@@ -253,21 +253,15 @@ def _on_zone_ready():
 
     event_hooks.set_suppressed(False)
     _sync_household(
-        wake_initial=True, zone_generation=zone_generation,
-    )  # register the roster and give each idle driven Sim one canonical wake
+        zone_generation=zone_generation,
+    )  # apply the roster, then give each idle driven Sim one canonical wake
     return True
 
 
-def _sync_household(wake_initial=False, zone_generation=None):
-    """Tell the server who lives here, so a human can enable them in the control plane.
+def _sync_household(zone_generation=None):
+    """Refresh the roster off-thread, then apply it on the originating game generation.
 
-    Zone load is the right moment: the household is fully loaded, and it is the only point that
-    reliably follows moving in, ageing up, a birth, or a Sim joining the family. Registration is an
-    idempotent upsert, so re-syncing on every load costs one indexed write per Sim and keeps a
-    roster that drifted back in step.
-
-    Runs on a background thread — it makes a network call, and the zone-spin-up path is the game's,
-    not ours. A server that is down must delay the roster, never the load screen.
+    Network failure delays reconciliation, never the game thread.
     """
     current_generation = game_thread.generation()
     if zone_generation is None:
@@ -280,9 +274,6 @@ def _sync_household(wake_initial=False, zone_generation=None):
         player = player_id.get_player_id()
     except Exception as e:
         _log.warning("[Sims4AI] household read failed: %s", e)
-        driven.clear()
-        return
-    if roster is None:
         driven.clear()
         return
     if not roster:
@@ -299,10 +290,9 @@ def _sync_household(wake_initial=False, zone_generation=None):
             })
             def _apply_response():
                 driven.replace_from_household_response(response)
-                # The loop has exactly three sources. Initial roster liveness uses the same
-                # ordinary heartbeat as its periodic backstop, preserving the busy and tempo gates.
-                if wake_initial:
-                    event_hooks.emit_all("heartbeat")
+                # Roster liveness uses the same ordinary heartbeat as its periodic backstop,
+                # preserving the busy and tempo gates after the enabled projection is current.
+                event_hooks.emit_all("heartbeat")
 
             # The worker never calls game-facing enumeration or event emission. It hands the
             # response back to the exact zone generation which initiated it.

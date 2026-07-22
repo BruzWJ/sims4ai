@@ -1,5 +1,5 @@
 {
-  "id": "06f8d18d-1931-4320-a319-8bc1440f014a",
+  "id": "6ab3d330-32c7-4936-9687-f6a26770d07e",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -738,12 +738,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "received_at": {
-          "name": "received_at",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": true
-        },
         "claimed_at": {
           "name": "claimed_at",
           "type": "double precision",
@@ -775,7 +769,24 @@
           "notNull": false
         }
       },
-      "indexes": {},
+      "indexes": {
+        "ingress_receipt_completed_idx": {
+          "name": "ingress_receipt_completed_idx",
+          "columns": [
+            {
+              "expression": "completed_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"sim\".\"ingress_receipt\".\"completed_at\" IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {},
       "compositePrimaryKeys": {
         "ingress_receipt_kind_user_id_player_id_sim_id_request_id_pk": {
@@ -1580,18 +1591,6 @@
         },
         "claimed_at": {
           "name": "claimed_at",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "parked_at": {
-          "name": "parked_at",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "completed_at": {
-          "name": "completed_at",
           "type": "double precision",
           "primaryKey": false,
           "notNull": false

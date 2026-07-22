@@ -242,7 +242,6 @@ export const agentStateSchema = z.object({
 export type AgentState = z.infer<typeof agentStateSchema>
 export type NewAgentState = z.input<typeof agentStateSchema>
 export const MAX_TOOL_HOPS = 4
-const PENDING_TTL_SECONDS = 3600
 const PENDING_CLAIM_TTL_SECONDS = 600
 
 /** Validate each result against the exact tool that owns its dispatch id. */
@@ -293,7 +292,8 @@ export interface PendingClaim {
 
 export type PendingClaimResult =
   | { kind: 'claimed'; claim: PendingClaim; results: CurrentToolResults }
-  | { kind: 'replay'; outcome: ResumeOutcome }
+  | { kind: 'replay'; outcome: ResumeOutcome; scope: Scope }
+  | { kind: 'forbidden' }
   | { kind: 'busy' }
   | { kind: 'absent' }
   | { kind: 'incomplete'; expected: string[]; received: string[] }
@@ -301,6 +301,7 @@ export type PendingClaimResult =
 
 export type ResumeTurnResult =
   | { kind: 'settled' | 'replay'; outcome: ResumeOutcome }
+  | { kind: 'forbidden' }
   | { kind: 'busy' }
   | { kind: 'absent' }
   | { kind: 'incomplete'; expected: string[]; received: string[] }
@@ -329,18 +330,17 @@ export async function parkTurn(
         throw new Error('soul work settlement was not acknowledged')
       }
       const rows = await tx.execute(sql`
-        INSERT INTO sim.pending (request_id, user_id, player_id, sim_id, state_json, parked_at)
+        INSERT INTO sim.pending (request_id, user_id, player_id, sim_id, state_json)
         VALUES (${parsed.requestId}, ${parsed.userId}, ${parsed.scope.playerId}, ${parsed.scope.simId},
-                ${JSON.stringify(parsed)}, ${nowSeconds()})
+                ${JSON.stringify(parsed)})
         ON CONFLICT (request_id) DO UPDATE SET
           state_json = EXCLUDED.state_json,
-          parked_at = EXCLUDED.parked_at,
           version = sim.pending.version + 1
         WHERE sim.pending.user_id = EXCLUDED.user_id
           AND sim.pending.player_id = EXCLUDED.player_id
           AND sim.pending.sim_id = EXCLUDED.sim_id
           AND sim.pending.claim_token IS NULL
-          AND sim.pending.completed_at IS NULL
+          AND sim.pending.state_json IS NOT NULL
         RETURNING 1`)
       if (rows.length === 0) return false
       for (const decision of decisions) {
@@ -372,23 +372,7 @@ export async function parkTurn(
     return false
   }
 
-  // Collection is maintenance, not part of the durability transaction for this dispatch.
-  try {
-    const cutoff = nowSeconds() - PENDING_TTL_SECONDS
-    await db.execute(sql`
-      DELETE FROM sim.pending
-      WHERE completed_at IS NULL AND parked_at < ${cutoff}
-        AND (claim_token IS NULL OR claimed_at < ${nowSeconds() - PENDING_CLAIM_TTL_SECONDS})`)
-  } catch (error) {
-    console.warn('[agent] failed to collect expired turns', error)
-  }
   return true
-}
-
-export async function parkedOwner(db: Db, requestId: string): Promise<string | null> {
-  const rows = await db.execute(sql`
-    SELECT user_id FROM sim.pending WHERE request_id = ${requestId} LIMIT 1`)
-  return (rows[0] as { user_id?: string } | undefined)?.user_id ?? null
 }
 
 /**
@@ -411,15 +395,21 @@ export async function claimParkedTurn(
   }
 
   const rows = await db.execute(sql`
-    SELECT state_json, receipts_json, version
+    SELECT user_id, player_id, sim_id, state_json, receipts_json, version
     FROM sim.pending
-    WHERE request_id = ${requestId} AND user_id = ${userId}
-    LIMIT 1`) as { state_json: string | null; receipts_json: string; version: number }[]
+    WHERE request_id = ${requestId}
+    LIMIT 1`) as {
+      user_id: string; player_id: string; sim_id: string; state_json: string | null
+      receipts_json: string; version: number
+    }[]
   const row = rows[0]
   if (row === undefined) return { kind: 'absent' }
+  if (row.user_id !== userId) return { kind: 'forbidden' }
 
   const replay = receiptFor(row.receipts_json, resultKey)
-  if (replay !== null) return { kind: 'replay', outcome: replay }
+  if (replay !== null) {
+    return { kind: 'replay', outcome: replay, scope: [row.player_id, row.sim_id] }
+  }
 
   const state = parseAgentState(row.state_json)
   if (state === null) return { kind: 'absent' }
@@ -451,13 +441,15 @@ export async function claimParkedTurn(
     RETURNING 1`)
   if (claimed.length === 0) {
     const latest = await db.execute(sql`
-      SELECT receipts_json FROM sim.pending
+      SELECT player_id, sim_id, receipts_json FROM sim.pending
       WHERE request_id = ${requestId} AND user_id = ${userId}
-      LIMIT 1`) as { receipts_json: string }[]
-    const racedReplay = receiptFor(latest[0]?.receipts_json, resultKey)
+      LIMIT 1`) as { player_id: string; sim_id: string; receipts_json: string }[]
+    const latestRow = latest[0]
+    if (latestRow === undefined) return { kind: 'busy' }
+    const racedReplay = receiptFor(latestRow.receipts_json, resultKey)
     return racedReplay === null
       ? { kind: 'busy' }
-      : { kind: 'replay', outcome: racedReplay }
+      : { kind: 'replay', outcome: racedReplay, scope: [latestRow.player_id, latestRow.sim_id] }
   }
   return {
     kind: 'claimed',
@@ -513,9 +505,7 @@ export async function settleParkedTurn(
         )::text,
         version = version + 1,
         claim_token = NULL,
-        claimed_at = NULL,
-        parked_at = ${now},
-        completed_at = ${parsedNext === null ? now : null}
+        claimed_at = NULL
       WHERE request_id = ${claim.requestId}
         AND user_id = ${claim.userId}
         AND player_id = ${claim.state.scope.playerId}
@@ -720,7 +710,12 @@ export async function resumeTurn(
 ): Promise<ResumeTurnResult> {
   if (!requestId) return { kind: 'absent' }
   const claimed = await deps.ports.claimParked(requestId, deps.tenant.userId, results)
-  if (claimed.kind === 'replay') return { kind: 'replay', outcome: claimed.outcome }
+  if (claimed.kind === 'replay') {
+    if (claimed.outcome.toolCalls.length === 0) {
+      await release(deps, claimed.scope, requestId)
+    }
+    return { kind: 'replay', outcome: claimed.outcome }
+  }
   if (claimed.kind !== 'claimed') return claimed
 
   const { claim, results: validatedResults } = claimed
@@ -741,7 +736,6 @@ export async function resumeTurn(
     )
   } catch (error) {
     console.error('[agent] resume failed', error)
-    buffered.clear()
     await releasePendingClaim(deps, claim)
     throw error
   }
@@ -772,7 +766,10 @@ export async function resumeTurn(
     } catch (error) {
       settlementError ??= error
     }
-    if (replay !== null) return { kind: 'replay', outcome: replay }
+    if (replay !== null) {
+      if (replay.toolCalls.length === 0) await release(deps, scope, requestId)
+      return { kind: 'replay', outcome: replay }
+    }
     await releasePendingClaim(deps, claim)
     throw settlementError instanceof Error
       ? settlementError

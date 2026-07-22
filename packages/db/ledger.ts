@@ -33,10 +33,9 @@ export interface IngressClaim {
   requestId: string
   requestHash: string
   token: string
-  receivedAt: number
 }
 
-export type IngressRequestIdentity = Omit<IngressClaim, 'token' | 'receivedAt'>
+export type IngressRequestIdentity = Omit<IngressClaim, 'token'>
 
 export interface IngressResponse {
   responseText: string
@@ -55,6 +54,7 @@ export type IngressClaimResult =
   | { kind: 'busy' | 'conflict' }
 
 export type SqlExecutor = Pick<Db, 'execute'>
+const INGRESS_RECEIPT_RETENTION_SECONDS = 900
 
 /** Claim one immutable ingress body, or replay its exact committed response. */
 export async function claimIngress(
@@ -64,10 +64,10 @@ export async function claimIngress(
 ): Promise<IngressClaimResult> {
   const key = `ingress:${identity.kind}:${identity.userId}:${identity.playerId}:${identity.simId}:${identity.requestId}`
   const now = nowSeconds()
-  return db.transaction(async (tx) => {
+  const result: IngressClaimResult = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`)
     const rows = await tx.execute(sql`
-      SELECT request_hash, claim_token, received_at, claimed_at,
+      SELECT request_hash, claim_token, claimed_at,
              response_json, http_status, provider
       FROM sim.ingress_receipt
       WHERE kind = ${identity.kind} AND user_id = ${identity.userId}
@@ -76,7 +76,6 @@ export async function claimIngress(
       FOR UPDATE`) as {
       request_hash: string
       claim_token: string | null
-      received_at: number | string
       claimed_at: number | string
       response_json: string | null
       http_status: number | null
@@ -108,18 +107,27 @@ export async function claimIngress(
           AND request_id = ${identity.requestId}`)
       return {
         kind: 'claimed' as const,
-        claim: { ...identity, token, receivedAt: Number(row.received_at) },
+        claim: { ...identity, token },
       }
     }
     const token = randomUUID()
     await tx.execute(sql`
       INSERT INTO sim.ingress_receipt
         (kind, user_id, player_id, sim_id, request_id, request_hash,
-         claim_token, received_at, claimed_at)
+         claim_token, claimed_at)
       VALUES (${identity.kind}, ${identity.userId}, ${identity.playerId}, ${identity.simId},
-              ${identity.requestId}, ${identity.requestHash}, ${token}::uuid, ${now}, ${now})`)
-    return { kind: 'claimed' as const, claim: { ...identity, token, receivedAt: now } }
+              ${identity.requestId}, ${identity.requestHash}, ${token}::uuid, ${now})`)
+    return { kind: 'claimed' as const, claim: { ...identity, token } }
   })
+  try {
+    await db.execute(sql`
+      DELETE FROM sim.ingress_receipt
+      WHERE completed_at IS NOT NULL
+        AND completed_at < ${now - INGRESS_RECEIPT_RETENTION_SECONDS}`)
+  } catch (error) {
+    console.warn('[ledger] failed to collect expired ingress receipts', error)
+  }
+  return result
 }
 
 /** Complete a claimed receipt. Existing byte-identical completion is an idempotent success. */

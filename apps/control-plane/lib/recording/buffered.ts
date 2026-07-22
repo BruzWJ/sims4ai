@@ -1,7 +1,7 @@
 import type { ResearchRecord } from './models'
 import type { Recorder, WriterStats } from './writer'
 
-/** Hold research facts until their synchronous operational settlement commits. */
+/** Hold settlement-dependent research facts until their synchronous operational commit. */
 export class BufferedRecorder implements Recorder {
   readonly enabled: boolean
   private readonly records: ResearchRecord[] = []
@@ -12,9 +12,13 @@ export class BufferedRecorder implements Recorder {
 
   emit(record: ResearchRecord): void {
     try {
-      if (this.enabled) this.records.push(record)
+      if (!this.enabled) return
+      // A provider response is already billable. It must survive a later operational failure so
+      // lifetime spend still includes every call that actually answered.
+      if (record.kind === 'llm_call') this.target.emit(record)
+      else this.records.push(record)
     } catch {
-      // Recording remains non-raising even if an injected array implementation is hostile.
+      // Recording remains non-raising even if the target is hostile.
     }
   }
 
@@ -27,10 +31,6 @@ export class BufferedRecorder implements Recorder {
         // Operational settlement already committed; telemetry cannot turn it into an HTTP error.
       }
     }
-  }
-
-  clear(): void {
-    this.records.length = 0
   }
 
   stats(): WriterStats { return this.target.stats() }

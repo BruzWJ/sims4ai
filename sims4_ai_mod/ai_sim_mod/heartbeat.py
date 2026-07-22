@@ -8,7 +8,7 @@
 import logging
 import threading
 
-from . import event_hooks, game_thread
+from . import game_thread
 
 _log = logging.getLogger("sims4ai.heartbeat")
 
@@ -88,7 +88,6 @@ def _tick(_handle=None, zone_generation=None):
     try:
         from . import lifecycle
         lifecycle._sync_household(zone_generation=zone_generation)
-        event_hooks.emit_all("heartbeat")
         return True
     except Exception as e:
         _remember_error(e)

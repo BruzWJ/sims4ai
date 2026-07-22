@@ -94,7 +94,6 @@ CREATE TABLE "sim"."ingress_receipt" (
 	"request_id" text NOT NULL,
 	"request_hash" text NOT NULL,
 	"claim_token" uuid,
-	"received_at" double precision NOT NULL,
 	"claimed_at" double precision NOT NULL,
 	"response_json" text,
 	"http_status" integer,
@@ -203,9 +202,7 @@ CREATE TABLE "sim"."pending" (
 	"receipts_json" text DEFAULT '{}' NOT NULL,
 	"version" integer DEFAULT 0 NOT NULL,
 	"claim_token" uuid,
-	"claimed_at" double precision,
-	"parked_at" double precision NOT NULL,
-	"completed_at" double precision
+	"claimed_at" double precision
 );
 --> statement-breakpoint
 CREATE TABLE "sim"."player_owner" (
@@ -536,6 +533,7 @@ CREATE UNIQUE INDEX "decision_log_idempotency_uq" ON "sim"."decision_log" USING 
 CREATE INDEX "game_event_sim_ts_idx" ON "research"."game_event" USING btree ("sim_uid","ts" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "game_event_run_idx" ON "research"."game_event" USING btree ("run_id","ts" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "game_event_type_idx" ON "research"."game_event" USING btree ("type","ts" DESC NULLS LAST);--> statement-breakpoint
+CREATE INDEX "ingress_receipt_completed_idx" ON "sim"."ingress_receipt" USING btree ("completed_at") WHERE "sim"."ingress_receipt"."completed_at" IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "llm_call_sim_ts_idx" ON "research"."llm_call" USING btree ("sim_uid","ts" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "llm_call_run_idx" ON "research"."llm_call" USING btree ("run_id","ts" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "llm_call_model_idx" ON "research"."llm_call" USING btree ("model","ts" DESC NULLS LAST);--> statement-breakpoint

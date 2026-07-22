@@ -24,7 +24,7 @@
 import { db } from '../../../../../../../packages/db/index'
 import { z } from 'zod'
 
-import { defaultResumePorts, parkedOwner, resumeTurn } from '../../../../../lib/agent'
+import { defaultResumePorts, resumeTurn } from '../../../../../lib/agent'
 import { resolveTenant } from '../../../../../lib/auth'
 import { wireUuidSchema } from '../../../../../lib/decide'
 import { createRequestDeadline } from '../../../../../lib/request-deadline'
@@ -92,16 +92,6 @@ export async function POST(req: Request): Promise<Response> {
   }
   const { request_id: requestId, results } = parsed.data
 
-  let owner: string | null
-  try {
-    owner = await parkedOwner(db, requestId)
-  } catch (error) {
-    return technicalError(requestId, error)
-  }
-  if (owner !== null && owner !== tenant.userId) {
-    return json({ error: { code: 'NOT_YOUR_SIM', message: 'this dispatch belongs to another account' } }, 403)
-  }
-
   // Resume the parked turn: apply the results, let the model react to what actually happened, and
   // either chain another action or narrate. Handles its own lease — RENEWED while the loop
   // continues, RELEASED when the turn ends — because only it knows which of those happened.
@@ -137,6 +127,11 @@ export async function POST(req: Request): Promise<Response> {
       false,
       { dispatch_id: result.dispatchId, tool_name: result.toolName },
     )
+  }
+  if (result.kind === 'forbidden') {
+    return json({
+      error: { code: 'NOT_YOUR_SIM', message: 'this dispatch belongs to another account' },
+    }, 403)
   }
   if (result.kind === 'absent') {
     return resultError(requestId, 'RESULT_ABSENT', 'no parked turn exists for this request', false)

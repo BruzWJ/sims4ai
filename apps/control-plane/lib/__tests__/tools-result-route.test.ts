@@ -2,14 +2,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   resolveTenant: vi.fn(),
-  parkedOwner: vi.fn(),
   resumeTurn: vi.fn(),
   defaultResumePorts: vi.fn(),
 }))
 
 vi.mock('../auth', () => ({ resolveTenant: mocks.resolveTenant }))
 vi.mock('../agent', () => ({
-  parkedOwner: mocks.parkedOwner,
   resumeTurn: mocks.resumeTurn,
   defaultResumePorts: mocks.defaultResumePorts,
 }))
@@ -34,7 +32,6 @@ const request = (body: unknown = validBody) => new Request('http://localhost/api
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.resolveTenant.mockResolvedValue({ userId: 'user-1' })
-  mocks.parkedOwner.mockResolvedValue('user-1')
   mocks.defaultResumePorts.mockReturnValue({})
   mocks.resumeTurn.mockResolvedValue({
     kind: 'settled',
@@ -95,7 +92,6 @@ describe('POST /v1/tools/result crash contract', () => {
     expect(await response.json()).toEqual({
       error: { code: 'INVALID_REQUEST', message: 'invalid tool result envelope' },
     })
-    expect(mocks.parkedOwner).not.toHaveBeenCalled()
     expect(mocks.resumeTurn).not.toHaveBeenCalled()
   })
 
@@ -163,21 +159,6 @@ describe('POST /v1/tools/result crash contract', () => {
     })
   })
 
-  it('returns a non-ACK HTTP-200 error envelope when owner lookup crashes', async () => {
-    mocks.parkedOwner.mockRejectedValue(new Error('owner lookup failed'))
-    const response = await POST(request())
-    expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({
-      error: {
-        code: 'RESULT_PROCESSING_ERROR',
-        message: 'owner lookup failed',
-        request_id: '00000000-0000-4000-8000-000000000403',
-        retryable: true,
-      },
-    })
-    expect(mocks.resumeTurn).not.toHaveBeenCalled()
-  })
-
   it('returns a non-ACK HTTP-200 error envelope when claim or settlement crashes', async () => {
     mocks.resumeTurn.mockRejectedValue(new Error('settlement unconfirmed'))
     const response = await POST(request())
@@ -191,9 +172,11 @@ describe('POST /v1/tools/result crash contract', () => {
   })
 
   it('keeps foreign ownership as an unchanged 403', async () => {
-    mocks.parkedOwner.mockResolvedValue('other-user')
+    mocks.resumeTurn.mockResolvedValue({ kind: 'forbidden' })
     const response = await POST(request())
     expect(response.status).toBe(403)
-    expect(mocks.resumeTurn).not.toHaveBeenCalled()
+    expect(await response.json()).toEqual({
+      error: { code: 'NOT_YOUR_SIM', message: 'this dispatch belongs to another account' },
+    })
   })
 })

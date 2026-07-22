@@ -138,7 +138,7 @@ export async function POST(req: Request): Promise<Response> {
       ingress: ingress.claim,
     })
   } catch (error) {
-    return failIngress(db, ingress.claim, recorder, error)
+    return failIngress(db, ingress.claim, error)
   }
 
   return finishIngress(db, ingress.claim, result, recorder)

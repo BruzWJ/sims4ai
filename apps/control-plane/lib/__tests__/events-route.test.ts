@@ -39,7 +39,7 @@ beforeEach(() => {
     kind: 'claimed',
     claim: {
       kind: 'event', userId: 'user-1', playerId: 'player-00000000000000000000000000000001', simId: '1',
-      requestId: '00000000-0000-4000-8000-000000000401', requestHash: 'hash', token: 'token', receivedAt: 1,
+      requestId: '00000000-0000-4000-8000-000000000401', requestHash: 'hash', token: 'token',
     },
   })
   mocks.finishIngress.mockImplementation(async (_db, _claim, result) =>

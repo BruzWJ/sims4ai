@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import postgres from 'postgres'
-import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   claim,
@@ -40,6 +40,12 @@ describe('durable ingress receipts (postgres)', () => {
     requestId,
     requestHash,
   })
+  const owned = async (request: IngressRequestIdentity, ttl?: number) => {
+    const result = await claimIngress(db, request, ttl)
+    expect(result.kind).toBe('claimed')
+    if (result.kind !== 'claimed') throw new Error('expected ingress claim')
+    return result
+  }
 
   afterEach(async () => {
     await db.execute(sql`DELETE FROM sim.ingress_receipt WHERE user_id = ${userId}`)
@@ -51,12 +57,10 @@ describe('durable ingress receipts (postgres)', () => {
     await client.end()
   })
 
-  it('replays the exact committed event and chat response after a lost response', async () => {
-    for (const kind of ['event', 'chat'] as const) {
-      const request = identity(kind)
-      const first = await claimIngress(db, request)
-      expect(first.kind).toBe('claimed')
-      if (first.kind !== 'claimed') continue
+  it('replays recent responses and collects only completions beyond the retry horizon', async () => {
+    const requests = [identity('event'), identity('chat')]
+    for (const request of requests) {
+      const first = await owned(request)
 
       const response = {
         responseText: `{"request_id":"${request.requestId}","decision":"act", "tool_calls":[]}`,
@@ -67,6 +71,28 @@ describe('durable ingress receipts (postgres)', () => {
 
       await expect(claimIngress(db, request)).resolves.toEqual({ kind: 'replay', response })
     }
+    const incomplete = identity('event')
+    expect((await claimIngress(db, incomplete)).kind).toBe('claimed')
+    const now = Date.now() / 1000
+    await db.execute(sql`
+      UPDATE sim.ingress_receipt
+      SET completed_at = CASE request_id
+        WHEN ${requests[0]!.requestId} THEN ${now - 273}::double precision
+        ELSE ${now - 3600}::double precision
+      END
+      WHERE user_id = ${userId}
+        AND request_id IN (${requests[0]!.requestId}, ${requests[1]!.requestId})`)
+
+    await claimIngress(db, identity('event'))
+
+    const rows = await db.execute(sql`
+      SELECT request_id FROM sim.ingress_receipt
+      WHERE user_id = ${userId}
+        AND request_id IN (${requests[0]!.requestId}, ${requests[1]!.requestId},
+                           ${incomplete.requestId})`) as { request_id: string }[]
+    expect(rows.map((row) => row.request_id).sort()).toEqual([
+      incomplete.requestId, requests[0]!.requestId,
+    ].sort())
   })
 
   it('serializes concurrent identical requests as one owner and one retryable busy result', async () => {
@@ -78,6 +104,15 @@ describe('durable ingress receipts (postgres)', () => {
 
     expect(outcomes.filter((outcome) => outcome.kind === 'claimed')).toHaveLength(1)
     expect(outcomes.filter((outcome) => outcome.kind === 'busy')).toHaveLength(1)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const cleanupFailureDb = {
+      transaction: db.transaction.bind(db),
+      execute: vi.fn().mockRejectedValue(new Error('cleanup failed')),
+    } as unknown as Db
+    await expect(claimIngress(cleanupFailureDb, identity('chat')))
+      .resolves.toMatchObject({ kind: 'claimed' })
+    expect(warn).toHaveBeenCalledOnce()
+    warn.mockRestore()
   })
 
   it('rejects changed bytes under the same request identity', async () => {
@@ -89,31 +124,21 @@ describe('durable ingress receipts (postgres)', () => {
     await expect(claimIngress(db, changed)).resolves.toEqual({ kind: 'conflict' })
   })
 
-  it('reclaims a released or stale worker without changing the persisted receive time', async () => {
+  it('reclaims a released or stale worker with a new token', async () => {
     const request = identity('event')
-    const first = await claimIngress(db, request)
-    expect(first.kind).toBe('claimed')
-    if (first.kind !== 'claimed') return
+    const first = await owned(request)
 
     await releaseIngressClaim(db, first.claim)
-    const released = await claimIngress(db, request)
-    expect(released.kind).toBe('claimed')
-    if (released.kind !== 'claimed') return
-    expect(released.claim.receivedAt).toBe(first.claim.receivedAt)
+    const released = await owned(request)
     expect(released.claim.token).not.toBe(first.claim.token)
 
-    const stale = await claimIngress(db, request, 0)
-    expect(stale.kind).toBe('claimed')
-    if (stale.kind !== 'claimed') return
-    expect(stale.claim.receivedAt).toBe(first.claim.receivedAt)
+    const stale = await owned(request, 0)
     expect(stale.claim.token).not.toBe(released.claim.token)
   })
 
   it('atomically commits one operational journal row with its exact response receipt', async () => {
     const request = identity('event')
-    const claimed = await claimIngress(db, request)
-    expect(claimed.kind).toBe('claimed')
-    if (claimed.kind !== 'claimed') return
+    const claimed = await owned(request)
     const response = {
       responseText: `{"request_id":"${request.requestId}","decision":"act"}`,
       status: 200,

@@ -70,7 +70,6 @@ export async function finishIngress(
 ): Promise<Response> {
   const retryable = 'error' in result.body && result.body.error.retryable === true
   if (retryable) {
-    recorder.clear()
     await releaseIngressClaim(db, claim)
     return responseFromIngress({
       responseText: JSON.stringify(result.body),
@@ -88,7 +87,6 @@ export async function finishIngress(
       throw new Error('ingress response settlement was not acknowledged')
     }
   } catch (error) {
-    recorder.clear()
     try {
       await releaseIngressClaim(db, claim)
     } catch {
@@ -103,10 +101,8 @@ export async function finishIngress(
 export async function failIngress(
   db: Db,
   claim: IngressClaim,
-  recorder: BufferedRecorder,
   error: unknown,
 ): Promise<Response> {
-  recorder.clear()
   try {
     await releaseIngressClaim(db, claim)
   } catch {

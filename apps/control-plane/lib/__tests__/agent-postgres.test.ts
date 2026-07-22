@@ -84,6 +84,12 @@ describeDb('durable pending turns (postgres)', () => {
   const actedResult = (toolId = '00000000-0000-4000-8000-000000000001') => ({
     [toolId]: { status: 'acted', action_id: 'eat', label: 'Eat Leftovers' },
   })
+  const ownResult = async (current: AgentState, result: Record<string, unknown>) => {
+    const claimed = await claimParkedTurn(db, current.requestId, current.userId, result)
+    expect(claimed.kind).toBe('claimed')
+    if (claimed.kind !== 'claimed') throw new Error('expected pending result claim')
+    return claimed
+  }
 
   const outcomeFor = (
     claim: Extract<Awaited<ReturnType<typeof claimParkedTurn>>, { kind: 'claimed' }>['claim'],
@@ -244,13 +250,10 @@ describeDb('durable pending turns (postgres)', () => {
     }
     if (rewindBeforeResult) await rewind()
     const result = { [dispatchId]: { status: 'acted', aspiration: 'creative' } }
-    const claimed = await claimParkedTurn(db, requestId, current.userId, result)
-    expect(claimed.kind).toBe('claimed')
-    if (claimed.kind === 'claimed') {
-      expect(await settleParkedTurn(
-        db, claimed.claim, null, outcomeFor(claimed.claim), null, soul.workId,
-      )).toBe(true)
-    }
+    const claimed = await ownResult(current, result)
+    expect(await settleParkedTurn(
+      db, claimed.claim, null, outcomeFor(claimed.claim), null, soul.workId,
+    )).toBe(true)
     if (!rewindBeforeResult) await rewind()
     const marked = await db.execute(sql`
       SELECT work.state, work.aspiration_applied, work.reflected_soul, config.soul
@@ -269,6 +272,8 @@ describeDb('durable pending turns (postgres)', () => {
   it('does not claim or consume a partial result envelope', async () => {
     const current = await parked()
 
+    expect(await claimParkedTurn(db, current.requestId, 'other-user', {}))
+      .toEqual({ kind: 'forbidden' })
     expect(await claimParkedTurn(db, current.requestId, current.userId, {})).toEqual({
       kind: 'incomplete',
       expected: ['00000000-0000-4000-8000-000000000001'],
@@ -304,7 +309,7 @@ describeDb('durable pending turns (postgres)', () => {
     expect(rows[0]?.claim_token).toBeNull()
   })
 
-  it('allows only one concurrent worker to own a result', async () => {
+  it('serializes workers and reclaims an abandoned claim without losing the turn', async () => {
     const current = await parked()
     const result = actedResult()
 
@@ -315,15 +320,19 @@ describeDb('durable pending turns (postgres)', () => {
 
     expect(claims.filter((item) => item.kind === 'claimed')).toHaveLength(1)
     expect(claims.filter((item) => item.kind === 'busy')).toHaveLength(1)
+    const first = claims.find((item) => item.kind === 'claimed')
+    if (first?.kind !== 'claimed') return
+    await db.execute(sql`
+      UPDATE sim.pending SET claimed_at = 0 WHERE request_id = ${current.requestId}`)
+
+    await parked()
+    const reclaimed = await ownResult(current, result)
+    expect(reclaimed.claim.token).not.toBe(first.claim.token)
   })
 
   it('writes neither a receipt nor a decision when the settlement CAS is stale', async () => {
     const current = await parked()
-    const claimed = await claimParkedTurn(
-      db, current.requestId, current.userId, actedResult(),
-    )
-    expect(claimed.kind).toBe('claimed')
-    if (claimed.kind !== 'claimed') return
+    const claimed = await ownResult(current, actedResult())
 
     expect(await settleParkedTurn(
       db,
@@ -345,15 +354,13 @@ describeDb('durable pending turns (postgres)', () => {
     )).toBe(false)
 
     const pending = await db.execute(sql`
-      SELECT state_json, receipts_json, completed_at
+      SELECT state_json, receipts_json
       FROM sim.pending WHERE request_id = ${current.requestId}`) as {
       state_json: string | null
       receipts_json: string
-      completed_at: number | null
     }[]
     expect(pending[0]?.state_json).not.toBeNull()
     expect(JSON.parse(pending[0]?.receipts_json ?? '{}')).toEqual({})
-    expect(pending[0]?.completed_at).toBeNull()
     const decisions = await db.execute(sql`
       SELECT 1 FROM sim.decision_log
       WHERE scope = ${scopeKey([current.scope.playerId, current.scope.simId])}`)
@@ -367,9 +374,7 @@ describeDb('durable pending turns (postgres)', () => {
         status: 'acted', action_id: 'eat', label: 'Eat Leftovers',
       },
     }
-    const first = await claimParkedTurn(db, current.requestId, current.userId, firstResult)
-    expect(first.kind).toBe('claimed')
-    if (first.kind !== 'claimed') return
+    const first = await ownResult(current, firstResult)
 
     const next = state(current.requestId, '00000000-0000-4000-8000-000000000002')
     const firstOutcome = outcomeFor(first.claim, {
@@ -398,19 +403,19 @@ describeDb('durable pending turns (postgres)', () => {
         label: 'Eat Leftovers', action_id: 'eat', status: 'acted',
       },
     })
-    expect(replay).toEqual({ kind: 'replay', outcome: firstOutcome })
+    expect(replay).toEqual({
+      kind: 'replay', outcome: firstOutcome,
+      scope: [current.scope.playerId, current.scope.simId],
+    })
     expect(await claimParkedTurn(db, current.requestId, current.userId, {})).toEqual({
       kind: 'incomplete',
       expected: ['00000000-0000-4000-8000-000000000002'],
       received: [],
     })
 
-    const second = await claimParkedTurn(
-      db, current.requestId, current.userId,
-      actedResult('00000000-0000-4000-8000-000000000002'),
+    const second = await ownResult(
+      current, actedResult('00000000-0000-4000-8000-000000000002'),
     )
-    expect(second.kind).toBe('claimed')
-    if (second.kind !== 'claimed') return
     const finalOutcome = outcomeFor(second.claim, {
       reply: 'I settle in.',
     })
@@ -425,18 +430,19 @@ describeDb('durable pending turns (postgres)', () => {
     await expect(claimParkedTurn(
       db, current.requestId, current.userId,
       actedResult('00000000-0000-4000-8000-000000000002'),
-    )).resolves.toEqual({ kind: 'replay', outcome: finalOutcome })
+    )).resolves.toEqual({
+      kind: 'replay', outcome: finalOutcome,
+      scope: [current.scope.playerId, current.scope.simId],
+    })
 
     const rows = await db.execute(sql`
-      SELECT state_json, completed_at, receipts_json
+      SELECT state_json, receipts_json
       FROM sim.pending WHERE request_id = ${current.requestId}`) as {
       state_json: string | null
-      completed_at: number | null
       receipts_json: string
     }[]
     expect(rows[0]?.state_json).toBeNull()
     expect(Object.keys(JSON.parse(rows[0]?.receipts_json ?? '{}'))).toHaveLength(2)
-    expect(rows[0]?.completed_at).not.toBeNull()
     const journals = await db.execute(sql`
       SELECT dispatch_id, idempotency_key, caused_by
       FROM sim.decision_log

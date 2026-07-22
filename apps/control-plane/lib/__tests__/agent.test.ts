@@ -159,7 +159,7 @@ function harness(
   }
   const base: ResumePorts = {
     claimParked: async (_requestId, userId, results) => {
-      if (userId !== state.userId) return { kind: 'absent' }
+      if (userId !== state.userId) return { kind: 'forbidden' }
       const expected = state.pendingToolCalls.map((call) => call.id).sort()
       const received = Object.keys(results).sort()
       if (expected.length !== received.length
@@ -377,24 +377,32 @@ describe('result contract', () => {
     expect(h.log).toEqual(['claimParked'])
   })
 
-  it('replays a durable response receipt without applying results twice', async () => {
-    const receipt = storedOutcome({
+  it.each([
+    ['chained', storedOutcome({
       reply: 'I start eating.',
       toolCalls: [{
-        id: '00000000-0000-4000-8000-000000000005',
-        name: 'act',
+        id: '00000000-0000-4000-8000-000000000005', name: 'act',
         args: { action_id: 'eat', reason: 'I eat because I am hungry.', preempt: false },
       }],
       decision: 'act',
-    })
+    }), false],
+    ['terminal', storedOutcome({ reply: 'Already settled.' }), true],
+  ] as const)('replays a %s receipt with the matching lease disposition', async (
+    _kind, receipt, terminal,
+  ) => {
     const h = harness({
-      claimParked: async () => ({ kind: 'replay', outcome: receipt }),
+      claimParked: async () => ({
+        kind: 'replay', outcome: receipt, scope: ['player-1', 'sim-1'],
+      }),
+      releaseLease: async () => {
+        if (terminal) throw new Error('lease cleanup failed')
+      },
     })
 
     await expect(resumeTurn('event-1', idleResult(), h.deps)).resolves.toEqual({
       kind: 'replay', outcome: receipt,
     })
-    expect(h.log).toEqual(['claimParked'])
+    expect(h.log).toEqual(terminal ? ['claimParked', 'releaseLease'] : ['claimParked'])
   })
 
   it('records a busy result, releases the lease, and never calls the model', async () => {
@@ -459,7 +467,7 @@ describe('result contract', () => {
     },
   )
 
-  it('replays an exact receipt after an ambiguous settlement miss without flushing research', async () => {
+  it('replays an exact receipt after an ambiguous settlement miss with billing only', async () => {
     const receipt = storedOutcome({
       reply: 'Already settled.',
     })
@@ -470,17 +478,22 @@ describe('result contract', () => {
     await expect(resumeTurn('event-1', idleResult(), h.deps)).resolves.toEqual({
       kind: 'replay', outcome: receipt,
     })
-    expect(h.recorder.records).toEqual([])
+    expect(h.recorder.records).toEqual([
+      expect.objectContaining({ kind: 'llm_call', costUsd: '0.00001' }),
+    ])
     expect(h.log).toContain('parkedReceipt')
+    expect(h.log).toContain('releaseLease')
   })
 
-  it('propagates an unconfirmed settlement throw without flushing research', async () => {
+  it('propagates an unconfirmed settlement throw with billing only', async () => {
     const h = harness({
       settleParked: async () => { throw new Error('settlement connection lost') },
     })
     await expect(resumeTurn('event-1', idleResult(), h.deps))
       .rejects.toThrow('settlement connection lost')
-    expect(h.recorder.records).toEqual([])
+    expect(h.recorder.records).toEqual([
+      expect.objectContaining({ kind: 'llm_call', costUsd: '0.00001' }),
+    ])
     expect(h.log).toContain('releaseParkedClaim')
     expect(h.log).not.toContain('releaseLease')
   })
@@ -536,7 +549,7 @@ describe('result contract', () => {
     const h = harness()
     h.deps.tenant = { userId: 'other-user' }
     const out = await resumeTurn('event-1', idleResult(), h.deps)
-    expect(out).toEqual({ kind: 'absent' })
+    expect(out).toEqual({ kind: 'forbidden' })
     expect(h.log).toEqual(['claimParked'])
   })
 })
@@ -679,7 +692,7 @@ describe('resumed decisions', () => {
     expect(h.settledDecision()?.dispatchId).toBe(dispatchId)
   })
 
-  it('does not acknowledge or flush research when re-parking fails', async () => {
+  it('does not acknowledge or flush narrative research when re-parking fails', async () => {
     const h = harness({
       settleParked: async () => false,
       generate: async () => reply({
@@ -696,7 +709,9 @@ describe('resumed decisions', () => {
     expect(h.log).not.toContain('releaseLease')
     expect(h.log).toContain('releaseParkedClaim')
     expect(h.log).toContain('renewLease')
-    expect(h.recorder.records).toEqual([])
+    expect(h.recorder.records).toEqual([
+      expect.objectContaining({ kind: 'llm_call', costUsd: '0.00001' }),
+    ])
   })
 
   it('rejects a hallucinated id and ends without dispatching it', async () => {

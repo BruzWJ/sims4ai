@@ -413,8 +413,9 @@ describe('recording cannot break a decision (B1)', () => {
     expect(recorder.stats().dropped).toBe(1)
   })
 
-  it('buffered flush cannot raise after operational settlement', () => {
+  it('buffered recording cannot raise around operational settlement', () => {
     const buffered = new BufferedRecorder(new ThrowingRecorder())
+    expect(() => buffered.emit(llmFact())).not.toThrow()
     buffered.emit(eventFact())
     expect(() => buffered.flush()).not.toThrow()
   })

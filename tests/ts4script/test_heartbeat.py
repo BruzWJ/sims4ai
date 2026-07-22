@@ -32,16 +32,10 @@ def test_alarm_callback_is_bound_to_the_zone_that_installed_it(monkeypatch):
 
     from ai_sim_mod import lifecycle
     synced = []
-    emitted = []
     monkeypatch.setattr(
         lifecycle,
         "_sync_household",
-        lambda wake_initial=False, zone_generation=None: synced.append(zone_generation),
-    )
-    monkeypatch.setattr(
-        heartbeat.event_hooks,
-        "emit_all",
-        lambda etype, payload=None, now=None, urgent=False: emitted.append(etype) or 1,
+        lambda zone_generation=None: synced.append(zone_generation),
     )
 
     assert heartbeat.start(zone_generation=5) is True
@@ -50,12 +44,10 @@ def test_alarm_callback_is_bound_to_the_zone_that_installed_it(monkeypatch):
 
     assert captured["callback"]() is True
     assert synced == [5]
-    assert emitted == ["heartbeat"]
 
     state["generation"] = 6
     assert captured["callback"]() is False
     assert synced == [5]
-    assert emitted == ["heartbeat"]
 
 
 def test_stale_stop_cannot_cancel_a_newer_heartbeat(monkeypatch):

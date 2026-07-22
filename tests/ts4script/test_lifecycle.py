@@ -70,7 +70,7 @@ def test_household_worker_applies_response_on_originating_game_generation(monkey
         lifecycle.event_hooks,
         "emit_all",
         lambda etype, payload=None, now=None, urgent=False:
-            emitted.append((etype, urgent)) or 1,
+            emitted.append((etype, urgent, list(applied))) or 1,
     )
     queued = []
     submitted = threading.Event()
@@ -82,7 +82,7 @@ def test_household_worker_applies_response_on_originating_game_generation(monkey
 
     monkeypatch.setattr(lifecycle.game_thread, "submit", submit)
 
-    lifecycle._sync_household(wake_initial=True)
+    lifecycle._sync_household()
     assert posted.wait(1)
     assert submitted.wait(1)
     assert applied == []
@@ -91,7 +91,9 @@ def test_household_worker_applies_response_on_originating_game_generation(monkey
 
     queued[0][0]()  # stand in for the generation-matched game-thread pump
     assert applied == [{"sims": [{"sim_id": "1", "status": "enabled"}]}]
-    assert emitted == [("heartbeat", False)]
+    assert emitted == [("heartbeat", False, [{
+        "sims": [{"sim_id": "1", "status": "enabled"}],
+    }])]
 
 
 def test_household_contract_failure_clears_stale_enabled_projection(monkeypatch):
@@ -228,8 +230,7 @@ def test_zone_ready_records_component_health_for_event_transport(monkeypatch):
     monkeypatch.setattr(
         lifecycle,
         "_sync_household",
-        lambda wake_initial=False, zone_generation=None:
-            synced.append((wake_initial, zone_generation)),
+        lambda zone_generation=None: synced.append(zone_generation),
     )
 
     assert lifecycle._on_zone_ready() is True
@@ -237,7 +238,7 @@ def test_zone_ready_records_component_health_for_event_transport(monkeypatch):
 
     assert suppressed == [True, False]
     assert pump_callbacks == [lifecycle.dispatch_coordinator.poll_on_sim_thread]
-    assert synced == [(True, 21)]
+    assert synced == [21]
     assert snapshot["zone_generation"] == 21
     assert snapshot["healthy"] is True
     assert snapshot["components"]["world_hook"]["installed"] is True
@@ -274,13 +275,13 @@ def test_required_state_bus_failure_is_visible_but_does_not_block_zone(monkeypat
     synced = []
     monkeypatch.setattr(
         lifecycle, "_sync_household",
-        lambda wake_initial=False, zone_generation=None: synced.append(wake_initial),
+        lambda zone_generation=None: synced.append(zone_generation),
     )
 
     assert lifecycle._on_zone_ready() is True
     snapshot = lifecycle.health(22)
 
-    assert synced == [True]
+    assert synced == [22]
     assert snapshot["healthy"] is False
     assert snapshot["components"]["state_bus"]["missing_members"] == ["MoodChange"]
     assert snapshot["errors"][0]["stage"] == "state_bus_install"
