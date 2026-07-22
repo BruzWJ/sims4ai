@@ -36,13 +36,13 @@ describeDb('durable pending turns (postgres)', () => {
     requestId,
     userId: `${prefix}-user`,
     scope: { playerId: `${prefix}-player`, simId: 'sim-1' },
-    trigger: 'queue_idle',
     provider: 'openrouter',
     model: 'model-a',
     credentialKey: 'OPENROUTER_API_KEY',
     baseUrl: null,
     maxTokens: 512,
     leaseTtlSeconds: 120,
+    activeRequestSpend: {},
     pendingToolCalls: [{
       id: toolId,
       name: 'act',
@@ -62,7 +62,6 @@ describeDb('durable pending turns (postgres)', () => {
       blockedTools: [],
     },
     record: {
-      decisionUid: randomUUID(),
       sessionId: null,
       clock: { simDay: 1, simHour: 8, absTicks: 100 },
       runIdentity: {
@@ -207,21 +206,31 @@ describeDb('durable pending turns (postgres)', () => {
       reservation: soul,
       soul: 'I want to make beautiful things.',
     }
+    const postcondition = () => db.execute(sql`
+      SELECT config.soul, work.state, work.claim_token, pending.user_id,
+        pending.request_id IS NOT NULL AS has_pending
+      FROM sim.config AS config
+      JOIN sim.scheduled_work AS work ON work.work_id = ${soul.workId}
+      LEFT JOIN sim.pending AS pending ON pending.request_id = ${requestId}
+      WHERE config.player_id = ${playerId} AND config.sim_id = ${simId}`)
 
-    // Force a failure after the soul update and pending insert have run. PostgreSQL must roll the
-    // whole unit back so the exact staged UUID/state can be retried without another generation.
+    // A request ID owned by another scope must abort the soul update as well as the pending write.
+    await db.execute(sql`
+      INSERT INTO sim.pending (request_id, user_id, player_id, sim_id, state_json)
+      VALUES (${requestId}, 'other-user', 'other-player', 'other-sim', '{}')`)
+    expect(await parkTurn(db, current, [decision], undefined, soulWork)).toBe(false)
+    expect((await postcondition())[0]).toMatchObject({
+      soul: null, state: 'pending', claim_token: soul.claimToken,
+      user_id: 'other-user', has_pending: true,
+    })
+    await db.execute(sql`DELETE FROM sim.pending WHERE request_id = ${requestId}`)
+
+    // A later failure must also roll back the pending insert and soul update as one unit.
     await db.execute(sql`
       INSERT INTO sim.decision_log (scope, dispatch_id, source, ts)
       VALUES (${`collision:${prefix}`}, ${dispatchId}, 'collision', 1)`)
     expect(await parkTurn(db, current, [decision], undefined, soulWork)).toBe(false)
-
-    const rolledBack = await db.execute(sql`
-      SELECT config.soul, work.state, work.claim_token,
-        EXISTS (SELECT 1 FROM sim.pending WHERE request_id = ${requestId}) AS has_pending
-      FROM sim.config AS config
-      JOIN sim.scheduled_work AS work ON work.work_id = ${soul.workId}
-      WHERE config.player_id = ${playerId} AND config.sim_id = ${simId}`)
-    expect(rolledBack[0]).toMatchObject({
+    expect((await postcondition())[0]).toMatchObject({
       soul: null, state: 'pending', claim_token: soul.claimToken, has_pending: false,
     })
     await db.execute(sql`

@@ -16,10 +16,10 @@ export interface GenerationAdmissionInput {
   scope: Scope
   requestId: string
   budgetUsd: string | null
-  sameRequestSpendUsd: readonly string[]
+  activeRequestSpend: Record<string, string>
   deadline: RequestDeadline
   leaseTtlSeconds: number
-  spendSince(scope: Scope, since: number): Promise<string>
+  lifetimeSpend(scope: Scope, excludedDecisionUids: readonly string[]): Promise<string>
   renewLease(scope: Scope, requestId: string, ttlSeconds: number): Promise<boolean>
 }
 
@@ -30,7 +30,9 @@ export async function admitGeneration(
   if (input.budgetUsd !== null) {
     try {
       if (exceedsBudget(
-        await input.spendSince(input.scope, 0), input.budgetUsd, ...input.sameRequestSpendUsd,
+        await input.lifetimeSpend(input.scope, Object.keys(input.activeRequestSpend)),
+        input.budgetUsd,
+        ...Object.values(input.activeRequestSpend),
       )) {
         return { kind: 'budget', error: 'cumulative USD budget reached' }
       }

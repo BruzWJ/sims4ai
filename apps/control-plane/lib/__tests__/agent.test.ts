@@ -75,13 +75,13 @@ const parked = (over: Partial<AgentState> = {}): AgentState => agentStateSchema.
   requestId: 'event-1',
   userId: 'user-1',
   scope: { playerId: 'player-1', simId: 'sim-1' },
-  trigger: 'queue_idle',
   provider: 'openrouter',
   model: 'requested/model',
   credentialKey: 'OPENROUTER_API_KEY',
   baseUrl: null,
   maxTokens: 512,
   leaseTtlSeconds: 120,
+  activeRequestSpend: {},
   pendingToolCalls: [{
     id: '00000000-0000-4000-8000-000000000001',
     name: 'act',
@@ -104,7 +104,6 @@ const parked = (over: Partial<AgentState> = {}): AgentState => agentStateSchema.
     blockedTools: [],
   },
   record: {
-    decisionUid: 'decision-1',
     sessionId: null,
     clock: { simDay: 2, simHour: 9, absTicks: 500 },
     runIdentity: {
@@ -117,6 +116,7 @@ const parked = (over: Partial<AgentState> = {}): AgentState => agentStateSchema.
 })
 
 const ASPIRATION_WORK_ID = '00000000-0000-4000-8000-000000000004'
+const PRIOR_DECISION_UID = '00000000-0000-4000-8000-000000000098'
 const aspirationParked = (): AgentState => parked({
   resumeAfterResult: false,
   pendingToolCalls: [{
@@ -188,7 +188,7 @@ function harness(
     recentLife: async () => [],
     tryBeginLlmAttempt: async () => '1',
     finishLlmAttempt: async () => {},
-    spendSince: async () => '0',
+    lifetimeSpend: async () => '0',
     recentActionIds: async () => [],
     consecutiveSameAction: async () => 0,
     recordDecisionOutcome: async () => {},
@@ -436,7 +436,7 @@ describe('result contract', () => {
     expect(h.log).not.toContain('settleParked')
   })
 
-  it.each(['spendSince', 'renewLease'] as const)(
+  it.each(['lifetimeSpend', 'renewLease'] as const)(
     'keeps the parked turn retryable when %s admission crashes',
     async (failedPort) => {
       const failure = new Error(`${failedPort} unavailable`)
@@ -444,11 +444,11 @@ describe('result contract', () => {
       const state = parked({
         policy: {
           ...prior.policy,
-          budgetUsd: failedPort === 'spendSince' ? '1.00' : null,
+          budgetUsd: failedPort === 'lifetimeSpend' ? '1.00' : null,
         },
       })
-      const overrides: Partial<ResumePorts> = failedPort === 'spendSince'
-        ? { spendSince: async () => { throw failure } }
+      const overrides: Partial<ResumePorts> = failedPort === 'lifetimeSpend'
+        ? { lifetimeSpend: async () => { throw failure } }
         : { renewLease: async () => { throw failure } }
       const h = harness(overrides, state)
 
@@ -646,7 +646,13 @@ describe('resumed decisions', () => {
   })
 
   it('re-parks one safe action selected from the fresh menu', async () => {
+    let excluded: readonly string[] = []
+    const state = parked({
+      activeRequestSpend: { [PRIOR_DECISION_UID]: '0.02' },
+      policy: { ...parked().policy, budgetUsd: '1.00' },
+    })
     const h = harness({
+      lifetimeSpend: async (_scope, decisionUids) => { excluded = decisionUids; return '0' },
       generate: async () => reply({
         text: 'I want a quick nap because I am tired.',
         toolCalls: [{
@@ -654,7 +660,7 @@ describe('resumed decisions', () => {
           args: { action_id: 'nap', reason: 'I want a quick nap because I am tired.' },
         }],
       }),
-    })
+    }, state)
     const out = await settledOutcome('event-1', idleResult(), h.deps)
 
     expect(out.toolCalls).toHaveLength(1)
@@ -662,6 +668,10 @@ describe('resumed decisions', () => {
     expect(h.reparked()?.pendingToolCalls[0]?.id).toBe(out.toolCalls[0]?.id)
     expect(out.toolCalls[0]?.id).toMatch(/^[0-9a-f-]{36}$/)
     expect(h.reparked()?.hop).toBe(1)
+    const call = h.recorder.records.find((record): record is LlmCallRecord => record.kind === 'llm_call')
+    expect(h.reparked()?.activeRequestSpend[PRIOR_DECISION_UID]).toBe('0.02')
+    expect(h.reparked()?.activeRequestSpend[call!.decisionUid!]).toBe('0.00001')
+    expect(excluded).toEqual([PRIOR_DECISION_UID])
     expect(h.log).toContain('renewLease')
     expect(h.log).not.toContain('releaseLease')
     expect(h.settledDecision()).toMatchObject({
@@ -865,7 +875,7 @@ describe('resumed decisions', () => {
 
   it('records no_actions for an exhausted budget with no executable survival action', async () => {
     const state = parked({ policy: { ...parked().policy, budgetUsd: '1.00' } })
-    const h = harness({ spendSince: async () => '1.00' }, state)
+    const h = harness({ lifetimeSpend: async () => '1.00' }, state)
     const out = await settledOutcome('event-1', idleResult(), h.deps)
 
     expect(out.toolCalls).toEqual([])
@@ -884,7 +894,7 @@ describe('resumed decisions', () => {
     async (spent, budget, error) => {
       const prior = parked()
       const state = parked({ policy: { ...prior.policy, budgetUsd: budget } })
-      const h = harness({ spendSince: async () => spent }, state)
+      const h = harness({ lifetimeSpend: async () => spent }, state)
       const out = await settledOutcome('event-1', idleResult(), h.deps)
 
       expect(out.toolCalls).toEqual([])

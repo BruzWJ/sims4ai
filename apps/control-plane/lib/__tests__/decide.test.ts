@@ -314,7 +314,7 @@ function harness(
     finishLlmAttempt: async () => {},
     secondsSinceLastDecision: async () => null,
     recentLife: async () => [],
-    spendSince: async () => '0',
+    lifetimeSpend: async () => '0',
     generate: async (_provider, options) => {
       const attemptId = await options.beginAttempt({
         provider: 'openrouter', model: 'model-a', providerConfigDigest: 'p'.repeat(64),
@@ -1019,7 +1019,7 @@ describe('one model-first loop', () => {
   })
 
   it('records budget while still dispatching the survival action', async () => {
-    const h = harness({ spendSince: async () => '5.00' }, simConfig({ budgetUsd: '5.00' }))
+    const h = harness({ lifetimeSpend: async () => '5.00' }, simConfig({ budgetUsd: '5.00' }))
     const result = await decideEvent(event({
       sim_context: { age: 'Age.TEEN', is_idle: true, needs: { hunger: 5 } },
     }), h.deps)
@@ -1029,7 +1029,7 @@ describe('one model-first loop', () => {
   })
 
   it('records cumulative budget as the cause when no survival action is executable', async () => {
-    const h = harness({ spendSince: async () => '5.00' }, simConfig({ budgetUsd: '5.00' }))
+    const h = harness({ lifetimeSpend: async () => '5.00' }, simConfig({ budgetUsd: '5.00' }))
     const result = await decideEvent(event(), h.deps)
 
     expect(wire(result).tool_calls).toEqual([])
@@ -1046,7 +1046,7 @@ describe('one model-first loop', () => {
   ])(
     'fails closed before generation for malformed accounting values %s / %s',
     async (spent, budget, error) => {
-      const h = harness({ spendSince: async () => spent }, simConfig({ budgetUsd: budget }))
+      const h = harness({ lifetimeSpend: async () => spent }, simConfig({ budgetUsd: budget }))
       const result = await decideEvent(event(), h.deps)
 
       expect(wire(result).tool_calls).toEqual([])
@@ -1058,7 +1058,7 @@ describe('one model-first loop', () => {
     },
   )
 
-  it.each(['spendSince', 'renewLease'] as const)(
+  it.each(['lifetimeSpend', 'renewLease'] as const)(
     'keeps a thrown %s admission failure outside provider fallback',
     async (failedPort) => {
       const failure = new Error(`${failedPort} unavailable`)
@@ -1073,13 +1073,13 @@ describe('one model-first loop', () => {
             ...(settlement === undefined ? {} : { settlement }),
           })
         },
-        ...(failedPort === 'spendSince'
-          ? { spendSince: async () => { throw failure } }
+        ...(failedPort === 'lifetimeSpend'
+          ? { lifetimeSpend: async () => { throw failure } }
           : { renewLease: async () => { throw failure } }),
       }
       const h = harness(
         overrides,
-        simConfig({ budgetUsd: failedPort === 'spendSince' ? '1.00' : null }),
+        simConfig({ budgetUsd: failedPort === 'lifetimeSpend' ? '1.00' : null }),
       )
       const ingress: IngressClaim = {
         kind: 'event',
@@ -1444,7 +1444,7 @@ describe('independent scheduled memory', () => {
     let release!: () => void
     const barrier = new Promise<void>((resolve) => { release = resolve })
     const h = harness({
-      spendSince: async () => '0.99996',
+      lifetimeSpend: async () => '0.99996',
       generate: async (_provider, options) => {
         calls += 1
         const prompt = options.messages[0]?.content ?? ''
@@ -1467,7 +1467,7 @@ describe('independent scheduled memory', () => {
   it('admits each coincident schedule against the cumulative budget and releases both claims', async () => {
     const released: ScheduleReservation[] = []
     const h = harness({
-      spendSince: async () => '1.00',
+      lifetimeSpend: async () => '1.00',
       releaseScheduledWork: async (reservation) => { released.push(reservation) },
     }, simConfig({ budgetUsd: '1.00' }))
 
@@ -1615,7 +1615,7 @@ describe('independent scheduled memory', () => {
         if (summary !== null) writes.push({ kind: 'stage', ...summary })
         return true
       },
-      spendSince: async () => '0.99998',
+      lifetimeSpend: async () => '0.99998',
       generate: async (_provider, options) => {
         calls += 1
         const prompt = options.messages[0]?.content ?? ''

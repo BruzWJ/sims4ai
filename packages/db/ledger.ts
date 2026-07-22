@@ -498,14 +498,23 @@ export async function llmCallsLastHour(db: Db, scope: Scope): Promise<number> {
   return Number((rows[0] as { n: number } | undefined)?.n ?? 0)
 }
 
-/** Persistent exact cost since `since`; admission adds active-request costs not yet persisted. */
-export async function spendSince(db: Db, scope: Scope, since: number): Promise<string> {
+/** Persistent lifetime cost, excluding costs reconciled by the active request. */
+export async function lifetimeSpend(
+  db: Db,
+  scope: Scope,
+  excludedDecisionUids: readonly string[],
+): Promise<string> {
+  const exclusions = excludedDecisionUids.length === 0
+    ? sql``
+    : sql`AND (l.decision_uid IS NULL OR l.decision_uid NOT IN (
+        ${sql.join(excludedDecisionUids.map((id) => sql`${id}::uuid`), sql`, `)}
+      ))`
   const rows = await db.execute(sql`
     SELECT coalesce(sum(l.cost_usd), 0)::text AS total
     FROM research.llm_call l
     JOIN research.sim s ON s.sim_uid = l.sim_uid
     WHERE s.player_id = ${scope[0]} AND s.sim_id = ${scope[1]}
-      AND l.ts >= to_timestamp(${since})`)
+      ${exclusions}`)
   const row = rows[0] as { total: string } | undefined
   return row?.total ?? '0'
 }

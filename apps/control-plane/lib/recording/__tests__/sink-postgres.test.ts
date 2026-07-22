@@ -3,7 +3,7 @@ import { drizzle } from 'drizzle-orm/postgres-js'
 import postgres from 'postgres'
 import { afterAll, describe, expect, it } from 'vitest'
 
-import type { Db } from '../../../../../packages/db/index'
+import { lifetimeSpend, type Db } from '../../../../../packages/db/index'
 import { testDbUrl } from '../../__tests__/test-db'
 import type { CallMeta } from '../../llm'
 import {
@@ -730,6 +730,7 @@ describe('PostgresSink run attribution', () => {
       params: { temperature: 0 },
       codeVersion: 'prompt-code',
     })
+    const excludedDecisionUid = uuidv7()
 
     await sink.write([
       llmFact({
@@ -739,6 +740,7 @@ describe('PostgresSink run attribution', () => {
         generationId: 'prompt-a',
         provider: 'provider-prompt',
         model: 'model-prompt',
+        costUsd: '0.30',
         promptLayers: firstBundle.manifest,
         promptLayerBodies: firstBundle.bodies,
         messages: firstMessageBlob,
@@ -753,11 +755,16 @@ describe('PostgresSink run attribution', () => {
         generationId: 'prompt-b',
         provider: 'provider-prompt',
         model: 'model-prompt',
+        decisionUid: excludedDecisionUid,
+        costUsd: '0.20',
         promptLayers: secondBundle.manifest,
         promptLayerBodies: secondBundle.bodies,
         messages: secondMessageBlob,
       }),
     ])
+    await expect(lifetimeSpend(
+      db, [playerId, promptSimId], [excludedDecisionUid],
+    )).resolves.toBe('0.30')
 
     const calls = await db.execute(sql`
       SELECT l.generation_id, manifest.body AS manifest, messages.body AS messages

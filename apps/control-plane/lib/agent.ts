@@ -56,7 +56,7 @@ import { BufferedRecorder } from './recording/buffered'
 import { DecisionTrace, type TraceBody, type TraceSimContext } from './recording/trace'
 import type { Recorder } from './recording/writer'
 import type { RequestDeadline } from './request-deadline'
-import { admitGeneration } from './generation-admission'
+import { admitGeneration, type GenerationAdmissionInput } from './generation-admission'
 import {
   nullableAbsTicksSchema,
   nullableSimTimeSchema,
@@ -195,13 +195,13 @@ export const agentStateSchema = z.object({
   requestId: z.string(),
   userId: z.string(),
   scope: z.object({ playerId: z.string(), simId: z.string() }).strict(),
-  trigger: z.string(),
   provider: z.string(),
   model: z.string(),
   credentialKey: z.string(),
   baseUrl: z.string().nullable(),
   maxTokens: z.number(),
   leaseTtlSeconds: z.number(),
+  activeRequestSpend: z.record(z.string().uuid(), z.string().min(1)),
   pendingToolCalls: z.array(parkedToolCallSchema).min(1).refine(
     (calls) => new Set(calls.map((call) => call.id)).size === calls.length,
     'pending tool call ids must be unique',
@@ -225,7 +225,6 @@ export const agentStateSchema = z.object({
     blockedTools: z.array(z.string()),
   }).strict(),
   record: z.object({
-    decisionUid: z.string(),
     sessionId: z.string().nullable(),
     clock: simClockSchema,
     runIdentity: z.object({
@@ -323,12 +322,6 @@ export async function parkTurn(
       throw new Error('soul work scope does not match the pending turn')
     }
     const parked = await db.transaction(async (tx) => {
-      if (soulWork !== undefined
-          && !await commitSoulWorkInTransaction(
-            tx, soulWork.scope, soulWork.reservation, soulWork.soul,
-          )) {
-        throw new Error('soul work settlement was not acknowledged')
-      }
       const rows = await tx.execute(sql`
         INSERT INTO sim.pending (request_id, user_id, player_id, sim_id, state_json)
         VALUES (${parsed.requestId}, ${parsed.userId}, ${parsed.scope.playerId}, ${parsed.scope.simId},
@@ -343,6 +336,12 @@ export async function parkTurn(
           AND sim.pending.state_json IS NOT NULL
         RETURNING 1`)
       if (rows.length === 0) return false
+      if (soulWork !== undefined
+          && !await commitSoulWorkInTransaction(
+            tx, soulWork.scope, soulWork.reservation, soulWork.soul,
+          )) {
+        throw new Error('soul work settlement was not acknowledged')
+      }
       for (const decision of decisions) {
         await tx.execute(sql`
           INSERT INTO sim.decision_log
@@ -364,8 +363,6 @@ export async function parkTurn(
       }
       return true
     })
-    // request_id comes from the mod and is globally unique only by convention. A collision with a
-    // different tenant/scope must fail closed instead of replacing their durable continuation.
     if (!parked) return false
   } catch (error) {
     console.error('[agent] failed to park turn', error)
@@ -614,7 +611,7 @@ export interface ResumePorts {
     outcome: ProviderAttemptOutcome,
     error: string | null,
   ): Promise<void>
-  spendSince(scope: Scope, since: number): Promise<string>
+  lifetimeSpend: GenerationAdmissionInput['lifetimeSpend']
   recentActionIds(scope: Scope): Promise<string[]>
   consecutiveSameAction(scope: Scope, actionId: string): Promise<number>
   recordDecisionOutcome(scope: Scope, dispatchId: string, status: CurrentToolStatus): Promise<void>
@@ -655,9 +652,9 @@ export function defaultResumePorts(db: Db, tenant: Tenant): ResumePorts {
       const { finishLlmAttempt } = await import('../../../packages/db/index')
       await finishLlmAttempt(db, scope, attemptId, outcome, error)
     },
-    async spendSince(scope, since) {
-      const { spendSince } = await import('../../../packages/db/index')
-      return spendSince(db, scope, since)
+    async lifetimeSpend(scope, excludedDecisionUids) {
+      const { lifetimeSpend } = await import('../../../packages/db/index')
+      return lifetimeSpend(db, scope, excludedDecisionUids)
     },
     async recentActionIds(scope) {
       const { recentActionIds } = await import('../../../packages/db/index')
@@ -859,10 +856,10 @@ async function runResume(
     scope,
     requestId: state.requestId,
     budgetUsd: state.policy.budgetUsd,
-    sameRequestSpendUsd: [],
+    activeRequestSpend: state.activeRequestSpend,
     deadline: deps.deadline,
     leaseTtlSeconds: state.leaseTtlSeconds,
-    spendSince: deps.ports.spendSince,
+    lifetimeSpend: deps.ports.lifetimeSpend,
     renewLease: deps.ports.renewLease,
   })
   if (admission.kind === 'budget') {
@@ -921,6 +918,7 @@ async function runResume(
     rawResponse: reply.rawResponse,
     responseText: safeJson({ text: reply.text, tool_calls: reply.toolCalls }),
   })
+  if (reply.meta.costUsd !== null) state.activeRequestSpend[trace.decisionUid] = reply.meta.costUsd
 
   if (output.kind === 'rejected_action') {
     const decision = resumedDecision(state, hop, clock, {
@@ -1106,7 +1104,6 @@ function stateForDispatch(
     record: {
       ...state.record,
       clock,
-      decisionUid: trace.decisionUid,
       sessionId: trace.sessionId,
     },
     hop,

@@ -14,7 +14,7 @@ import {
   releaseLease,
   renewLease,
   secondsSinceLastDecision,
-  spendSince,
+  lifetimeSpend,
   tryBeginLlmAttempt,
   type DecisionRecord,
   type IngressClaim,
@@ -79,7 +79,7 @@ import { DecisionTrace } from './recording/trace'
 import { configDigest } from './recording/run'
 import type { Recorder } from './recording/writer'
 import type { RequestDeadline } from './request-deadline'
-import { admitGeneration } from './generation-admission'
+import { admitGeneration, type GenerationAdmissionInput } from './generation-admission'
 import {
   nullableAbsTicksSchema,
   nullableSimHourSchema,
@@ -357,7 +357,7 @@ export interface DecidePorts {
       throughDecisionId?: number | null
     },
   ): Promise<LifeEntry[]>
-  spendSince(scope: Scope, since: number): Promise<string>
+  lifetimeSpend: GenerationAdmissionInput['lifetimeSpend']
   generate: typeof generate
 }
 
@@ -426,7 +426,8 @@ export function defaultPorts(db: Db): DecidePorts {
     },
     secondsSinceLastDecision: (scope) => secondsSinceLastDecision(db, scope),
     recentLife: (scope, opts) => loadRecentLife(db, scope, opts),
-    spendSince: (scope, since) => spendSince(db, scope, since),
+    lifetimeSpend: (scope, excludedDecisionUids) =>
+      lifetimeSpend(db, scope, excludedDecisionUids),
     generate,
   }
 }
@@ -671,7 +672,7 @@ async function authorizedDecide(
     return result
   }
   const ctx: DecideCtx = {
-    event, ingress, scope, sim, config, runIdentity, trace, deps, sameRequestSpendUsd: [],
+    event, ingress, scope, sim, config, runIdentity, trace, deps, activeRequestSpend: {},
   }
   return modelDecide(ctx)
 }
@@ -854,7 +855,7 @@ interface DecideCtx {
   runIdentity: RunIdentity
   trace: DecisionTrace
   deps: DecideDeps
-  sameRequestSpendUsd: string[]
+  activeRequestSpend: GenerationAdmissionInput['activeRequestSpend']
 }
 
 interface PromptState {
@@ -974,10 +975,10 @@ async function modelDecide(ctx: DecideCtx): Promise<DecideResult> {
     scope,
     requestId: eventId,
     budgetUsd: sim.budgetUsd,
-    sameRequestSpendUsd: ctx.sameRequestSpendUsd,
+    activeRequestSpend: ctx.activeRequestSpend,
     deadline: deps.deadline,
     leaseTtlSeconds: config.leaseTtlSeconds,
-    spendSince: ports.spendSince,
+    lifetimeSpend: ports.lifetimeSpend,
     renewLease: ports.renewLease,
   })
   if (admission.kind === 'budget') {
@@ -1031,6 +1032,7 @@ async function modelDecide(ctx: DecideCtx): Promise<DecideResult> {
     })
   }
 
+  if (reply.meta.costUsd !== null) ctx.activeRequestSpend[trace.decisionUid] = reply.meta.costUsd
   const output = interpretAutonomousOutput(reply.text, reply.toolCalls, ranked)
   trace.llmCall({ ...reply.meta }, {
     ...(output.kind === 'malformed'
@@ -1303,13 +1305,13 @@ async function parkDispatches(
     requestId: event.event_id,
     userId: deps.tenant.userId,
     scope: { playerId: scope[0], simId: scope[1] },
-    trigger: event.type,
     provider: sim.provider ?? 'openrouter',
     model: sim.model ?? '',
     credentialKey: credentialKeyFor(sim.provider, config.credentialKey),
     baseUrl: config.baseUrl,
     maxTokens: config.maxTokens,
     leaseTtlSeconds: config.leaseTtlSeconds,
+    activeRequestSpend: { ...ctx.activeRequestSpend },
     pendingToolCalls,
     resumeAfterResult,
     prompt,
@@ -1323,7 +1325,6 @@ async function parkDispatches(
       blockedTools: [...config.blockedTools],
     },
     record: {
-      decisionUid: trace.decisionUid,
       sessionId: trace.sessionId,
       clock: trace.clock,
       runIdentity,
@@ -1439,9 +1440,8 @@ async function runSchedules(
   const memoryReservation = reserved.memory
     ?? (stage?.phase === 'final_period' ? stage : null)
   const memoryStage = stage?.fromStage ?? ageOrdinal ?? -1
-  const spendLength = ctx.sameRequestSpendUsd.length
-  const memoryCtx = { ...ctx, sameRequestSpendUsd: [...ctx.sameRequestSpendUsd] }
-  const soulCtx = { ...ctx, sameRequestSpendUsd: [...ctx.sameRequestSpendUsd] }
+  const memoryCtx = { ...ctx, activeRequestSpend: { ...ctx.activeRequestSpend } }
+  const soulCtx = { ...ctx, activeRequestSpend: { ...ctx.activeRequestSpend } }
   const memoryTask = memoryReservation === null
     ? Promise.resolve({ committed: false, stage: null })
     : runMemoryFlush(memoryCtx, apiKey, memoryReservation, memoryStage).catch(async (error) => {
@@ -1455,10 +1455,7 @@ async function runSchedules(
     })
     : Promise.resolve([])
   const [memoryResult, soulResult] = await Promise.allSettled([memoryTask, soulTask])
-  ctx.sameRequestSpendUsd.push(
-    ...memoryCtx.sameRequestSpendUsd.slice(spendLength),
-    ...soulCtx.sameRequestSpendUsd.slice(spendLength),
-  )
+  Object.assign(ctx.activeRequestSpend, memoryCtx.activeRequestSpend, soulCtx.activeRequestSpend)
   const dispatches = soulResult.status === 'fulfilled' ? soulResult.value : []
 
   if (stage !== null) {
@@ -1783,10 +1780,10 @@ async function scheduledGenerate(
     scope,
     requestId: event.event_id,
     budgetUsd: sim.budgetUsd,
-    sameRequestSpendUsd: ctx.sameRequestSpendUsd,
+    activeRequestSpend: ctx.activeRequestSpend,
     deadline: deps.deadline,
     leaseTtlSeconds: config.leaseTtlSeconds,
-    spendSince: deps.ports.spendSince,
+    lifetimeSpend: deps.ports.lifetimeSpend,
     renewLease: deps.ports.renewLease,
   })
   if (admission.kind === 'budget') {
@@ -1822,7 +1819,7 @@ async function scheduledGenerate(
         ...(tools === undefined ? {} : { tools }),
       },
     )
-    if (reply.meta.costUsd !== null) ctx.sameRequestSpendUsd.push(reply.meta.costUsd)
+    if (reply.meta.costUsd !== null) ctx.activeRequestSpend[trace.decisionUid] = reply.meta.costUsd
     trace.llmCall({ ...reply.meta }, {
       promptLayers: generation.layers,
       messages: generation.messages,
