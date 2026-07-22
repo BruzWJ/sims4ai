@@ -1,7 +1,7 @@
 /**
  * Queueing recorder: takes records off the request path and writes them in the background.
  *
- * docs/PORTING.md §B is the whole specification of this file. **Recording must never be able to
+ * docs/ARCHITECTURE.md §7-§8 is the specification of this file. **Recording must never be able to
  * change what the Sim does.**
  *
  * - **B1 — `emit` is synchronous, non-blocking and non-raising.** A decision path that awaits a
@@ -62,19 +62,6 @@ export class NullRecorder implements Recorder {
   }
   async start(): Promise<void> {}
   async close(): Promise<void> {}
-}
-
-export interface WriterStats {
-  /** Records accepted onto the queue (NOT records offered — see `dropped`). */
-  queued: number
-  written: number
-  /** Refused because the queue was full. B2: this number must be reachable from `/status`. */
-  dropped: number
-  /** Accepted, attempted, and rejected by the sink even on an individual retry. */
-  failed: number
-  /** Currently waiting to be written. */
-  pending: number
-  running: boolean
 }
 
 export interface QueueRecorderOptions {
@@ -181,7 +168,14 @@ export class QueueRecorder implements Recorder {
 
   async start(): Promise<void> {
     if (this.task !== null) return
-    await this.sink.connect()
+    try {
+      await this.sink.connect()
+      this.startError = null
+    } catch (error) {
+      this.startError = error instanceof Error ? error.message : String(error)
+      this.warn('sink startup failed', error)
+      throw error
+    }
     this.stopping = false
     this.task = this.run()
   }

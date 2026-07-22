@@ -6,7 +6,7 @@
  * of this page would show a Sim as running seconds after a human stopped it.
  */
 import { headers } from 'next/headers'
-import { eq } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 
 import { getSessionUser } from '../../../lib/better-auth'
 import { listSims } from '../../../lib/control'
@@ -18,10 +18,11 @@ import { SimList, type SimRow } from './sim-list'
 export const metadata = { title: 'Sims · Sims4AI control plane' }
 
 export default async function SimsPage() {
-  const user = await controlUser()
-  if (user === null) return <SignedOut />
+  const req = new Request('http://control.local/sims', { headers: await headers() })
+  const userId = await getSessionUser(req)
+  if (userId === null) return <SignedOut />
 
-  const sims = await listSims(db, user.userId)
+  const sims = await listSims(db, userId)
 
   /**
    * `last_seen` is read separately because `SimConfig` deliberately does not carry it: that type
@@ -32,7 +33,8 @@ export default async function SimsPage() {
    * and "registered and reporting every few seconds" look identical without it, and they mean
    * completely different things about whether the mod is actually connected.
    */
-  const seen = await lastSeenByScope(user.userId)
+  const seen = await lastSeenByScope(userId)
+  const health = await modHealthByScope(userId)
 
   const rows: SimRow[] = sims.map((s) => ({
     playerId: s.playerId,
@@ -42,15 +44,18 @@ export default async function SimsPage() {
     status: s.status,
     provider: s.provider,
     model: s.model,
-    // Stays a decimal string end to end — PORTING.md A1. Nothing on the way to the browser is
+    // Stays a decimal string end to end — ARCHITECTURE.md §7. Nothing on the way to the browser is
     // allowed to make this a number.
     budgetUsd: s.budgetUsd,
     maxLlmCallsPerHour: s.maxLlmCallsPerHour,
     minResponseIntervalS: s.minResponseIntervalS,
+    memoryFlushIntervalDays: s.memoryFlushIntervalDays,
+    soulReflectionIntervalDays: s.soulReflectionIntervalDays,
     // Read-only in the UI: the Sim wrote it. The Sim's life goal is the game's aspiration, shown
     // in the character sheet on the game side, not stored here.
     soul: s.soul,
     lastSeenIso: seen.get(key(s.playerId, s.simId)) ?? null,
+    modHealth: health.get(key(s.playerId, s.simId)) ?? null,
   }))
 
   return (
@@ -58,8 +63,8 @@ export default async function SimsPage() {
       <div className="flex flex-col gap-1">
         <h1 className="font-heading text-xl font-medium">Sims</h1>
         <p className="text-sm text-muted-foreground">
-          A Sim registers itself the first time the game sends an event for it, and stays inert
-          until you pick a model and start it.
+          Loading a household synchronizes its full roster. Every Sim stays inert until you pick
+          a model and start it.
         </p>
       </div>
       <SimList sims={rows} />
@@ -71,40 +76,59 @@ export default async function SimsPage() {
 
 const key = (playerId: string, simId: string) => `${playerId}\u001F${simId}`
 
-async function lastSeenByScope(userId: string | null): Promise<Map<string, string>> {
-  const query = db
+async function lastSeenByScope(userId: string): Promise<Map<string, string>> {
+  const rows = await db
     .select({
       playerId: simConfig.playerId,
       simId: simConfig.simId,
       lastSeen: simConfig.lastSeen,
     })
     .from(simConfig)
-
-  // Same scoping rule as `listSims`, for the same reason: a column joined onto a scoped list must
-  // not be read from a wider set than the list itself.
-  const rows = userId === null ? await query : await query.where(eq(simConfig.userId, userId))
+    .where(eq(simConfig.userId, userId))
 
   return new Map(rows.map((r) => [key(r.playerId, r.simId), r.lastSeen.toISOString()]))
 }
 
+interface ModHealthView {
+  healthy: boolean
+  updatedAtIso: string
+  detail: string | null
+}
 
-/* ─── who is asking ────────────────────────────────────────────────────────── */
+async function modHealthByScope(userId: string): Promise<Map<string, ModHealthView>> {
+  const rows = await db.execute(sql`
+        SELECT h.player_id, h.sim_id, h.healthy, h.snapshot, h.updated_at
+        FROM sim.mod_health h
+        JOIN sim.config c USING (player_id, sim_id)
+        WHERE c.user_id = ${userId}`) as unknown as {
+          player_id: string
+          sim_id: string
+          healthy: boolean
+          snapshot: Record<string, unknown>
+          updated_at: Date | string
+        }[]
+  return new Map(rows.map((row) => [
+    key(row.player_id, row.sim_id),
+    {
+      healthy: row.healthy,
+      updatedAtIso: row.updated_at instanceof Date
+        ? row.updated_at.toISOString()
+        : new Date(row.updated_at).toISOString(),
+      detail: healthDetail(row.snapshot),
+    },
+  ]))
+}
 
-/**
- * DUPLICATED from the two control route handlers, which cannot export a shared helper (Next only
- * permits request-handler exports from `route.ts`). The policy is one call to `getSessionUser()`;
- * see app/api/control/sims/route.ts for why `{ userId: null }` is a legitimate caller on a
- * single-user local install and a 401 on anything with auth configured.
- */
-async function controlUser(): Promise<{ userId: string | null } | null> {
-  // `getSessionUser` takes a Request so it stays usable from route handlers and tests. A Server
-  // Component has no Request object, so borrow this one's headers — which is also what marks this
-  // page as dynamic.
-  const req = new Request('http://control.local/sims', { headers: await headers() })
-  const userId = await getSessionUser(req)
-  if (userId !== null) return { userId }
+function healthDetail(snapshot: Record<string, unknown>): string | null {
+  const errors = Array.isArray(snapshot['errors']) ? snapshot['errors'] : []
+  const first = errors[0]
+  if (typeof first === 'object' && first !== null && !Array.isArray(first)) {
+    const message = (first as Record<string, unknown>)['message']
+    if (typeof message === 'string') return message
+  }
   return null
 }
+
 
 function SignedOut() {
   return (

@@ -11,7 +11,7 @@ import importlib  # noqa: E402
 import ai_sim_mod.config as cfg_mod  # noqa: E402
 
 
-def test_default_sidecar_url():
+def test_default_control_plane_url():
     importlib.reload(cfg_mod)
     assert cfg_mod.DEFAULT_BASE_URL.startswith("http://127.0.0.1:")
     assert cfg_mod.TIMEOUT_S > 0

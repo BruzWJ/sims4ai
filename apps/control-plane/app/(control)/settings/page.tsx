@@ -25,8 +25,7 @@ import {
 
 interface Setting {
   key: string
-  isSecret: boolean
-  value: string | null
+  configured: boolean
 }
 
 interface KeyRow {
@@ -44,10 +43,7 @@ interface KeyRow {
  * mismatch does not fail — it stores the credential under a name nothing reads. The UI reports
  * the key as saved and every Sim then fails its first decision for want of one.
  *
- * It is also the membership test for `SECRET_KEYS` in the settings route, so a mismatch ALSO
- * stores the key with `is_secret = false`, and the GET handler echoes non-secret values back to
- * the browser. One wrong constant both hides the credential from the server and exposes it to
- * the client.
+ * The settings route accepts this exact key and rejects every other request shape.
  */
 const PROVIDER_KEY = 'OPENROUTER_API_KEY'
 
@@ -69,14 +65,15 @@ export default function SettingsPage(): React.JSX.Element {
   // Local mode: no accounts, so nothing here can be scoped to a user. The API says so with a 409
   // rather than a 401, because "not signed in" is nonsense on a deployment with no sign-in.
 
-  const providerConfigured = settings.some((s) => s.key === PROVIDER_KEY)
+  const providerConfigured = settings.some((s) => s.key === PROVIDER_KEY && s.configured)
 
   useEffect(() => {
     void fetch('/api/control/settings')
       .then(async (r) => {
-        return r.ok ? r.json() : { settings: [] }
+        if (!r.ok) throw new Error(String(r.status))
+        return r.json() as Promise<{ settings: Setting[] }>
       })
-      .then((d: { settings?: Setting[] }) => setSettings(d.settings ?? []))
+      .then((d) => setSettings(d.settings))
       .catch(() => setSettings([]))
     void loadKeys()
   }, [])
@@ -113,14 +110,17 @@ export default function SettingsPage(): React.JSX.Element {
       const res = await fetch('/api/control/settings', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ key: PROVIDER_KEY, value: providerKey.trim(), isSecret: true }),
+        body: JSON.stringify({ key: PROVIDER_KEY, value: providerKey.trim() }),
       })
-      if (!res.ok) throw new Error(String(res.status))
+      const saved = (await res.json()) as { key: string; configured: boolean }
+      if (!res.ok || saved.key !== PROVIDER_KEY || saved.configured !== true) {
+        throw new Error(String(res.status))
+      }
       setProviderKey('')
       setSettings((prev) =>
         prev.some((s) => s.key === PROVIDER_KEY)
-          ? prev
-          : [...prev, { key: PROVIDER_KEY, isSecret: true, value: null }],
+          ? prev.map((s) => s.key === PROVIDER_KEY ? { ...s, configured: true } : s)
+          : [...prev, { key: PROVIDER_KEY, configured: true }],
       )
       toast.success('Provider key saved')
     } catch {
@@ -242,10 +242,10 @@ export default function SettingsPage(): React.JSX.Element {
             a different owner, and your Sim list will simply look empty.
           </p>
           <p className="mt-2 text-sm text-muted-foreground">
-            One press does everything: it builds the mod if the source has changed, copies it into
-            your Mods folder, issues the key, and writes it where the mod reads it. This machine
-            gets exactly one key — pressing it again replaces that key rather than adding another.
-            On a second machine, sign in here and press it there too.
+            One press copies the release-packaged mod into your Mods folder, issues the key, and
+            writes it where the mod reads it. This machine gets exactly one key — pressing it again
+            replaces that key rather than adding another. On a second machine, sign in here and
+            press it there too.
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -316,8 +316,8 @@ export default function SettingsPage(): React.JSX.Element {
                   {modResult.path}
                 </code>
                 {modResult.reason !== undefined && (
-                  // A successful copy can still carry a warning — most importantly that the
-                  // artifact predates the mod source, so this shipped the previous build.
+                  // Retain room for non-fatal deployment/copy diagnostics without changing the
+                  // successful installed path.
                   <p className="text-xs text-amber-600 dark:text-amber-500">{modResult.reason}</p>
                 )}
                 <p className="text-xs text-muted-foreground">

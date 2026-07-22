@@ -3,14 +3,14 @@
 # The dynamic action space. Instead of a hard-coded verb list, we enumerate what the active Sim
 # can ACTUALLY do right now: the FULL pie menu of every nearby object via `obj.potential_interactions`
 # (the exact call EA's own pie menu makes — component, provided, inventory and forwarded affordances,
-# not just `_super_affordances`), plus the ALWAYS-AVAILABLE phone the Sim carries everywhere
-# (`sim.potential_phone_interactions` — call, text, order, travel, browse), each tested for validity
-# against the Sim (`sim.test_super_affordance`). Objects are scanned NEAREST-FIRST so the cap spends
+# without substituting private affordance lists), plus the ALWAYS-AVAILABLE phone the Sim carries everywhere
+# (`sim.potential_phone_interactions` — call, text, order, travel, browse), each tested by its exact
+# `AffordanceObjectPair`. Objects are scanned NEAREST-FIRST so the cap spends
 # its budget on what is reachable. Whatever passes is offered to the AI as a live menu. New content
 # (DLC / other mods) appears automatically — nothing is hard-coded.
 #
-# We also surface a few reliable "capabilities" that aren't plain affordances (e.g. go to work,
-# which uses the career API). The AI just sees a menu of ids; `execute()` knows how to run each.
+# Panel-owned choices that are not represented as an object AOP (reward-store purchases and club
+# gatherings) are enumerated from the game's live stores and represented by the same opaque ids.
 #
 # Enumeration + execution touch EA's interaction structures, which are not thread-safe, so both
 # run ON THE SIM THREAD via game_thread. Results are cached briefly so rapid events don't re-scan.
@@ -18,49 +18,187 @@
 # In-game verification points (cannot be exercised outside a live game) are marked ``# VERIFY``.
 
 import hashlib
+import json
+import math
 import re
 import time
 
-from . import game_thread
+from . import calendar_actions, dispatch_coordinator, game_thread
 from . import sim_context as _sc
 
 _MAX_OBJECTS = 60          # cap objects scanned per snapshot (perf)
-_DEFAULT_LIMIT = 40        # cap actions returned
+_DEFAULT_LIMIT = 40        # cap nearby actions returned; carried surfaces are never crowded out
 _SNAPSHOT_TTL_S = 2.0      # reuse a snapshot for rapid successive events
 _CACHE_CAP = 512           # bound the resolver cache
 
-# Cache: action_id -> resolver entry {"kind","affordance","target","label"}. Ids are STABLE for a
-# given (affordance, target) across snapshots (see _stable_id), so re-scanning the same affordance
-# refreshes its entry rather than minting a new id — which is what makes the sidecar's cross-decision
-# loop guard and novelty damping work, and keeps an in-flight id resolvable through slow round-trips.
+# Cache: action_id -> the exact executable choice. An AOP id covers every field EA itself uses for
+# equivalence: tuning, persistent target, super-affordance relationship, and interaction parameters.
+# Equivalent choices remain stable while visually identical parameterized choices cannot collide.
 _cache = {}
-# PER-SIM snapshot cache: sim_key -> {"ts","actions","truncated"}. It MUST be keyed by Sim — in a
+# PER-SIM snapshot cache. It MUST be keyed by Sim — in a
 # household `snapshot()` is called once per driven Sim, often inside the same TTL window, and a
 # time-only cache would hand Sim B the menu (and phone) enumerated for Sim A.
 _last_snapshot = {}
-_recent_truncated = [False]
 
 
 def _sim_key(sim_info):
-    return str(getattr(sim_info, "sim_id", None) or id(sim_info))
+    return _sc.wire_sim_id(sim_info)
 
 
 def _stable_id(kind, ident):
-    return "a" + hashlib.sha1(("%s|%s" % (kind, ident)).encode("utf-8")).hexdigest()[:10]
+    return "a" + hashlib.sha256(("%s|%s" % (kind, ident)).encode("utf-8")).hexdigest()
 
 
-def _target_ident(obj):
-    if obj is None:
-        return "self"
-    # Prefer the object's persistent game id; fall back to its class name.
-    return str(getattr(obj, "id", None) or obj.__class__.__name__)
+def _guid(value):
+    try:
+        return int(value.guid64)
+    except Exception:
+        return None
 
 
-def _autonomy_context(sim):
-    """The InteractionContext used to test AND to push. Never None — that crashes the caller.
+def _persistent_ident(value):
+    """A live-game identity, or None when the choice cannot be represented exactly."""
+    if value is None:
+        return ["none"]
+    if hasattr(value, "sim_info"):
+        try:
+            ident = value.sim_info.sim_id
+            return ["sim", int(ident)] if ident is not None else None
+        except Exception:
+            return None
+    try:
+        ident = value.sim_id
+        if ident is not None:
+            return ["sim", int(ident)]
+    except Exception:
+        pass
+    try:
+        ident = value.id
+        if ident is not None:
+            return ["object", int(ident)]
+    except Exception:
+        pass
+    return None
+
+
+def _canonical(value, seen=None):
+    """Lossless JSON-safe encoding of interaction parameters.
+
+    There is deliberately no ``repr`` or class-name escape hatch: those values are process-local or
+    collide across instances. An AOP with a parameter we cannot encode is omitted from the menu.
+    """
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite interaction parameter")
+        return ["float", value.hex()]
+    if isinstance(value, bytes):
+        return ["bytes", value.hex()]
+
+    if seen is None:
+        seen = set()
+    marker = id(value)
+    if marker in seen:
+        raise ValueError("cyclic interaction parameter")
+    seen.add(marker)
+    try:
+        guid = _guid(value)
+        if guid is not None:
+            return ["tuning", guid]
+        persistent = _persistent_ident(value)
+        if persistent is not None:
+            return persistent
+        if all(hasattr(value, attr) for attr in ("type", "group", "instance")):
+            return ["resource", int(value.type), int(value.group), int(value.instance)]
+        if isinstance(value, dict):
+            pairs = [[_canonical(key, seen), _canonical(item, seen)]
+                     for key, item in value.items()]
+            pairs.sort(key=lambda pair: json.dumps(
+                pair[0], sort_keys=True, separators=(",", ":")
+            ))
+            return ["dict", pairs]
+        if isinstance(value, (list, tuple)):
+            kind = "tuple" if isinstance(value, tuple) else "list"
+            return [kind, [_canonical(item, seen) for item in value]]
+        if isinstance(value, (set, frozenset)):
+            items = [_canonical(item, seen) for item in value]
+            items.sort(key=lambda item: json.dumps(
+                item, sort_keys=True, separators=(",", ":")
+            ))
+            return ["set", items]
+    finally:
+        seen.remove(marker)
+    raise ValueError("unencodable interaction parameter")
+
+
+def _canonical_json(value):
+    return json.dumps(
+        _canonical(value), ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    )
+
+
+def _aop_parameters(aop):
+    """A lossless kwargs snapshot, or None when the AOP cannot be pushed exactly."""
+    try:
+        parameters = dict(aop.interaction_parameters)
+    except Exception:
+        return None
+    if any(not isinstance(key, str) for key in parameters):
+        return None
+    try:
+        _canonical(parameters)
+    except Exception:
+        return None
+    return parameters
+
+
+def _aop_identity(aop):
+    """Canonical identity for exactly the fields ``AffordanceObjectPair.is_equivalent_to`` uses."""
+    aop_type = type(aop)
+    aop_type_module = getattr(aop_type, "__module__", None)
+    aop_type_name = getattr(aop_type, "__qualname__", None)
+    affordance_guid = _guid(getattr(aop, "affordance", None))
+    target_ident = _persistent_ident(getattr(aop, "target", None))
+    super_affordance = getattr(aop, "super_affordance", None)
+    super_guid = _guid(super_affordance)
+    super_interaction = getattr(aop, "super_interaction", None)
+    super_interaction_ident = _persistent_ident(super_interaction)
+    if (not isinstance(aop_type_module, str) or not aop_type_module
+            or not isinstance(aop_type_name, str) or not aop_type_name
+            or affordance_guid is None or target_ident is None or super_guid is None
+            or (super_interaction is not None and super_interaction_ident is None)):
+        return None
+    parameters = _aop_parameters(aop)
+    if parameters is None:
+        return None
+    try:
+        canonical_parameters = _canonical(parameters)
+    except Exception:
+        return None
+    return [
+        "aop",
+        [aop_type_module, aop_type_name],
+        affordance_guid,
+        target_ident,
+        super_guid,
+        super_interaction_ident,
+        canonical_parameters,
+    ]
+
+
+def _aop_id(aop):
+    identity = _aop_identity(aop)
+    if identity is None:
+        return None
+    return _stable_id("aop", json.dumps(identity, sort_keys=True, separators=(",", ":")))
+
+
+def _autonomy_context(sim, preempt, pick=None, group_id=None):
+    """The sole InteractionContext used to test and execute model-selected AOPs.
 
     ─── SOURCE AND PRIORITY ARE A RESEARCH DECISION, NOT A STYLE ONE ───────────
-    This used to build `SOURCE_AUTONOMY` at `Priority.Low`, queued LAST, which is the worst of the
+    This used to build an engine-autonomy context at `Priority.Low`, queued LAST, which is the worst of the
     available choices for a platform whose entire output is "what did this model decide":
 
       - The game's own autonomy uses that same source. An action our model chose was therefore
@@ -74,51 +212,71 @@ def _autonomy_context(sim):
         cancelled it whenever anything user-directed arrived.
 
     `SOURCE_SCRIPT_WITH_USER_INTENT` is what `is_user_directed` tests for, alongside
-    `SOURCE_PIE_MENU`. Pushing with it means the Sim is doing this because something DECIDED it,
+    `SOURCE_PIE_MENU`. Executing with it means the Sim is doing this because something DECIDED it,
     which is true — and it arms `AUTONOMY_DELAY_AFTER_USER_INTERACTION` (25 sim-minutes), so the
     engine stops choosing for a Sim our model is actively living. That is the same context and
     priority WickedWhims uses to drive non-selected Sims.
 
-    Testing uses the SAME context deliberately: a test that passes under weaker terms than the
-    push would report an action as available and then fail to run it.
+    A build missing any of these exact constants cannot safely run a menu action. It reports an
+    unavailable menu instead of substituting script, autonomy, or numeric source semantics.
     """
     try:
         from interactions.context import InteractionContext, QueueInsertStrategy
         from interactions.priority import Priority
-        # Ordered by preference. `SOURCE_SCRIPT_WITH_USER_INTENT` is the one that counts as
-        # user-directed; `SOURCE_SCRIPT` is the fallback on a build that lacks it; autonomy is the
-        # last resort and is only reached if the interaction module is unrecognisable.
-        source = None
-        for name in ("SOURCE_SCRIPT_WITH_USER_INTENT", "SOURCE_SCRIPT", "SOURCE_AUTONOMY"):
-            source = getattr(InteractionContext, name, None)
-            if source is not None:
-                break
-        if source is None:
-            from interactions.context import InteractionSource
-            source = getattr(InteractionSource, "SCRIPT_WITH_USER_INTENT", None) or getattr(
-                InteractionSource, "AUTONOMY", 1
-            )
-        # NEXT, not LAST: the Sim should start what it just decided to do rather than queue it
-        # behind whatever the engine picked while it was thinking.
+        kwargs = {
+            "insert_strategy": QueueInsertStrategy.NEXT,
+            # Critical is the push pressure for a busy-event reaction; running at High keeps the
+            # new interaction interruptible by a later reaction under the same exact contract.
+            "run_priority": Priority.High,
+        }
+        if pick is not None:
+            kwargs["pick"] = pick
+        if group_id is not None:
+            kwargs["group_id"] = group_id
         return InteractionContext(
-            sim, source, Priority.High, insert_strategy=QueueInsertStrategy.NEXT
+            sim,
+            InteractionContext.SOURCE_SCRIPT_WITH_USER_INTENT,
+            Priority.Critical if preempt else Priority.High,
+            **kwargs
         )
     except Exception:
         return None
 
 
-def _label_for(affordance, target):
+def _render_menu_text(value):
+    try:
+        rendered = str(value)
+        if rendered and "0x" not in rendered and len(rendered) < 60:
+            return rendered
+    except Exception:
+        pass
+    return None
+
+
+def _label_for(affordance, target, aop=None, context=None):
     """Best-effort human-readable label. display_name is a localized-string factory needing tokens;
     if it won't render cleanly we fall back to the affordance's cleaned class name.  # VERIFY"""
+    if aop is not None and context is not None:
+        try:
+            get_name = getattr(affordance, "get_name", None)
+            if callable(get_name):
+                # This is the exact call the native pie-menu serializer makes. Parameters can turn
+                # one tuning into several visibly distinct choices (recipe, recipient, style, ...).
+                rendered = _render_menu_text(get_name(
+                    target, context, **aop.interaction_parameters
+                ))
+                if rendered is not None:
+                    return rendered
+        except Exception:
+            pass
     try:
         dn = getattr(affordance, "display_name", None)
         if dn is not None:
-            s = None
             try:
-                s = str(dn(target)) if callable(dn) else str(dn)
+                s = _render_menu_text(dn(target) if callable(dn) else dn)
             except Exception:
                 s = None
-            if s and "0x" not in s and 0 < len(s) < 60:
+            if s is not None:
                 return s
     except Exception:
         pass
@@ -129,7 +287,7 @@ def _label_for(affordance, target):
     return name.title() if name else "Do something"
 
 
-def describe(affordance, target):
+def describe(affordance, target, action_id=None, aop=None, context=None):
     """THE canonical description of one in-game affordance.
 
     Used for BOTH halves of the loop, deliberately:
@@ -147,101 +305,412 @@ def describe(affordance, target):
     affordance itself, so an interaction added by a pack the mod has never heard of describes
     itself correctly the first time it is seen.
     """
+    # Menu callers supply the exact AOP id. Event callers have no AOP and receive a descriptor id
+    # used only for perception; it is never entered in the resolver cache accepted by `act`.
+    if action_id is None:
+        guid = _guid(affordance)
+        target_ident = _persistent_ident(target)
+        if guid is None or target_ident is None:
+            raise ValueError("affordance description has no canonical identity")
+        action_id = _stable_id("event_affordance", _canonical_json([guid, target_ident]))
     return {
-        "id": _stable_id(
-            getattr(affordance, "__name__", None) or affordance.__class__.__name__,
-            _target_ident(target),
-        ),
-        "label": _label_for(affordance, target),
+        "id": action_id,
+        "label": _label_for(affordance, target, aop=aop, context=context),
         "target": _friendly_target(target),
-        "category": _category_for(affordance),
+        "category": _category_for(affordance, aop=aop),
         "commodities": _commodities_for(affordance),
         "social": _is_sim(target),
     }
 
 
-def _category_for(affordance):
-    for attr in ("category", "pie_menu_category"):
-        c = getattr(affordance, attr, None)
-        if c is not None:
-            nm = getattr(c, "__name__", None) or str(c)
-            return str(nm).replace("PieMenuCategory_", "").replace("_", " ").strip().lower()
+def _category_for(affordance, aop=None):
+    try:
+        parameters = aop.interaction_parameters if aop is not None else {}
+        category = affordance.get_pie_menu_category(**parameters)
+        if category is not None:
+            name = getattr(category, "__name__", None) or str(category)
+            return str(name).replace(
+                "PieMenuCategory_", ""
+            ).replace("_", " ").strip().lower()
+    except Exception:
+        pass
     return ""
 
 
 def _commodities_for(affordance):
     """Best-effort: which needs this interaction advertises (for the drive layer's need scoring).
     Reads the affordance's advertised commodity flags and maps motive stat names to our need
-    labels via the existing sim_context.NEED_NAMES table. Falls back to [] (the LLM reads the
-    label regardless; only the deterministic drive layer needs this).  # VERIFY"""
+    labels by normalising the tuning names themselves. Falls back to [].  # VERIFY"""
     out = set()
     try:
         flags = getattr(affordance, "commodity_flags", None) or ()
         for c in flags:
-            nm = (getattr(c, "__name__", None) or str(c)).lower()
-            for key, friendly in _sc.NEED_NAMES.items():
-                if key.replace("motive_", "") in nm or friendly.lower() in nm:
-                    out.add(friendly.lower())
+            name = _sc.motive_key(c)
+            if name:
+                out.add(name)
     except Exception:
         pass
     return sorted(out)
 
 
-def _iter_affordances(obj):
-    # Fallback ONLY, for a build without `potential_interactions`: the object's own supers.
-    for aff in (getattr(obj, "_super_affordances", None) or ()):
-        yield aff
+def _mark_incomplete(scan_state, reason="scan_incomplete"):
+    if scan_state is not None:
+        scan_state["complete"] = False
+        if reason not in scan_state["reasons"]:
+            scan_state["reasons"].append(reason)
 
 
-def _iter_interaction_pairs(obj, context):
-    """(affordance, target) the engine's pie menu would show for this object — the FULL menu, not
-    just `_super_affordances`. Prefers `obj.potential_interactions(context)`, the exact call EA's own
-    pie menu makes (component + provided + inventory + forwarded affordances), so an interaction that
+def _iter_interaction_pairs(obj, context, scan_state=None):
+    """(affordance, target, AOP) from ``potential_interactions``, the engine's full pie menu.
+
+    This exact call includes component, provided, inventory, and forwarded affordances, so an interaction that
     lives ONLY in a component — a stereo's "Listen", a crafting station's "Resume" — stops being
-    invisible. Degrades to the plain super-affordance walk. Never raises."""
+    invisible. The actual AOP is retained because it owns mixer parameters and the super-interaction
+    relationship; reducing it to `(affordance, target)` changes what the menu offered. A target-build
+    missing this public contract contributes no guessed choices and is reported as partial."""
     gen = getattr(obj, "potential_interactions", None)
     if gen is not None:
         try:
             for aop in gen(context):
                 aff = getattr(aop, "affordance", None)
                 if aff is not None:
-                    yield aff, (getattr(aop, "target", None) or obj)
+                    yield aff, getattr(aop, "target", None), aop
             return
         except Exception:
-            pass
-    for aff in _iter_affordances(obj):
-        yield aff, obj
+            _mark_incomplete(scan_state, "potential_interactions_failed")
+    else:
+        _mark_incomplete(scan_state, "potential_interactions_unavailable")
 
 
-def _phone_pairs(sim, context):
+def _phone_pairs(sim, context, scan_state=None):
     """The ALWAYS-AVAILABLE menu the Sim carries no matter what is nearby: the phone — call, text,
     order food/services, travel, browse, selfie. `sim.potential_phone_interactions(context)` is the
-    game's own phone menu, trusted as-is (re-testing a curated menu would only wrongly drop valid
-    options). Degrades to nothing. Never raises."""
+    game's own phone menu. Every yielded option is still re-tested by `_record`, just like object,
+    inventory and panel options. Degrades to nothing. Never raises."""
     gen = getattr(sim, "potential_phone_interactions", None)
     if gen is None:
+        _mark_incomplete(scan_state, "phone_menu_unavailable")
         return
     try:
         for aop in gen(context):
             aff = getattr(aop, "affordance", None)
             if aff is not None:
-                yield aff, (getattr(aop, "target", None) or sim)
+                yield aff, getattr(aop, "target", None), aop
+    except Exception:
+        _mark_incomplete(scan_state, "phone_menu_failed")
+
+
+def _inventory_objects(sim, scan_state=None):
+    inv = getattr(sim, "inventory_component", None)
+    if inv is None:
+        return []
+    try:
+        return list(inv)
+    except Exception:
+        _mark_incomplete(scan_state, "inventory_scan_failed")
+        return []
+
+
+def _panel_sources(sim_info):
+    """Objects that may publish panel/phone-style AOPs on this game build.
+
+    Optional services are discovered independently. A missing calendar pack must not suppress club
+    actions, and a missing club pack must not suppress a career tracker's interactions.
+    """
+    sources = []
+    for attr in ("aspiration_tracker", "satisfaction_tracker", "career_tracker"):
+        source = getattr(sim_info, attr, None)
+        if source is not None and getattr(source, "potential_interactions", None) is not None:
+            sources.append(source)
+    return sources
+
+
+def _panel_pairs(sim_info, context, scan_state=None):
+    """Dynamic panel-owned interactions; no action-name catalogue."""
+    for source in _panel_sources(sim_info):
+        for affordance, target, aop in _iter_interaction_pairs(source, context, scan_state):
+            yield affordance, target, aop
+
+
+def _reward_actions(sim_info, scan_state=None):
+    """Affordable, valid entries from the game's live satisfaction-reward store."""
+    tracker = getattr(sim_info, "satisfaction_tracker", None)
+    if tracker is None:
+        return []
+    try:
+        points = int(tracker.get_satisfaction_points())
+    except Exception:
+        _mark_incomplete(scan_state)
+        points = 0
+    store = getattr(tracker, "SATISFACTION_STORE_ITEMS", None) or {}
+    try:
+        items = list(store.items())
+    except Exception:
+        _mark_incomplete(scan_state)
+        return []
+    out = []
+    for reward, data in items:
+        try:
+            cost = int(getattr(data, "cost", 0) or 0)
+            guid = int(getattr(reward, "guid64"))
+            valid = getattr(reward, "is_valid", None)
+            if cost > points or (valid is not None and not valid(sim_info)):
+                continue
+            raw = getattr(reward, "__name__", None) or reward.__class__.__name__
+            label = _sc._prettify(str(raw))
+            aid = _stable_id("satisfaction_reward", guid)
+            out.append((
+                {"id": aid, "label": "Claim %s (%s points)" % (label, cost),
+                 "target": "aspiration rewards", "category": "aspiration rewards",
+                 "commodities": [], "social": False},
+                {"kind": "reward", "reward": reward, "reward_id": guid, "cost": cost,
+                 "label": "Claim %s" % label},
+            ))
+        except Exception:
+            _mark_incomplete(scan_state)
+            continue
+    return out
+
+
+def _localized(value, fallback):
+    try:
+        rendered = value() if callable(value) else value
+        text = str(rendered)
+        if text and "0x" not in text:
+            return text
     except Exception:
         pass
+    return fallback
 
 
-def _valid_objects(mgr):
-    if mgr is None:
-        return []
-    gen = getattr(mgr, "get_valid_objects_gen", None)
-    if gen is not None:
-        try:
-            return list(gen())
-        except Exception:
-            pass
+def _club_perk_available(tracker, perk, owner, scan_state=None):
     try:
-        return list(mgr.values())
+        if tracker.is_perk_unlocked(perk):
+            return False
+        if tracker.get_bucks_amount_for_type(perk.associated_bucks_type) < int(perk.unlock_cost):
+            return False
+        for required in (getattr(perk, "required_unlocks", None) or ()):
+            if not tracker.is_perk_unlocked(required):
+                return False
+        for conflict in (getattr(perk, "conflicting_perks", None) or ()):
+            if tracker.is_perk_unlocked(conflict):
+                return False
+        tests = getattr(perk, "available_for_puchase_tests", None)
+        if tests is not None:
+            from event_testing.resolver import SingleSimResolver
+            if not tests.run_tests(resolver=SingleSimResolver(owner)):
+                return False
+        return True
     except Exception:
+        _mark_incomplete(scan_state)
+        return False
+
+
+def _club_actions(sim_info, scan_state=None):
+    """Gathering and affordable perk choices derived from live club state."""
+    try:
+        import services
+        service = services.get_club_service()
+        if service is None:
+            return []
+        clubs = service.get_clubs_for_sim_info(sim_info) or ()
+    except Exception:
+        _mark_incomplete(scan_state)
+        return []
+    out = []
+    for club in clubs:
+        try:
+            cid = int(getattr(club, "club_id"))
+            name = str(getattr(club, "name", None) or _sc._prettify(club.__class__.__name__))
+            gathering = getattr(service, "clubs_to_gatherings_map", {}).get(club)
+            if gathering is None:
+                valid = getattr(club, "is_zone_valid_for_gathering", None)
+                if valid is not None and not valid(services.current_zone_id()):
+                    continue
+                aid = _stable_id("club_start", cid)
+                out.append((
+                    {"id": aid, "label": "Start %s gathering" % name, "target": name,
+                     "category": "club", "commodities": [], "social": True},
+                    {"kind": "club_start", "club": club,
+                     "label": "Start %s gathering" % name},
+                ))
+            elif getattr(club, "leader", None) is sim_info:
+                aid = _stable_id("club_end", cid)
+                out.append((
+                    {"id": aid, "label": "End %s gathering" % name, "target": name,
+                     "category": "club", "commodities": [], "social": True},
+                    {"kind": "club_end", "gathering": gathering,
+                     "label": "End %s gathering" % name},
+                ))
+            tracker = getattr(club, "bucks_tracker", None)
+            if tracker is not None:
+                from clubs.club_tuning import ClubTunables
+                for perk in tracker.all_perks_of_type_gen(ClubTunables.CLUB_BUCKS_TYPE):
+                    if not _club_perk_available(tracker, perk, club, scan_state):
+                        continue
+                    perk_id = int(getattr(perk, "guid64"))
+                    fallback = _sc._prettify(getattr(perk, "__name__", "club perk"))
+                    perk_name = _localized(getattr(perk, "display_name", None), fallback)
+                    cost = int(getattr(perk, "unlock_cost", 0) or 0)
+                    aid = _stable_id("club_perk", "%s|%s" % (cid, perk_id))
+                    out.append((
+                        {"id": aid, "label": "Unlock %s (%s club points)" % (perk_name, cost),
+                         "target": name, "category": "club", "commodities": [], "social": True},
+                        {"kind": "club_perk", "tracker": tracker, "perk": perk, "owner": club,
+                         "label": "Unlock %s" % perk_name},
+                    ))
+        except Exception:
+            _mark_incomplete(scan_state)
+            continue
+    return out
+
+
+def _calendar_actions(sim_info, scan_state=None):
+    """Fully bound plans that execute through the native non-UI situation scheduler."""
+    plans, reasons = calendar_actions.enumerate_plans(sim_info)
+    for reason in reasons:
+        _mark_incomplete(scan_state, reason)
+    out = []
+    for plan in plans:
+        try:
+            aid = _stable_id("calendar_schedule", _canonical_json(plan["identity"]))
+            plan["action_id"] = aid
+            out.append((
+                {"id": aid, "label": plan["label"], "target": "calendar",
+                 "category": "calendar", "commodities": [], "social": True},
+                plan,
+            ))
+        except Exception:
+            _mark_incomplete(scan_state, "calendar_plan_identity_unencodable")
+    return out
+
+
+def _stack_count(item):
+    value = getattr(item, "stack_count", 1)
+    try:
+        value = value() if callable(value) else value
+        return max(1, int(value or 1))
+    except Exception:
+        return 1
+
+
+def _sell_action(item, scan_state=None):
+    """One inventory sale derived from live value; None when the UI forbids deletion."""
+    try:
+        if bool(getattr(item, "non_deletable_by_user", False)):
+            return None
+        item_id = int(getattr(item, "id"))
+        unit_value = int(getattr(item, "current_value", 0) or 0)
+        count = _stack_count(item)
+        value = unit_value * count
+        if value <= 0:
+            return None
+        raw = getattr(item, "catalog_name", None) or item.__class__.__name__
+        name = _sc._prettify(str(raw))
+        aid = _stable_id("inventory_sell", item_id)
+        return (
+            {"id": aid, "label": "Sell %s for §%s" % (name, value), "target": name,
+             "category": "inventory", "commodities": [], "social": False},
+            {"kind": "inventory_sell", "item_id": item_id,
+             "label": "Sell %s" % name},
+        )
+    except Exception:
+        _mark_incomplete(scan_state)
+        return None
+
+
+def _map_navigation_targets(sim_info, scan_state=None):
+    try:
+        mapped = _sc.location_map(sim_info, include_complete=True)
+        if not mapped.get("_complete", False):
+            _mark_incomplete(scan_state, "location_map_incomplete")
+        targets = mapped.get("_targets")
+        if not isinstance(targets, list):
+            _mark_incomplete(scan_state, "location_map_targets_unavailable")
+            return []
+        return targets
+    except Exception:
+        _mark_incomplete(scan_state, "location_map_unavailable")
+        return []
+
+
+def _terrain_navigation_choice(sim, destination, scan_state=None):
+    """Construct and test the exact terrain AOP cached for one semantic map destination."""
+    try:
+        import services
+        from objects.terrain import TerrainPoint
+        from routing import SurfaceIdentifier, SurfaceType
+        from server.pick_info import PickType
+        from server_commands.sim_commands import (
+            CommandTuning,
+            _build_terrain_interaction_target_and_context,
+        )
+        from sims4.math import Vector3
+
+        semantic_id = str(destination["semantic_id"])
+        position = destination["position"]
+        if isinstance(position, (list, tuple)):
+            position = Vector3(*position)
+        level = int(destination["level"])
+        surface = SurfaceIdentifier(
+            services.current_zone_id(), level, SurfaceType.SURFACETYPE_WORLD
+        )
+        target, terrain_context = _build_terrain_interaction_target_and_context(
+            sim, position, surface, PickType.PICK_TERRAIN, TerrainPoint
+        )
+        pick = getattr(terrain_context, "pick", None)
+        group_id = getattr(terrain_context, "group_id", None)
+        if (target is None or pick is None or group_id is None
+                or getattr(pick, "target", None) is not target):
+            _mark_incomplete(scan_state, "navigation_aop_unavailable")
+            return None
+        aop = CommandTuning.TERRAIN_GOHERE_AFFORDANCE.generate_aop(
+            target, terrain_context
+        )
+        exact_target = getattr(aop, "target", None)
+        identity = _aop_identity(aop)
+        if exact_target is not target or identity is None:
+            _mark_incomplete(scan_state, "navigation_aop_unavailable")
+            return None
+        if not aop.test(terrain_context):
+            return None
+        if _aop_identity(aop) != identity:
+            _mark_incomplete(scan_state, "navigation_aop_changed_during_test")
+            return None
+        action_id = _stable_id("navigate", semantic_id)
+        label = str(destination["label"])
+        entry = {
+            "id": action_id,
+            "label": label,
+            "target": str(destination["target_label"]),
+            "category": "navigation",
+            "commodities": [],
+            "social": False,
+        }
+        resolver = {
+            "kind": "navigate",
+            "semantic_id": semantic_id,
+            "target": exact_target,
+            "aop": aop,
+            "identity": identity,
+            "pick": pick,
+            "group_id": group_id,
+            "label": label,
+        }
+        return entry, resolver
+    except Exception:
+        _mark_incomplete(scan_state, "navigation_aop_unavailable")
+        return None
+
+
+def _valid_objects(mgr, scan_state=None):
+    if mgr is None:
+        _mark_incomplete(scan_state)
+        return []
+    try:
+        return list(mgr.get_valid_objects_gen())
+    except Exception:
+        _mark_incomplete(scan_state)
         return []
 
 
@@ -271,84 +740,116 @@ def _proximity_sorted(objs, sim):
 
 
 def _is_sim(obj):
-    return hasattr(obj, "sim_info") or obj.__class__.__name__ == "Sim"
-
-
-def last_snapshot_truncated():
-    """True when the LAST snapshot hit the cap and dropped the farthest objects/actions, OR a scan
-    error left it partial — so the caller can tell the agent the menu is 'what's nearest', not
-    'everything there is'."""
-    return bool(_recent_truncated[0])
+    try:
+        return obj.sim_info.sim_id is not None
+    except Exception:
+        return False
 
 
 def _gather(sim_info, limit):
-    """Runs ON THE SIM THREAD. Returns (actions, cache, truncated). The menu = the always-available
-    phone + the full pie menu of the NEAREST objects + reliable capabilities. `truncated` is True when
-    the cap dropped objects/actions OR a scan error left the menu incomplete — a partial menu must
-    never be reported as complete."""
+    """Runs on the Sim thread. Only the nearby slice is capped."""
     actions = []
     cache = {}
-    truncated = False
+    scan_state = {"complete": True, "reasons": []}
     try:
         import services
-        sim = sim_info.get_sim_instance() if hasattr(sim_info, "get_sim_instance") else None
+        sim = sim_info.get_sim_instance()
         if sim is None:
-            return actions, cache, truncated
-        context = _autonomy_context(sim)
+            return actions, cache, {"status": "unavailable", "reasons": ["sim_unavailable"]}
+        context = _autonomy_context(sim, False)
         if context is None:
-            return actions, cache, truncated
+            return actions, cache, {
+                "status": "unavailable",
+                "reasons": ["interaction_context_unavailable"],
+            }
 
-        def _record(affordance, target):
-            entry = describe(affordance, target)
+        def _record(affordance, target, aop):
+            if aop is None:
+                _mark_incomplete(scan_state, "exact_aop_contract_unavailable")
+                return
+            identity = _aop_identity(aop)
+            if identity is None:
+                _mark_incomplete(scan_state, "aop_identity_unencodable")
+                return
+            action_id = _stable_id(
+                "aop", json.dumps(identity, sort_keys=True, separators=(",", ":"))
+            )
+            try:
+                if not aop.test(context):
+                    return
+            except Exception:
+                _mark_incomplete(scan_state, "aop_test_failed")
+                return
+            if _aop_identity(aop) != identity:
+                _mark_incomplete(scan_state, "aop_changed_during_test")
+                return
+            entry = describe(
+                affordance, target, action_id=action_id, aop=aop, context=context
+            )
             if entry["id"] in cache:
                 return
             actions.append(entry)
-            cache[entry["id"]] = {"kind": "affordance", "affordance": affordance,
-                                  "target": target, "label": entry["label"]}
+            cache[entry["id"]] = {"kind": "aop",
+                                  # AOP.target is a weak reference. Keeping target beside the AOP
+                                  # makes the exact menu choice executable after an HTTP round-trip.
+                                  "target": target, "aop": aop,
+                                  "identity": identity, "label": entry["label"]}
 
-        # ALWAYS-AVAILABLE FIRST — the phone travels with the Sim and must never be crowded out of the
-        # action cap by a cluttered room.
-        for affordance, target in _phone_pairs(sim, context):
-            if len(actions) >= limit:
-                truncated = True
-                break
-            _record(affordance, target)
+        # Carried surfaces are complete and cannot be crowded out by a cluttered room.
+        for affordance, target, aop in _phone_pairs(sim, context, scan_state):
+            _record(affordance, target, aop)
+        for item in _inventory_objects(sim, scan_state):
+            for affordance, target, aop in _iter_interaction_pairs(item, context, scan_state):
+                _record(affordance, target, aop)
+            sell = _sell_action(item, scan_state)
+            if sell is not None and sell[0]["id"] not in cache:
+                actions.append(sell[0])
+                cache[sell[0]["id"]] = sell[1]
+        for affordance, target, aop in _panel_pairs(sim_info, context, scan_state):
+            _record(affordance, target, aop)
+        for entry, resolver in (_reward_actions(sim_info, scan_state)
+                                + _club_actions(sim_info, scan_state)
+                                + _calendar_actions(sim_info, scan_state)):
+            if entry["id"] not in cache:
+                actions.append(entry)
+                cache[entry["id"]] = resolver
+        for destination in _map_navigation_targets(sim_info, scan_state):
+            choice = _terrain_navigation_choice(sim, destination, scan_state)
+            if choice is None:
+                continue
+            entry, resolver = choice
+            if entry["id"] not in cache:
+                actions.append(entry)
+                cache[entry["id"]] = resolver
 
-        # Nearby objects, NEAREST FIRST, full pie menu each, re-tested against the Sim. The Sim itself
-        # is removed BEFORE the cap so it never costs a real object its slot.
+        nearby_count = 0
         mgr = services.object_manager()
-        nearest = _proximity_sorted([o for o in _valid_objects(mgr) if o is not sim], sim)
+        nearest = _proximity_sorted(
+            [o for o in _valid_objects(mgr, scan_state) if o is not sim], sim
+        )
         if len(nearest) > _MAX_OBJECTS:
-            truncated = True
+            _mark_incomplete(scan_state, "nearby_object_cap")
         for obj in nearest[:_MAX_OBJECTS]:
-            if len(actions) >= limit:
-                truncated = True
+            if nearby_count >= limit:
+                _mark_incomplete(scan_state, "nearby_action_cap")
                 break
-            for affordance, target in _iter_interaction_pairs(obj, context):
-                if len(actions) >= limit:
-                    truncated = True
+            for affordance, target, aop in _iter_interaction_pairs(obj, context, scan_state):
+                if nearby_count >= limit:
+                    _mark_incomplete(scan_state, "nearby_action_cap")
                     break
-                try:
-                    if not sim.test_super_affordance(affordance, target, context):  # VERIFY truthiness
-                        continue
-                except Exception:
-                    continue
-                _record(affordance, target)
-
-        # Reliable non-affordance capabilities, surfaced as ordinary menu items.
-        for cap in _capabilities(sim_info):
-            if len(actions) >= limit:
-                truncated = True
-                break
-            aid = _stable_id("cap", cap["kind"])
-            actions.append(dict(cap["menu"], id=aid))
-            cache[aid] = {"kind": cap["kind"], "affordance": None, "target": None,
-                          "label": cap["menu"]["label"]}
+                before = len(actions)
+                _record(affordance, target, aop)
+                if len(actions) > before:
+                    nearby_count += 1
     except Exception:
         # A scan that aborted mid-way built a PARTIAL menu — never let the caller report it complete,
         # or the agent reads a cut-short list as 'all there is'.
-        truncated = True
-    return actions, cache, truncated
+        if actions:
+            _mark_incomplete(scan_state, "action_scan_failed")
+        else:
+            return actions, cache, {"status": "unavailable", "reasons": ["action_scan_failed"]}
+    status = "ready" if scan_state["complete"] else "partial"
+    return actions, cache, {"status": status, "reasons": list(scan_state["reasons"])}
 
 
 def _friendly_target(obj):
@@ -362,167 +863,234 @@ def _friendly_target(obj):
         return ""
 
 
-def _capabilities(sim_info):
-    """Reliable capabilities that aren't plain affordances. Only surfaced when actually available."""
-    caps = []
-    try:
-        ct = getattr(sim_info, "career_tracker", None)
-        careers = getattr(ct, "careers", None) if ct is not None else None
-        if ct is not None and careers:
-            career = None
-            try:
-                career = next(iter(ct))
-            except Exception:
-                vals = list(careers.values()) if hasattr(careers, "values") else list(careers)
-                career = vals[0] if vals else None
-            available = True
-            try:
-                if hasattr(ct, "available_for_work") and career is not None:
-                    available = bool(ct.available_for_work(career))
-            except Exception:
-                available = True
-            if career is not None and available:
-                caps.append({
-                    "kind": "go_to_work",
-                    "menu": {"label": "Go to work", "target": career.__class__.__name__.replace("_", " "),
-                             "category": "career", "commodities": [], "social": False},
-                })
-    except Exception:
-        pass
-    return caps
+def _health_payload(health):
+    return {"status": health["status"], "reasons": list(health["reasons"])}
 
 
-def snapshot(sim_info, limit=_DEFAULT_LIMIT):
+def snapshot(sim_info, limit=_DEFAULT_LIMIT, fresh=False):
     """Enumerate available actions for ONE Sim. Cached PER SIM for a short TTL so rapid successive
     events don't re-scan — a household drives every Sim, and one Sim's menu must NEVER be served for
-    another. Returns a JSON-serializable list of action dicts (without resolvers)."""
-    global _cache
+    another. Menu health distinguishes a valid empty menu from partial and unavailable scans."""
     now = time.time()
     key = _sim_key(sim_info)
     cached = _last_snapshot.get(key)
-    if cached is not None and now - cached["ts"] < _SNAPSHOT_TTL_S and cached["actions"]:
-        _recent_truncated[0] = cached["truncated"]
-        return list(cached["actions"])
+    if not fresh and cached is not None and now - cached["ts"] < _SNAPSHOT_TTL_S:
+        return {"available_actions": list(cached["actions"]),
+                "available_actions_health": _health_payload(cached["health"])}
     ok, result = game_thread.run_on_sim_thread_sync(lambda: _gather(sim_info, limit), timeout=6.0)
     if not ok or not result:
-        return []
-    actions, cache, truncated = result
+        health = {"status": "unavailable", "reasons": ["sim_thread_unavailable"]}
+        return {"available_actions": [], "available_actions_health": health}
+    actions, cache, health = result
     # Merge into the accumulating cache (ids are stable, so present affordances just refresh). This
     # keeps an in-flight id resolvable even if newer snapshots ran during a slow round-trip. Bound it.
-    if len(_cache) > _CACHE_CAP:
-        _cache = dict(cache)
+    existing = _cache.setdefault(key, {})
+    if len(existing) > _CACHE_CAP:
+        _cache[key] = dict(cache)
     else:
-        _cache.update(cache)
-    _last_snapshot[key] = {"ts": now, "actions": actions, "truncated": truncated}
-    _recent_truncated[0] = truncated
-    return list(actions)
+        existing.update(cache)
+    _last_snapshot[key] = {"ts": now, "actions": actions, "health": health}
+    return {"available_actions": list(actions),
+            "available_actions_health": _health_payload(health)}
 
 
-def _resolve(action_id):
-    return _cache.get(action_id)
+def _resolve(sim_info, action_id):
+    return _cache.get(_sim_key(sim_info), {}).get(action_id)
 
 
-def _wire_finish_callback(res, sim_info, action_id):
-    """When our own pushed interaction finishes NATURALLY, emit a `queue_idle` tagged with the action
-    that caused it, so the agent's next turn reads as the consequence of this one.
-
-    VERIFIED (docs/AUTONOMY-api-verified.md): `push_super_affordance` returns an `EnqueueResult` whose
-    `.interaction` is the live Interaction; `register_on_finishing_callback(cb)` calls `cb(interaction)`
-    when it ends (all end types), and `is_finishing_naturally` distinguishes a clean finish from an
-    interrupt — EA does exactly this in `rabbit_hole_service.py`. The callback can fire more than once,
-    so a fire-once flag guards it. Everything getattr/try-guarded; degrades to the plain (untagged)
-    loop, never raises on the sim thread. Interrupts/cancels are left to the outcome status.
-    """
+def _is_idle(sim):
+    q = getattr(sim, "queue", None)
+    if q is None:
+        return True
     try:
+        return getattr(q, "running", None) is None and len(q) == 0
+    except Exception:
+        return getattr(q, "running", None) is None
+
+
+def _wire_finish_callback(res, sim_info, dispatch_id, label):
+    """Report natural completion after the queue settles; the coordinator owns delivery."""
+    try:
+        if not dispatch_id:
+            return
+        zone_generation = game_thread.generation()
+        if zone_generation is None:
+            return
+        from interactions.interaction_finisher import FinishingType
+
         interaction = getattr(res, "interaction", None)
         register = getattr(interaction, "register_on_finishing_callback", None)
-        if interaction is None or register is None:
+        unregister = getattr(interaction, "unregister_on_finishing_callback", None)
+        if (interaction is None or not callable(register)
+                or not callable(unregister)):
             return
-        fired = {"done": False}
+        if not dispatch_coordinator.register(
+                dispatch_id, sim_info, label, zone_generation):
+            return
 
-        def _on_finish(finished, _aid=action_id, _si=sim_info, _flag=fired):
-            if _flag["done"]:
+        invoked = [False]
+
+        def _on_finish(
+                _finished, _dispatch_id=dispatch_id, _si=sim_info):
+            if invoked[0]:
                 return
-            _flag["done"] = True
+            invoked[0] = True
             try:
-                # Default FALSE: an unknown end type is treated as an interrupt, not a phantom
-                # "you finished X". A genuine natural finish still emits where the attribute exists.
-                if getattr(finished, "is_finishing_naturally", False):
-                    from . import event_hooks
-                    event_hooks.emit_queue_idle(sim_info=_si, caused_by=_aid)
+                unregister(_on_finish)
             except Exception:
                 pass
+            natural = getattr(interaction, "finishing_type", None) == FinishingType.NATURAL
 
-        register(_on_finish)
+            def _report_terminal_outcome():
+                if natural:
+                    _last_snapshot.pop(_sim_key(_si), None)
+                    dispatch_coordinator.finished(_dispatch_id)
+                else:
+                    dispatch_coordinator.interrupted(_dispatch_id)
+
+            game_thread.submit(_report_terminal_outcome, generation=zone_generation)
+
+        try:
+            register(_on_finish)
+        except Exception:
+            dispatch_coordinator.abandon(dispatch_id)
+            raise
     except Exception:
         pass
 
 
-def execute(sim_info, action_id):
-    """Run the chosen action ON THE SIM THREAD. Re-tests validity (the world may have moved since
-    the menu was built) and executes; returns a JSON-serializable result dict."""
-    entry = _resolve(action_id)
+def execute_on_thread(sim_info, action_id, dispatch_id, preempt):
+    """Run one current-menu action. Caller owns Sim-thread marshalling."""
+    entry = _resolve(sim_info, action_id)
     if entry is None:
         return {"status": "unavailable", "action_id": action_id, "warning": "action no longer in menu"}
-
-    if entry["kind"] == "go_to_work":
-        return _run_go_to_work(sim_info)
-
-    def _do():
-        sim = sim_info.get_sim_instance() if hasattr(sim_info, "get_sim_instance") else None
-        if sim is None or not hasattr(sim, "push_super_affordance"):
-            return {"status": "unavailable", "action_id": action_id}
-        context = _autonomy_context(sim)
+    sim = sim_info.get_sim_instance()
+    if sim is None:
+        return {"status": "unavailable", "action_id": action_id}
+    res = None
+    if entry["kind"] == "reward":
+        tracker = getattr(sim_info, "satisfaction_tracker", None)
+        try:
+            reward = entry["reward"]
+            store = getattr(tracker, "SATISFACTION_STORE_ITEMS", None) or {}
+            data = store.get(reward)
+            if data is None:
+                return {"status": "gone", "action_id": action_id, "label": entry["label"]}
+            cost = int(getattr(data, "cost", 0) or 0)
+            before = int(tracker.get_satisfaction_points())
+            if before < cost or not reward.is_valid(sim_info):
+                return {"status": "gone", "action_id": action_id, "label": entry["label"]}
+            tracker.purchase_satisfaction_reward(entry["reward_id"])
+            after = int(tracker.get_satisfaction_points())
+            tracker.send_satisfaction_reward_list()
+            ok = after == before - cost
+        except Exception as e:
+            return {"status": "failed", "action_id": action_id, "error": str(e)[:120]}
+    elif entry["kind"] == "club_start":
+        try:
+            import services
+            service = services.get_club_service()
+            service.start_gathering(entry["club"], invited_sims=(sim_info,))
+            ok = entry["club"] in getattr(service, "clubs_to_gatherings_map", {})
+        except Exception as e:
+            return {"status": "failed", "action_id": action_id, "error": str(e)[:120]}
+    elif entry["kind"] == "club_end":
+        try:
+            entry["gathering"]._self_destruct()
+            ok = True
+        except Exception as e:
+            return {"status": "failed", "action_id": action_id, "error": str(e)[:120]}
+    elif entry["kind"] == "club_perk":
+        try:
+            if not _club_perk_available(entry["tracker"], entry["perk"], entry["owner"]):
+                return {"status": "gone", "action_id": action_id, "label": entry["label"]}
+            ok = bool(entry["tracker"].pay_for_and_unlock_perk(entry["perk"]))
+        except Exception as e:
+            return {"status": "failed", "action_id": action_id, "error": str(e)[:120]}
+    elif entry["kind"] == "calendar_schedule":
+        result = calendar_actions.execute_plan(entry, sim_info)
+        _last_snapshot.pop(_sim_key(sim_info), None)
+        return result
+    elif entry["kind"] == "inventory_sell":
+        try:
+            from bucks.bucks_enums import BucksType
+            from protocolbuffers import Consts_pb2
+            inv = getattr(sim, "inventory_component", None)
+            item = next((x for x in _inventory_objects(sim)
+                         if int(getattr(x, "id", -1)) == entry["item_id"]), None)
+            if item is None or bool(getattr(item, "non_deletable_by_user", False)):
+                return {"status": "gone", "action_id": action_id, "label": entry["label"]}
+            count = _stack_count(item)
+            value = int(getattr(item, "current_value", 0) or 0) * count
+            tags = frozenset(item.get_tags())
+            removed = inv.try_remove_object_by_id(entry["item_id"], count=count, sold=True)
+            if not removed:
+                return {"status": "failed", "action_id": action_id, "label": entry["label"]}
+            sim_info.household.add_currency_amount(
+                BucksType.INVALID,
+                value,
+                Consts_pb2.TELEMETRY_OBJECT_SELL,
+                sim_info,
+                tags=tags,
+            )
+            import services
+            services.get_reset_and_delete_service().trigger_batch_destroy([item])
+            ok = True
+        except Exception as e:
+            return {"status": "failed", "action_id": action_id, "error": str(e)[:120]}
+    elif entry["kind"] == "navigate":
+        pick = entry.get("pick")
+        group_id = entry.get("group_id")
+        if (pick is None or group_id is None
+                or getattr(pick, "target", None) is not entry.get("target")):
+            return {"status": "gone", "action_id": action_id, "label": entry["label"]}
+        context = _autonomy_context(sim, preempt, pick=pick, group_id=group_id)
         if context is None:
             return {"status": "unavailable", "action_id": action_id}
-        affordance, target = entry["affordance"], entry["target"]
+        aop = entry["aop"]
         try:
-            if not sim.test_super_affordance(affordance, target, context):   # re-validate  # VERIFY
+            if (_aop_identity(aop) != entry["identity"]
+                    or getattr(aop, "target", None) is not entry["target"]):
+                return {"status": "gone", "action_id": action_id, "label": entry["label"]}
+            res = aop.test_and_execute(context)
+            if not getattr(res, "test_result", False):
                 return {"status": "gone", "action_id": action_id, "label": entry["label"]}
         except Exception:
-            pass
-        res = sim.push_super_affordance(affordance, target, context)
-        ok = bool(res)
-        if ok:
-            # Hold the live interaction and wake the agent when it FINISHES, so it reads the
-            # consequence of what it just did ("you finished taking a shower — what now?"). The
-            # immediate result below is still just "the push was accepted".
-            _wire_finish_callback(res, sim_info, action_id)
-        return {"status": "acted" if ok else "failed", "action_id": action_id, "label": entry["label"]}
-
-    ran, res = game_thread.run_on_sim_thread_sync(_do, timeout=6.0)
-    return res if ran else {"status": "failed", "action_id": action_id, "warning": str(res)[:120]}
-
-
-def _run_go_to_work(sim_info):
-    """Career 'go to work' capability — a direct verified career-tracker call, not an affordance."""
-    def _do():
-        ct = getattr(sim_info, "career_tracker", None)
-        if ct is None:
-            return {"status": "no_career"}
+            return {"status": "gone", "action_id": action_id, "label": entry["label"]}
+        ok = bool(getattr(res, "execute_result", False))
+    elif entry["kind"] == "aop":
+        context = _autonomy_context(sim, preempt)
+        if context is None:
+            return {"status": "unavailable", "action_id": action_id}
+        aop = entry["aop"]
         try:
-            career = next(iter(ct))
+            if (_aop_identity(aop) != entry["identity"]
+                    or getattr(aop, "target", None) is not entry["target"]):
+                return {"status": "gone", "action_id": action_id, "label": entry["label"]}
+            res = aop.test_and_execute(context)
+            if not getattr(res, "test_result", False):
+                return {"status": "gone", "action_id": action_id, "label": entry["label"]}
         except Exception:
-            careers = getattr(ct, "careers", None)
-            vals = list(careers.values()) if careers and hasattr(careers, "values") else []
-            if not vals:
-                return {"status": "no_career"}
-            career = vals[0]
-        try:
-            if hasattr(ct, "available_for_work") and not ct.available_for_work(career):
-                return {"status": "not_available"}
-        except Exception:
-            pass
-        try:
-            if hasattr(career, "can_work_early") and career.can_work_early():
-                career.go_to_work_early()
-                return {"status": "acted", "label": "Go to work"}
-            if hasattr(career, "put_sim_in_career_rabbit_hole"):
-                career.put_sim_in_career_rabbit_hole()
-                return {"status": "acted", "label": "Go to work"}
-        except Exception as e:
-            return {"status": "failed", "error": str(e)[:120]}
-        return {"status": "unsupported"}
+            return {"status": "gone", "action_id": action_id, "label": entry["label"]}
+        ok = bool(getattr(res, "execute_result", False))
+    else:
+        return {"status": "failed", "action_id": action_id, "error": "unknown action kind"}
+    if ok and res is not None:
+        _wire_finish_callback(res, sim_info, dispatch_id, entry["label"])
+    _last_snapshot.pop(_sim_key(sim_info), None)
+    return {"status": "acted" if ok else "failed", "action_id": action_id,
+            "label": entry["label"]}
 
-    ran, res = game_thread.run_on_sim_thread_sync(_do, timeout=8.0)
-    return res if ran else {"status": "failed", "warning": str(res)[:120]}
+
+def fresh_state_on_thread(sim_info, limit=_DEFAULT_LIMIT):
+    actions, cache, health = _gather(sim_info, limit)
+    key = _sim_key(sim_info)
+    _cache[key] = cache
+    _last_snapshot[key] = {"ts": time.time(), "actions": actions, "health": health}
+    return {"available_actions": actions,
+            "available_actions_health": _health_payload(health)}
+
+
+def clear():
+    _cache.clear()
+    _last_snapshot.clear()

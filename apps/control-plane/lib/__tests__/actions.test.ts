@@ -1,10 +1,11 @@
 /**
- * Safety-gate parity tests. These assert the properties in docs/PORTING.md §F — the ones a
+ * Safety-gate tests. These assert the properties in docs/ARCHITECTURE.md §3/§9 — the ones a
  * rewrite most plausibly loses.
  */
 import { describe, expect, it } from 'vitest'
 import {
-  bestAction, countBlocked, isBlocked, needsPct, parseActions, rankActions, safeActCalls,
+  availableActionSchema, bestAction, countBlocked, interpretAutonomousOutput, isBlocked, needsPct,
+  rankActions, safeActCalls,
 } from '../actions'
 
 const act = (o: Partial<Parameters<typeof isBlocked>[0]> & { id: string }) => ({
@@ -41,20 +42,26 @@ describe('safeActCalls — the gate on model output', () => {
   const menu = [act({ id: 'a1', label: 'Eat' })]
 
   it('keeps an id that was on the menu', () => {
+    expect(safeActCalls([{
+      name: 'act', args: { action_id: 'a1', reason: 'I eat because I am hungry.' },
+    }], menu)).toHaveLength(1)
+  })
+
+  it('owns offered-id safety only and leaves prose interpretation to the output boundary', () => {
     expect(safeActCalls([{ name: 'act', args: { action_id: 'a1' } }], menu)).toHaveLength(1)
   })
 
   it('DROPS an id that was never offered (hallucinated)', () => {
-    expect(safeActCalls([{ name: 'act', args: { action_id: 'nope' } }], menu)).toHaveLength(0)
+    expect(safeActCalls([{ name: 'act', args: { action_id: 'nope' } }], menu)).toEqual([])
   })
 
   it('drops a blocked id even if the model names it', () => {
     // Shaping the menu is not enough — this is the layer that actually stops it.
-    expect(safeActCalls([{ name: 'act', args: { action_id: 'blocked' } }], menu)).toHaveLength(0)
+    expect(safeActCalls([{ name: 'act', args: { action_id: 'blocked' } }], menu)).toEqual([])
   })
 
   it('drops non-act tools', () => {
-    expect(safeActCalls([{ name: 'delete_sim', args: { action_id: 'a1' } }], menu)).toHaveLength(0)
+    expect(safeActCalls([{ name: 'delete_sim', args: { action_id: 'a1' } }], menu)).toEqual([])
   })
 
   it('tolerates null/empty', () => {
@@ -75,38 +82,73 @@ describe('safeActCalls — the gate on model output', () => {
       act({ id: 'a2', label: 'Sleep' }),
       act({ id: 'a3', label: 'Shower' }),
     ]
-    const calls = safeActCalls(
+    const selection = safeActCalls(
       [
-        { name: 'act', args: { action_id: 'a1' } },
-        { name: 'act', args: { action_id: 'a2' } },
-        { name: 'act', args: { action_id: 'a3' } },
+        { name: 'act', args: { action_id: 'a1', reason: 'I eat.' } },
+        { name: 'act', args: { action_id: 'a2', reason: 'I sleep.' } },
+        { name: 'act', args: { action_id: 'a3', reason: 'I shower.' } },
       ],
       bigMenu,
     )
 
-    expect(calls).toHaveLength(1)
+    expect(selection).toHaveLength(1)
     // The FIRST one, not an arbitrary one — the Sim acts on its first impulse.
-    expect(calls[0]?.args?.['action_id']).toBe('a1')
+    expect(selection[0]?.args?.['action_id']).toBe('a1')
   })
 
   it('takes the first VALID act, skipping an invalid one that preceded it', () => {
     const bigMenu = [act({ id: 'a1', label: 'Eat' }), act({ id: 'a2', label: 'Sleep' })]
-    const calls = safeActCalls(
+    const selection = safeActCalls(
       [
-        { name: 'act', args: { action_id: 'hallucinated' } },
-        { name: 'act', args: { action_id: 'a2' } },
+        { name: 'act', args: { action_id: 'hallucinated', reason: 'I vanish.' } },
+        { name: 'act', args: { action_id: 'a2', reason: 'I need sleep.' } },
       ],
       bigMenu,
     )
 
     // Arity is capped AFTER validity, never before — capping first would have yielded the
     // hallucinated call and then dropped the only real one, idling a Sim that did choose to act.
-    expect(calls).toHaveLength(1)
-    expect(calls[0]?.args?.['action_id']).toBe('a2')
+    expect(selection[0]?.args?.['action_id']).toBe('a2')
   })
 })
 
-describe('needsPct tolerates what the game sends', () => {
+describe('autonomous authored-output interpretation', () => {
+  const menu = [act({ id: 'a1', label: 'Eat' })]
+
+  it('uses only the tool reason for an act', () => {
+    expect(interpretAutonomousOutput('unrelated text', [{
+      name: 'act', args: { action_id: 'a1', reason: 'I eat because I am hungry.' },
+    }], menu)).toMatchObject({ kind: 'act', sentence: 'I eat because I am hungry.' })
+  })
+
+  it('rejects an offered act without its authored reason as malformed', () => {
+    expect(interpretAutonomousOutput('I eat.', [{
+      name: 'act', args: { action_id: 'a1' },
+    }], menu)).toEqual({ kind: 'malformed', error: 'act call missing authored reason' })
+  })
+
+  it('requires authored noop text and preserves an authored unoffered attempt', () => {
+    expect(interpretAutonomousOutput('   ', [], menu))
+      .toEqual({ kind: 'malformed', error: 'noop missing authored sentence' })
+    expect(interpretAutonomousOutput(null, [{
+      name: 'act', args: { action_id: 'not-offered', reason: 'I teleport away.' },
+    }], menu)).toEqual({ kind: 'rejected_action', sentence: 'I teleport away.' })
+  })
+
+  it('does not reinterpret an act with no action id as noop prose', () => {
+    expect(interpretAutonomousOutput('I do something.', [{
+      id: 'missing-id', name: 'act', args: { reason: 'I do something.' },
+    }], menu)).toEqual({ kind: 'malformed', error: 'act call missing action id' })
+  })
+
+  it('does not reinterpret an unexpected tool call as noop prose', () => {
+    expect(interpretAutonomousOutput('I do something.', [{
+      id: 'wrong-tool', name: 'dance', args: {},
+    }], menu)).toEqual({ kind: 'malformed', error: 'unexpected tool call' })
+  })
+})
+
+describe('needsPct reads only the current numeric need contract', () => {
   it('lowercases keys to match commodities', () => {
     expect(needsPct({ needs: { Hunger: 12, Energy: 80 } })).toEqual({ hunger: 12, energy: 80 })
   })
@@ -115,6 +157,7 @@ describe('needsPct tolerates what the game sends', () => {
     expect(needsPct({ needs: ['hunger'] })).toEqual({})
     expect(needsPct(null)).toEqual({})
     expect(needsPct({ needs: { a: 'x' } })).toEqual({})
+    expect(needsPct({ needs: { Hunger: '12' } })).toEqual({})
   })
 })
 
@@ -135,6 +178,46 @@ describe('ranking and the drive layer', () => {
     expect(ranked[0]?.id).toBe('eat')
   })
 
+  it('matches a critical multiword pack motive to its exact commodity key', () => {
+    const packMenu = [
+      act({ id: 'chat', label: 'Chat', commodities: ['social'] }),
+      act({ id: 'plasma', label: 'Drink Plasma', commodities: ['vampire_power'] }),
+    ]
+    expect(bestAction(
+      packMenu,
+      { needs: { social: 80, vampire_power: 5 } },
+      { threshold: 20 },
+    )?.id).toBe('plasma')
+  })
+
+  it('serves the lowest motive before a compound action for higher motives', () => {
+    const compoundMenu = [
+      act({ id: 'eat', label: 'Eat', commodities: ['hunger'] }),
+      act({ id: 'party', label: 'Party', commodities: ['fun', 'social'] }),
+    ]
+    expect(bestAction(
+      compoundMenu,
+      { needs: { hunger: 0, fun: 19, social: 19 } },
+      { threshold: 20 },
+    )?.id).toBe('eat')
+  })
+
+  it('does not let novelty redirect survival to a less-critical motive', () => {
+    expect(bestAction(
+      menu,
+      { needs: { hunger: 19, fun: 21 } },
+      { threshold: 20, recentIds: ['eat'] },
+    )?.id).toBe('eat')
+  })
+
+  it('does not substitute another motive when the lowest has no safe action', () => {
+    expect(bestAction(
+      [act({ id: 'tv', label: 'Watch TV', commodities: ['fun'] })],
+      { needs: { hunger: 0, fun: 10 } },
+      { threshold: 1 },
+    )).toBeNull()
+  })
+
   it('idles when nothing clears the threshold', () => {
     const top = bestAction(menu, { needs: { hunger: 99, fun: 99 } }, { threshold: 20 })
     expect(top).toBeNull()
@@ -148,11 +231,11 @@ describe('ranking and the drive layer', () => {
   })
 })
 
-describe('parseActions', () => {
-  it('drops malformed entries instead of throwing', () => {
-    expect(parseActions([{ id: 'ok' }, { no_id: true }, null, 'nope'])).toHaveLength(1)
-  })
-  it('returns empty for non-arrays', () => {
-    expect(parseActions(null)).toEqual([])
+describe('available action contract', () => {
+  it('accepts only the exact current descriptor', () => {
+    expect(availableActionSchema.parse(act({ id: 'ok' })).id).toBe('ok')
+    expect(availableActionSchema.safeParse({ id: 'old-minimal-shape' }).success).toBe(false)
+    expect(availableActionSchema.safeParse({ ...act({ id: 'extra' }), alias: 'old' }).success)
+      .toBe(false)
   })
 })

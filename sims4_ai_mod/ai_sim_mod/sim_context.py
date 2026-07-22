@@ -3,7 +3,9 @@
 # The server formats the LLM prompt; this module never builds prose.
 
 import logging
+import math
 import re
+import threading
 
 try:
     import services
@@ -15,16 +17,45 @@ try:
 except ImportError:
     pass
 
-_log = logging.getLogger("simai.sim_context")
+_log = logging.getLogger("sims4ai.sim_context")
+_CONTRACT_LOCK = threading.Lock()
+_CONTRACT_ERRORS = {}
 
-NEED_NAMES = {
-    "motive_hunger":  "Hunger",
-    "motive_energy":  "Energy",
-    "motive_fun":     "Fun",
-    "motive_social":  "Social",
-    "motive_hygiene": "Hygiene",
-    "motive_bladder": "Bladder",
-}
+
+def _contract_failed(stage, error):
+    with _CONTRACT_LOCK:
+        _CONTRACT_ERRORS[str(stage)] = str(error)
+
+
+def _contract_ok(stage):
+    with _CONTRACT_LOCK:
+        _CONTRACT_ERRORS.pop(str(stage), None)
+
+
+def contract_errors():
+    with _CONTRACT_LOCK:
+        return [
+            {"stage": stage, "message": message}
+            for stage, message in sorted(_CONTRACT_ERRORS.items())
+        ]
+
+
+def contract_healthy(stage=None):
+    with _CONTRACT_LOCK:
+        return not _CONTRACT_ERRORS if stage is None else str(stage) not in _CONTRACT_ERRORS
+
+
+def reset_contract_health():
+    with _CONTRACT_LOCK:
+        _CONTRACT_ERRORS.clear()
+
+
+def wire_sim_id(sim_info):
+    """Serialize the target build's positive native SimInfo id into the sole wire identity."""
+    value = getattr(sim_info, "sim_id", None) if sim_info is not None else None
+    if type(value) is not int or value <= 0:
+        raise ValueError("SimInfo.sim_id must be a positive native integer")
+    return str(value)
 
 
 def get_active_sim_info():
@@ -37,11 +68,7 @@ def get_active_sim_info():
     # `active_sim` is the instanced object and is None during a rabbit-hole career, travel, or
     # any off-lot state — exactly the moments this is called — so `client.active_sim.sim_info`
     # raised AttributeError and took the whole context snapshot (and the event) with it.
-    info = getattr(client, "active_sim_info", None)
-    if info is not None:
-        return info
-    sim = getattr(client, "active_sim", None)
-    return getattr(sim, "sim_info", None) if sim is not None else None
+    return client.active_sim_info
 
 
 def household_identity():
@@ -55,16 +82,13 @@ def household_identity():
     if services is None:
         return (None, None)
     try:
-        household = None
-        client = services.client_manager().get_first_client() if services.client_manager() else None
-        if client is not None:
-            household = getattr(client, "household", None)
-        if household is None:
-            household = services.active_household()
+        household = services.active_household()
         if household is None:
             return (None, None)
-        hid = getattr(household, "id", None)
-        name = getattr(household, "name", None)
+        hid = household.id
+        name = household.name
+        if hid is not None and (type(hid) is not int or hid <= 0):
+            raise ValueError("household.id must be a positive native integer")
         return (
             None if hid is None else str(hid),
             None if not name else str(name),
@@ -82,31 +106,23 @@ def household_sim_infos():
     roster the server registers and the Sims the mod drives can never disagree about who lives here.
     """
     if services is None:
-        return []
+        _contract_failed("household_roster", "services.active_household is unavailable")
+        return None
     try:
-        household = None
-        client = services.client_manager().get_first_client() if services.client_manager() else None
-        if client is not None:
-            household = getattr(client, "household", None)
+        household = services.active_household()
         if household is None:
-            household = services.active_household()
-        if household is None:
+            _contract_ok("household_roster")
             return []
-        # `sim_info_gen()` is the documented iterator; the others are fallbacks across game
-        # versions. First one that yields anything wins.
-        for attr in ("sim_info_gen", "sim_infos", "_sim_infos"):
-            got = getattr(household, attr, None)
-            if got is None:
-                continue
-            try:
-                infos = list(got() if callable(got) else got)
-            except Exception:
-                continue
-            if infos:
-                return [i for i in infos if str(getattr(i, "sim_id", "0")) not in ("0", "")]
+        generator = household.sim_info_gen
+        infos = list(generator())
+        for info in infos:
+            wire_sim_id(info)
+        _contract_ok("household_roster")
+        return infos
     except Exception as e:
+        _contract_failed("household_roster", e)
         _log.warning("[Sims4AI] household read failed: %s", e)
-    return []
+        return None
 
 
 def household_roster():
@@ -117,19 +133,16 @@ def household_roster():
     visible. Whether such a Sim can be DRIVEN right now is a separate question, answered per event
     by what the game affords.
 
-    Returns [] on any failure — a roster we could not read must leave the server's existing record
-    alone, never replace it with an empty household.
+    Returns None on contract failure and [] only for a successfully read empty household. Callers
+    must clear their enabled projection on None rather than reusing stale roster state.
     """
-    out = []
-    for info in household_sim_infos():
-        try:
-            out.append({
-                "sim_id": str(getattr(info, "sim_id", "0")),
-                "sim_name": _full_name(info),
-            })
-        except Exception:
-            continue
-    return out
+    infos = household_sim_infos()
+    if infos is None:
+        return None
+    return [
+        {"sim_id": wire_sim_id(info), "sim_name": _full_name(info)}
+        for info in infos
+    ]
 
 
 def _full_name(info):
@@ -150,27 +163,25 @@ def _get_needs(sim_info):
     """Every VISIBLE motive the game tracks for THIS Sim — dynamically, never a frozen list.
 
     The base six plus whatever the Sim's packs/occult add (vampire thirst, werewolf fury, pet needs,
-    …). No hardcoded catalogue: we keep whatever the engine marks visible, prefer its own
-    `is_visible` flag, and fall back to the motive-name signal on a build where that attribute is
-    absent — either way it is the game's own set, not our six. Range is read from the stat, not
-    assumed. `NEED_NAMES` survives only as a friendly-label lookup for the base six (below); it no
-    longer decides WHICH commodities the agent perceives.
+    …). No hardcoded catalogue: we keep exactly what the engine marks with its verified
+    `is_visible` member. Range is read from the stat, not
+    assumed. Wire keys are canonical motive identities; presentation is owned by the server prompt.
     """
     out = {}
     tracker = getattr(sim_info, "commodity_tracker", None)
     if tracker is None:
+        _contract_failed("motives", "commodity_tracker is unavailable")
         return out
     try:
         commodities = list(tracker)
-    except Exception:
+    except Exception as e:
+        _contract_failed("motives", e)
         return out
     for commodity in commodities:
         try:
             stat_type = getattr(commodity, "stat_type", None)
             raw = _tuning_name(stat_type) if stat_type is not None else ""
-            visible = getattr(commodity, "is_visible", None)  # VERIFY: is_visible on live build
-            if visible is None:
-                visible = "motive" in raw.lower()             # dynamic fallback — ALL motives, not 6
+            visible = commodity.is_visible
             if not visible or raw == "":
                 continue
             val = commodity.get_value()
@@ -179,10 +190,14 @@ def _get_needs(sim_info):
             if max_val == min_val:
                 continue
             pct = ((val - min_val) / (max_val - min_val)) * 100
-            label = NEED_NAMES.get(raw.lower()) or _prettify(raw.replace("motive_", "").replace("Motive_", ""))
-            out[label] = round(max(0, min(100, pct)))
-        except Exception:
-            continue
+            key = motive_key(stat_type)
+            if not key:
+                continue
+            out[key] = round(max(0, min(100, pct)))
+        except Exception as e:
+            _contract_failed("motives", e)
+            return {}
+    _contract_ok("motives")
     return out
 
 
@@ -208,10 +223,19 @@ def _prettify(name):
     CamelCase so the label reads as an ordinary phrase, never an engine identifier — the agent
     must never be handed a string that gives away it is looking at game internals."""
     for junk in ("AspirationTrack_", "Aspiration_", "aspiration_", "trait_", "Trait_",
-                 "Mood_", "mood_", "Career_", "career_"):
+                 "Mood_", "mood_", "Career_", "career_", "Situation_", "situation_",
+                 "DramaNode_", "dramaNode_"):
         name = name.replace(junk, "")
     name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)  # BestsellingAuthor -> Bestselling Author
     return name.replace("_", " ").strip().title()
+
+
+def motive_key(value):
+    """Canonical full motive identity shared by perception and affordance commodity flags."""
+    raw = _tuning_name(value) if value is not None else ""
+    raw = re.sub(r"^(?:(?:commodity|statistic|motive)_?)+", "", raw, flags=re.I)
+    raw = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", raw)
+    return re.sub(r"[^a-zA-Z0-9]+", "_", raw).strip("_").lower() if raw else ""
 
 
 def _get_traits(sim_info):
@@ -462,35 +486,207 @@ def _get_queued_actions(sim_info, limit=5):
     return out[:limit]
 
 
-# Map interaction-name keywords -> the commodity they service, so the drive layer can
-# avoid re-queuing an action for a need already being tended (anti-thrash).
-_COMMODITY_KEYWORDS = {
-    "eat": "hunger", "cook": "hunger", "grab": "hunger",
-    "sleep": "energy", "nap": "energy", "sleeping": "energy",
-    "shower": "hygiene", "bath": "hygiene", "wash": "hygiene",
-    "toilet": "bladder", "pee": "bladder",
-    "chat": "social", "talk": "social", "social": "social",
-    "tv": "fun", "play": "fun", "read": "fun", "game": "fun", "computer": "fun",
-}
-
-
-def _serviced_commodities(current_action, queued):
+def _serviced_commodities(sim_info):
     out = set()
-    for label in [current_action, *list(queued or [])]:
-        if not label:
-            continue
-        low = label.lower()
-        for kw, com in _COMMODITY_KEYWORDS.items():
-            if kw in low:
-                out.add(com)
+    try:
+        sim = sim_info.get_sim_instance()
+        queue = getattr(sim, "queue", None)
+        interactions = list(queue or ())
+        running = getattr(queue, "running", None)
+        if running is not None:
+            interactions.append(running)
+        for interaction in interactions:
+            affordance = getattr(interaction, "affordance", None) or interaction.__class__
+            for commodity in (getattr(affordance, "commodity_flags", None) or ()):
+                name = motive_key(commodity)
+                if name:
+                    out.add(name)
+    except Exception:
+        pass
     return sorted(out)
+
+
+def _inventory(sim_info):
+    sim = sim_info.get_sim_instance()
+    if sim is None:
+        return []
+    inventory = sim.inventory_component
+    if inventory is None:
+        return []
+    return [
+        {
+            "name": _prettify(str(getattr(item, "catalog_name", None)
+                                    or item.__class__.__name__)),
+            "count": int(item.stack_count()),
+            "value": int(getattr(item, "current_value", 0) or 0),
+        }
+        for item in inventory
+    ]
+
+
+def _reward_points(sim_info):
+    tracker = getattr(sim_info, "satisfaction_tracker", None)
+    return 0 if tracker is None else int(tracker.get_satisfaction_points())
+
+
+def location_map(sim_info, include_complete=False):
+    """Every floor block, with an interior representative point for Go Here.
+
+    Object positions are not a map: an empty room disappears, and an object's coordinate is often
+    inside its own routing footprint. Build/Buy owns the actual block polygons, including concave
+    rooms and empty areas, so those polygons are the source of both the layout and route targets.
+    """
+    out = {}
+    targets = []
+    complete = True
+    try:
+        import build_buy
+        import random
+        from plex.plex_enums import INVALID_PLEX_ID
+        from sims4.geometry import Polygon, CompoundPolygon, random_uniform_points_in_compound_polygon
+        sim = sim_info.get_sim_instance()
+        zone_id = services.current_zone_id()
+        plex_service = services.get_plex_service()
+        plex_id = plex_service.get_active_zone_plex_id() or INVALID_PLEX_ID
+        blocks = build_buy.get_all_block_polygons(plex_id)
+        for block_id, block_data in blocks.items():
+            poly_data, level = block_data
+            polygons = []
+            for vertices in poly_data:
+                polygon = Polygon(list(reversed(vertices)))
+                polygon.normalize()
+                if polygon.area() > 0:
+                    polygons.append(polygon)
+            if not polygons:
+                continue
+            # EA's own polygon sampler always returns a point inside one of the component
+            # polygons. Sampling the largest component with a deterministic RNG keeps the
+            # advertised destination stable across turns even when a block has disconnected parts.
+            rng = random.Random("%s|%s" % (block_id, level))
+            representative = max(polygons, key=lambda polygon: polygon.area())
+            points = random_uniform_points_in_compound_polygon(
+                CompoundPolygon((representative,)), num=1, random=rng
+            )
+            if not points:
+                continue
+            point = points[0]
+            out[str(block_id)] = {
+                "block_id": str(block_id), "name": "area %s" % block_id,
+                "position": [float(point.x), float(getattr(point, "y", 0.0)), float(point.z)],
+                "level": int(level), "notable": [],
+            }
+            targets.append({
+                "kind": "area",
+                "semantic_id": "area:%s:%s" % (block_id, int(level)),
+                "label": "Go to area %s" % block_id,
+                "target_label": "area %s" % block_id,
+                "position": out[str(block_id)]["position"],
+                "level": int(level),
+            })
+
+        objects = services.object_manager().get_valid_objects_gen()
+        for obj in objects:
+            pos = getattr(obj, "position", None)
+            level = int(getattr(obj, "level", 0) or 0)
+            if pos is None:
+                continue
+            block = build_buy.get_block_id(zone_id, pos, level)
+            row = out.get(str(block))
+            if row is None:
+                continue
+            label = _prettify(obj.__class__.__name__)
+            if label not in row["notable"] and len(row["notable"]) < 8:
+                row["notable"].append(label)
+            if len(row.setdefault("_notable_targets", [])) < 8:
+                ident = getattr(obj, "id", None)
+                if ident is None:
+                    ident = getattr(getattr(obj, "sim_info", None), "sim_id", None)
+                if ident is not None:
+                    row["_notable_targets"].append(obj)
+                    targets.append({
+                        "kind": "object",
+                        "semantic_id": "object:%s" % ident,
+                        "label": "Go to %s" % label,
+                        "target_label": label,
+                        "position": [
+                            float(pos.x), float(getattr(pos, "y", 0.0)), float(pos.z)
+                        ],
+                        "level": level,
+                        "object": obj,
+                    })
+        sim_pos = getattr(sim, "position", None)
+        current = build_buy.get_block_id(zone_id, sim_pos, int(getattr(sim, "level", 0)))
+    except Exception:
+        complete = False
+        out = {}
+        current = None
+    projected = [
+        {"name": row["name"], "notable": list(row["notable"])}
+        for row in out.values()
+    ]
+    result = {"current": "area %s" % current if current is not None else None,
+              "map": projected}
+    if include_complete:
+        result["_complete"] = complete
+        result["_targets"] = targets
+    return result
+
+
+def _calendar():
+    if services is None:
+        return []
+    service_getter = getattr(services, "calendar_service", None)
+    if service_getter is None:
+        return []
+    service = service_getter()
+    if service is None:
+        return []
+    out = []
+    for stored in list(service._event_data_map.values())[:12]:
+        event = stored()
+        if event is None:
+            continue
+        row = {"name": _prettify(_tuning_name(event))}
+        start = event.get_calendar_start_time()
+        if start is not None:
+            row["starts_at"] = str(start)
+        out.append(row)
+    return out
+
+
+def _weather():
+    if services is None:
+        return None
+    service_getter = getattr(services, "weather_service", None)
+    if service_getter is None:
+        return None
+    service = service_getter()
+    if service is None:
+        return None
+    weather_types = service._current_weather_types
+    if not weather_types:
+        return None
+    return ", ".join(_prettify(_tuning_name(value)) for value in weather_types)
+
+
+def _clubs(sim_info):
+    out = []
+    try:
+        service = services.get_club_service()
+        for club in service.get_clubs_for_sim_info(sim_info) or ():
+            name = getattr(club, "name", None) or _prettify(club.__class__.__name__)
+            gathering = getattr(service, "clubs_to_gatherings_map", {}).get(club)
+            out.append({"name": str(name), "gathering": gathering is not None})
+    except Exception:
+        pass
+    return out
 
 
 def _extra_state(sim_info):
     """on_lot / is_idle / at_work — drive the autonomous decision path + dedupe."""
     out = {"on_lot": False, "is_idle": False, "at_work": False}
     try:
-        sim = sim_info.get_sim_instance() if hasattr(sim_info, "get_sim_instance") else None
+        sim = sim_info.get_sim_instance()
         out["on_lot"] = sim is not None
         q = getattr(sim, "queue", None) if sim is not None else None
         if q is not None:
@@ -511,7 +707,14 @@ def _extra_state(sim_info):
 
 
 def _get_world_state():
-    out = {}
+    # These clock members are one exact wire contract. A temporarily unavailable game clock is
+    # represented by null fields, never by omitting keys or changing their types.
+    out = {
+        "day": None,
+        "sim_time": None,
+        "abs_ticks": None,
+        "game_speed": 1,
+    }
     if services is None:
         return out
     try:
@@ -519,13 +722,20 @@ def _get_world_state():
         if clock:
             speed = getattr(clock, "clock_speed", None)
             if speed is not None and hasattr(speed, "value"):
-                out["game_speed"] = speed.value
+                value = speed.value
+                if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                        and math.isfinite(value)):
+                    out["game_speed"] = value
             now = clock.now()
             if now:
                 out["sim_time"] = "%02d:%02d" % (now.hour(), now.minute())
-                out["day"] = str(now.day())
+                day = int(now.day())
+                if day >= 0:
+                    out["day"] = day
                 try:
-                    out["abs_ticks"] = int(now.absolute_ticks())
+                    ticks = int(now.absolute_ticks())
+                    if ticks >= 0:
+                        out["abs_ticks"] = ticks
                 except Exception:
                     pass
         try:
@@ -544,13 +754,13 @@ def _get_world_state():
 def build_context_dict(sim_info):
     """Return a JSON-serializable dict describing the live Sim state."""
     name = "%s %s" % (sim_info.first_name, sim_info.last_name)
-    age = str(sim_info.age) if hasattr(sim_info, "age") else "Unknown"
+    age = str(sim_info.age)
     current_action = _get_current_action(sim_info)
     queued = _get_queued_actions(sim_info)
     extra = _extra_state(sim_info)
     return {
         "sim_name": name,
-        "sim_id": getattr(sim_info, "sim_id", None),
+        "sim_id": wire_sim_id(sim_info),
         "age": age,
         "mood": _get_mood(sim_info),
         "needs": _get_needs(sim_info),
@@ -559,16 +769,22 @@ def build_context_dict(sim_info):
         # these facts, so duplicating them into an editable soul would let the two disagree the
         # moment a Sim gains a trait or finishes an aspiration.
         "aspiration": _get_aspiration(sim_info),
+        "aspiration_reward_points": _reward_points(sim_info),
         "aspiration_options": _get_aspiration_options(sim_info),
         "preferences": _get_preferences(sim_info),
         "skills": _get_skills(sim_info),
         "career": _get_career(sim_info),
         "relationships": _get_relationships(sim_info),
+        "inventory": _inventory(sim_info),
+        "location": location_map(sim_info),
+        "calendar": _calendar(),
+        "weather": _weather(),
+        "clubs": _clubs(sim_info),
         "current_action": current_action,
         "queued_actions": queued,
         "world": _get_world_state(),
         "on_lot": extra["on_lot"],
         "is_idle": extra["is_idle"],
         "at_work": extra["at_work"],
-        "serviced_commodities": _serviced_commodities(current_action, queued),
+        "serviced_commodities": _serviced_commodities(sim_info),
     }

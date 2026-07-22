@@ -17,7 +17,10 @@ def _reset_pump():
     gt._SIM_THREAD_IDENT = None
     gt._ALARM_HANDLE = None
     gt._OWNER = None
+    gt._GENERATION += 1
+    gt._ACTIVE = True
     yield
+    gt._ACTIVE = False
 
 
 def _drainer():
@@ -57,7 +60,9 @@ def test_drain_swallows_job_exceptions():
 def test_run_on_sim_thread_sync_returns_result():
     stop, t = _drainer()
     try:
-        ok, result = gt.run_on_sim_thread_sync(lambda: 21 * 2, timeout=2.0)
+        ok, result = gt.run_on_sim_thread_sync(
+            lambda: 21 * 2, timeout=2.0, generation=gt.generation()
+        )
     finally:
         stop.set()
         t.join(timeout=1)
@@ -84,6 +89,8 @@ def test_start_arms_repeating_alarm():
     sys.modules["alarms"].add_alarm_real_time = _add
     sys.modules["clock"].interval_in_real_seconds = lambda n: ("span", n)
 
+    # `start` is exercised from the between-zones state, not the fixture's alarm-less active pump.
+    gt._ACTIVE = False
     assert gt.start() is True
     assert gt.is_running() is True
     assert calls["repeating"] is True
@@ -94,7 +101,69 @@ def test_start_arms_repeating_alarm():
 
 
 def test_start_returns_false_when_timeservice_down():
+    gt._ACTIVE = False
     sys.modules["alarms"].add_alarm_real_time = lambda *a, **k: None
     sys.modules["clock"].interval_in_real_seconds = lambda n: n
     assert gt.start() is False
     assert gt.is_running() is False
+
+
+def test_stop_contains_cancel_failure_without_an_alarm_module_bridge(monkeypatch, caplog):
+    bridge_calls = []
+
+    class _Handle:
+        @staticmethod
+        def cancel():
+            raise RuntimeError("broken handle")
+
+    gt._ALARM_HANDLE = _Handle()
+    monkeypatch.setattr(
+        sys.modules["alarms"],
+        "cancel_alarm",
+        lambda handle: bridge_calls.append(handle),
+        raising=False,
+    )
+
+    gt.stop()
+
+    assert bridge_calls == []
+    assert gt._ALARM_HANDLE is None
+    assert "broken handle" in caplog.text
+
+
+def test_stopped_generation_rejects_late_background_work():
+    old = gt.generation()
+    gt.stop()
+    assert gt.submit(lambda: None, generation=old) is False
+
+
+def test_old_generation_cannot_run_after_a_new_zone_starts(monkeypatch):
+    old = gt.generation()
+    gt.stop()
+
+    class _Handle:
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(sys.modules["alarms"], "add_alarm_real_time", lambda *_a, **_k: _Handle())
+    monkeypatch.setattr(sys.modules["clock"], "interval_in_real_seconds", lambda n: n)
+    assert gt.start() is True
+    ran = []
+    assert gt.submit(lambda: ran.append("stale"), generation=old) is False
+    assert gt.submit(lambda: ran.append("current"), generation=gt.generation()) is True
+    gt._drain()
+    assert ran == ["current"]
+
+
+def test_background_submit_requires_an_explicit_generation():
+    gt._SIM_THREAD_IDENT = threading.get_ident()
+    accepted = []
+
+    def worker():
+        accepted.append(gt.submit(lambda: None))
+        accepted.append(gt.submit(lambda: None, generation=gt.generation()))
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join(timeout=1)
+    assert accepted == [False, True]

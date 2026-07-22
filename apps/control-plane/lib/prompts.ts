@@ -14,18 +14,18 @@
  *                           player-directed Sim is not living its own life, so that was not an
  *                           arm of the experiment but a corrupted one.
  *   2. CHARACTER SHEET    — who you are, STABLE. Traits, age, career, skills, relationships,
- *                           plus the human-authored profile. Answers "who am I" once, up top,
- *                           so the model never has to re-derive it from scattered state.
+ *                           live aspiration, plus the agent-authored soul. Answers "who am I"
+ *                           once, up top, so identity is not re-derived from scattered state.
  *   3. RIGHT NOW          — VOLATILE. Mood, needs, what you're doing, time, funds. Kept apart
  *                           from identity so "what changed since last turn" is obvious at a
  *                           glance instead of being diffed out of one flat blob.
- *   4. GOALS    — direction.
- *   5. RECENT LIFE        — the last events the Sim carries. THE continuity layer, and the only
- *                           one: there is no separate memory. It is rebuilt from the record every
- *                           turn, never stored, so no model can forget to write it or buy more of
- *                           it by being verbose.
- *   6. ACTION MENU        — what the Sim can actually do right now.
- *   7. EVENT              — LAST, always. The triggering event is the thing the model has to
+ *   4. WHERE YOU ARE      — lot, room, nearby people and objects.
+ *   5. MEMORIES           — compressed period and life-stage memories, written at independently
+ *                           configurable schedule cadences.
+ *   6. RECENT LIFE        — the full unflushed operational decision window. It is rebuilt from
+ *                           `sim.decision_log` every turn; no model chooses what enters it.
+ *   7. ACTION MENU        — what the Sim can actually do right now.
+ *   8. EVENT              — LAST, always. The triggering event is the thing the model has to
  *                           react to, and it sits closest to the generation boundary.
  *
  * The whole design exists so the model spends its attention on "what should I do" rather than
@@ -37,12 +37,10 @@
  * ones that are real.
  *
  * ─── TOLERANT INPUT ──────────────────────────────────────────────────────────
- * `simContext` and `event` come from the GAME. A pack update that changes a shape must degrade a
- * section, never throw out of an unattended run — so everything here is `unknown`-tolerant and
- * skips what it cannot read (same rule as `needsPct` in ./actions).
+ * `simContext` comes from the game. A pack update that changes its shape must degrade a section,
+ * never throw out an unattended run, so context readers are `unknown`-tolerant. Events cross a
+ * separate typed semantic boundary below; the raw game envelope never reaches the prompt builder.
  */
-import { formatActionMenu, type AvailableAction } from './actions'
-
 /* ─── the self-concept ─────────────────────────────────────────────────────── */
 
 export const BASE_PERSONALITY_AUTONOMOUS = `You are a person living your own life.
@@ -58,7 +56,7 @@ Think and speak in short plain sentences, first person, one to three at a time.`
 
 /**
  * The decision preamble for the autonomous path. Only ever appended by
- * {@link buildAutonomousPrompt}: it tells the model that this turn is a REACTION, not a chat.
+ * the autonomous generation variant: it tells the model that this turn is a REACTION, not a chat.
  */
 export const AUTONOMOUS_DECISION = `Something has your attention. Decide what you do about it.
 
@@ -66,7 +64,7 @@ export const AUTONOMOUS_DECISION = `Something has your attention. Decide what yo
 - To do nothing, call nothing. Doing nothing is a real answer, not a failure to answer.
 - EITHER WAY, say it in ONE first-person, present-tense sentence — what you want and why
   ("want to watch tv because I'm restless"; "too tired to cook, letting it pass"). Always give the
-  reason, even when you do nothing. No menu labels, no clock or game words. That one line is what
+  reason, even when you do nothing. No menu labels or clock readouts. That one line is what
   you will remember later.`
 
 
@@ -80,9 +78,8 @@ export const AUTONOMOUS_DECISION = `Something has your attention. Decide what yo
  */
 export function frameIntrusiveThought(message: string): string {
   return (
-    `An intrusive thought surfaces in your mind: "${message}"\n` +
-    'You are living your own life autonomously. You may act on this thought or let it pass — ' +
-    'it is NOT a command and no one is making you do anything.'
+    `An intrusive thought surfaces in your mind: “${message}”\n` +
+    'You may act on this thought or let it pass. It is not an instruction.'
   )
 }
 
@@ -111,15 +108,6 @@ const asStringList = (v: unknown): string[] =>
 
 const trimmed = (v: string | undefined): string => (v ?? '').trim()
 
-/**
- * JSON with non-finite numbers nulled (docs/PORTING.md §B4). `NaN`/`Infinity` are valid JS and
- * invalid JSON; here they would also put the literal token `NaN` in front of the model.
- */
-const safeJson = (v: unknown): string =>
-  JSON.stringify(v, (_k, x: unknown) =>
-    typeof x === 'number' && !Number.isFinite(x) ? null : x
-  ) ?? ''
-
 /* ─── section builders ─────────────────────────────────────────────────────── */
 
 /** Needs are shown with a word, not just a number — models act on "critical!" far more reliably. */
@@ -130,17 +118,24 @@ export function needTag(value: number): string {
   return 'great'
 }
 
+function humanizeEnum(value: string): string {
+  const bare = value.includes('.') ? value.slice(value.lastIndexOf('.') + 1) : value
+  if (bare.toUpperCase() === 'YOUNGADULT') return 'Young Adult'
+  return bare.toLowerCase().replace(/[_-]+/g, ' ').replace(/(^|\s)\w/g, (part) => part.toUpperCase())
+}
+
 export const CHARACTER_SHEET_HEADER = '=== CHARACTER SHEET · who you are (stable) ==='
 export const LIVE_STATE_HEADER = '=== RIGHT NOW · live state (changes constantly) ==='
+export const WHERE_HEADER = '=== WHERE YOU ARE · the place around you ==='
 export const RECENT_LIFE_HEADER = "=== RECENT LIFE · what you've been doing, and why ==="
 export const EVENT_HEADER = '=== EVENT ==='
 
 /**
  * LAYER 1 — the STABLE "who you are" block.
  *
- * Game-authoritative and slow-changing (name/age/traits/career/skills/relationships) plus the
- * human-authored `profile` (backstory + values). Stated once, up top, so the model is not
- * re-deriving its own identity out of live state on every single turn.
+ * Game-authoritative and slow-changing (name/age/traits/career/skills/relationships/aspiration)
+ * plus the agent-authored soul. Stated once, up top, so the model is not re-deriving its own
+ * identity out of live state on every single turn.
  */
 export function formatCharacterSheet(simContext: unknown, soul = ''): string {
   const ctx = asRecord(simContext) ?? {}
@@ -148,7 +143,8 @@ export function formatCharacterSheet(simContext: unknown, soul = ''): string {
 
   const identity: string[] = []
   for (const key of ['sim_name', 'age'] as const) {
-    const v = asTruthyScalar(ctx[key])
+    const raw = asTruthyScalar(ctx[key])
+    const v = key === 'age' && raw !== null ? humanizeEnum(raw) : raw
     if (v !== null) identity.push(v)
   }
   const traits = asStringList(ctx['traits'])
@@ -173,6 +169,8 @@ export function formatCharacterSheet(simContext: unknown, soul = ''): string {
       }
     }
   }
+  const rewardPoints = asScalar(ctx['aspiration_reward_points'])
+  if (rewardPoints !== null) body.push(`Aspiration reward points: ${rewardPoints}`)
 
   const prefs = asRecord(ctx['preferences'])
   if (prefs !== null) {
@@ -245,9 +243,9 @@ export function formatLiveState(simContext: unknown): string {
   if (needs !== null && Object.keys(needs).length > 0) {
     const bars = Object.entries(needs)
       .map(([need, raw]) => {
-        const value = typeof raw === 'number' ? raw : Number(raw)
-        if (!Number.isFinite(value)) return null
-        return `${need} ${value}% ${needTag(value)}`
+        if (typeof raw !== 'number' || !Number.isFinite(raw)) return null
+        const value = raw
+        return `${humanizeEnum(need)}: ${needTag(value)}`
       })
       .filter((x): x is string => x !== null)
     if (bars.length > 0) body.push(`Needs: ${bars.join(' · ')}`)
@@ -259,8 +257,14 @@ export function formatLiveState(simContext: unknown): string {
 
   const world = asRecord(ctx['world']) ?? {}
   const worldBits: string[] = []
-  const simTime = asTruthyScalar(world['sim_time'])
-  if (simTime !== null) worldBits.push(`day ${asScalar(world['day']) ?? '?'}, ${simTime}`)
+  const simTime = world['sim_time']
+  const simDay = world['day']
+  if (typeof simTime === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(simTime)) {
+    const day = typeof simDay === 'number' && Number.isInteger(simDay) && simDay >= 0
+      ? String(simDay)
+      : '?'
+    worldBits.push(`day ${day}, ${simTime}`)
+  }
   // Key presence, not truthiness: a household with §0 is very much worth telling the Sim about.
   if ('household_funds' in world) worldBits.push(`§${asScalar(world['household_funds']) ?? '0'}`)
   const atWork = ctx['at_work']
@@ -270,8 +274,52 @@ export function formatLiveState(simContext: unknown): string {
   if (world['build_mode']) worldBits.push('the walls and furniture around you are being rearranged')
   if (worldBits.length > 0) body.push(worldBits.join(' · '))
 
+  const inventory = ctx['inventory']
+  if (Array.isArray(inventory) && inventory.length > 0) {
+    const held = inventory.map((item) => {
+      const r = asRecord(item)
+      if (r === null) return null
+      const name = asScalar(r['name'])
+      if (name === null) return null
+      const count = typeof r['count'] === 'number' ? r['count'] : 1
+      return count > 1 ? `${name} ×${count}` : name
+    }).filter((x): x is string => x !== null)
+    if (held.length > 0) body.push(`Carrying: ${held.join(', ')}`)
+  }
+
+  const weather = asScalar(ctx['weather'])
+  if (weather !== null) body.push(`Weather: ${weather}`)
+  const calendar = ctx['calendar']
+  if (Array.isArray(calendar)) {
+    const upcoming = calendar.map((x) => asScalar(asRecord(x)?.['name']))
+      .filter((x): x is string => x !== null)
+    if (upcoming.length > 0) body.push(`Coming up: ${upcoming.join(', ')}`)
+  }
+
   if (body.length === 0) return ''
   return `\n\n${LIVE_STATE_HEADER}\n${body.join('\n')}`
+}
+
+export function formatWhereYouAre(simContext: unknown): string {
+  const ctx = asRecord(simContext) ?? {}
+  const location = asRecord(ctx['location'])
+  if (location === null) return ''
+  const body: string[] = []
+  const here = asScalar(location['current'])
+  if (here !== null) body.push(`You are in ${here}.`)
+  const map = location['map']
+  if (Array.isArray(map)) {
+    const places = map.map((place) => {
+      const r = asRecord(place)
+      if (r === null) return null
+      const name = asScalar(r['name'])
+      if (name === null) return null
+      const notable = asStringList(r['notable'])
+      return notable.length === 0 ? name : `${name}: ${notable.join(', ')}`
+    }).filter((x): x is string => x !== null)
+    if (places.length > 0) body.push(`Layout: ${places.join(' · ')}`)
+  }
+  return body.length === 0 ? '' : `\n\n${WHERE_HEADER}\n${body.join('\n')}`
 }
 
 /** LAYER 3a — direction (goals.md + routine.md), in its own labelled place. */
@@ -290,64 +338,124 @@ export function recentLifeLayer(text = ''): string {
   return body === '' ? '' : `\n\n${RECENT_LIFE_HEADER}\n${body}`
 }
 
-/**
- * A recalled memory. Providers return their own shapes, so the text may arrive as a bare string
- * or on a `.text` field — both are accepted rather than making the prompt depend on which
- * provider happens to be configured.
- */
-export interface Memory {
-  text: string
-  score?: number | undefined
-  metadata?: Record<string, unknown> | undefined
-}
+/** A person or thing involved in a witnessed act, expressed without transport flags or ids. */
+export type ModelEventTarget =
+  | { kind: 'you' }
+  | { kind: 'named'; name: string }
 
-
-/** The triggering event. Shape is the mod's, so both fields are read defensively. */
-export interface PromptEvent {
-  type?: unknown
-  payload?: unknown
-}
+/** The only action-result states the current mod can report. */
+export type ModelActionStatus = 'acted' | 'failed' | 'gone' | 'unavailable'
 
 /**
- * Hard ceiling on the rendered event payload.
+ * The semantic projection of an event that the model is allowed to see.
  *
- * The payload is the ONE prompt layer built from a value we do not control: it is whatever the mod
- * put in the body, and on the chat path it is the player's own typed message (`/v1/chat` sets
- * `payload: { message }` with no length bound). Every other layer is derived from our own tables or
- * from an enumerated action menu, and is bounded by construction.
- *
- * Uncapped it is billed, per event, forever, against a per-Sim USD budget — and a long enough
- * payload pushes the layers that carry the Sim's identity toward the edge of the window, so the
- * cheapest text in the prompt evicts the most valuable. 600 chars is what the original builder
- * used; the cap was lost in the port to this module and is restored here.
+ * This is deliberately not the mod's event envelope. Mechanical attribution and transport fields
+ * (ids, hashes, urgency, categories, truncation flags, and autonomy markers) have no representation
+ * here, so the prompt builder cannot accidentally serialize them into the Sim's awareness.
  */
-const MAX_PAYLOAD_CHARS = 600
+export type ModelFacingEvent =
+  | { kind: 'queue_idle'; causedByLabel?: string | null | undefined }
+  | {
+    kind: 'world_action'
+    actorName: string
+    actionLabel: string
+    target?: ModelEventTarget | null | undefined
+  }
+  | { kind: 'action_result'; actionLabel: string; status: ModelActionStatus }
+  | { kind: 'intrusive_thought'; message: string }
+  | { kind: 'heartbeat' }
+  | { kind: 'state_change'; change: string; details: string[] }
+
+/**
+ * Hard ceiling on human-authored event prose.
+ *
+ * An intrusive thought is the one event field whose prose we do not control. The semantic event
+ * projection prevents the rest of the mod envelope from entering this layer at all.
+ *
+ * Uncapped prose is billed, per event, against a per-Sim USD budget and can push the identity
+ * layers toward the edge of the context window. The plain ellipsis bounds it without exposing a
+ * transport-level truncation flag to the model.
+ */
+const MAX_EVENT_PROSE_CHARS = 600
+const MAX_STATE_DETAIL_CHARS = 120
+
+const cleanSemanticText = (value: string): string => value.trim().replace(/\s+/g, ' ')
+
+const boundedEventProse = (value: string): string => {
+  const clean = cleanSemanticText(value)
+  return clean.length > MAX_EVENT_PROSE_CHARS
+    ? `${clean.slice(0, MAX_EVENT_PROSE_CHARS)}…`
+    : clean
+}
+
+const boundedStateDetail = (value: string): string => {
+  const clean = cleanSemanticText(value)
+  return clean.length > MAX_STATE_DETAIL_CHARS
+    ? `${clean.slice(0, MAX_STATE_DETAIL_CHARS - 1)}…`
+    : clean
+}
+
+const actionResultSentence = (event: Extract<ModelFacingEvent, { kind: 'action_result' }>): string => {
+  const label = boundedEventProse(event.actionLabel) || 'That action'
+  switch (event.status) {
+    case 'acted': return `You finished ${label} — what now?`
+    case 'failed': return `${label} did not work — what now?`
+    case 'gone': return `${label} was no longer available — what now?`
+    case 'unavailable': return `${label} is unavailable right now — what now?`
+  }
+}
 
 /**
  * The EVENT block — ALWAYS the final layer of an autonomous prompt.
  *
- * `payload` is rendered only when it has content: `details: {}` is noise that teaches the model
- * the field is usually meaningless.
+ * Only a typed semantic event can enter this boundary. Raw payloads are never inspected or JSON
+ * serialized here.
  */
-export function formatEventBlock(event: PromptEvent | null | undefined): string {
-  const src = asRecord(event) ?? {}
-  const type = asScalar(src['type']) ?? 'event'
-  let block = `\n\n${EVENT_HEADER}\ntype: ${type}`
-  const payload = src['payload']
-  const rec = asRecord(payload)
-  const hasContent = Array.isArray(payload)
-    ? payload.length > 0
-    : rec !== null && Object.keys(rec).length > 0
-  if (hasContent) {
-    const rendered = safeJson(payload) ?? ''
-    // Truncation is MARKED. A silently clipped payload reads to the model as a complete one, so it
-    // answers a question it only saw the first 600 characters of and never signals the shortfall.
-    block +=
-      rendered.length > MAX_PAYLOAD_CHARS
-        ? `\ndetails: ${rendered.slice(0, MAX_PAYLOAD_CHARS)}… (truncated)`
-        : `\ndetails: ${rendered}`
+export function formatEventBlock(event: ModelFacingEvent | null | undefined): string {
+  let text: string
+  switch (event?.kind) {
+    case 'queue_idle': {
+      const causedBy = boundedEventProse(event.causedByLabel ?? '')
+      text = causedBy === ''
+        ? 'You are free to choose what to do next.'
+        : `You finished ${causedBy} — what now?`
+      break
+    }
+    case 'world_action': {
+      const actor = boundedEventProse(event.actorName) || 'Someone nearby'
+      const action = boundedEventProse(event.actionLabel) || 'did something'
+      const target = event.target?.kind === 'you'
+        ? ' involving you'
+        : event.target?.kind === 'named'
+          ? ` involving ${boundedEventProse(event.target.name) || 'something nearby'}`
+          : ''
+      text = `${actor} did this nearby: ${action}${target}.`
+      break
+    }
+    case 'action_result':
+      text = actionResultSentence(event)
+      break
+    case 'intrusive_thought':
+      text = frameIntrusiveThought(boundedEventProse(event.message))
+      break
+    case 'heartbeat':
+      text = 'It has been a quiet moment. What do you want to do?'
+      break
+    case 'state_change': {
+      const change = boundedStateDetail(event.change) || 'something around you changed'
+      const details = event.details
+        .map(boundedStateDetail)
+        .filter(Boolean)
+        .slice(0, 4)
+      text = boundedEventProse(
+        `You notice a change: ${change}.${details.length === 0 ? '' : ` ${details.join(' ')}`}`,
+      )
+      break
+    }
+    default:
+      text = 'Something happened.'
   }
-  return block
+  return `\n\n${EVENT_HEADER}\n${text}`
 }
 
 /* ─── the prompts ──────────────────────────────────────────────────────────── */
@@ -359,59 +467,96 @@ export interface PromptInput {
   soul?: string | undefined
   /** The compressed older past: past stages + earlier weeks. Rendered as the MEMORIES layer. */
   memories?: string | undefined
-  /** The last few journal lines. */
+  /** The full unflushed operational decision window. */
   recentJournal?: string | undefined
-  /**
-   * A pre-formatted menu (what the sidecar passed). Takes precedence over `actions`; supply
-   * whichever you have. Callers holding raw affordances can pass `actions` instead and the menu
-   * is built with the canonical `formatActionMenu` from ./actions.
-   */
+  /** The already safety-filtered, ranked, human-facing action menu. */
   actionMenu?: string | undefined
-  actions?: readonly AvailableAction[] | undefined
+  menuTruncated?: boolean | undefined
 }
 
-const menuOf = (input: PromptInput): string =>
-  input.actionMenu !== undefined && input.actionMenu !== ''
-    ? input.actionMenu
-    : formatActionMenu(input.actions ?? [])
-
-/** The layers shared by both prompts, in their fixed order. Everything empty drops out. */
-const commonLayers = (input: PromptInput): string =>
-  formatCharacterSheet(input.simContext, trimmed(input.soul)) +
-  formatLiveState(input.simContext) +
-  memoriesLayer(trimmed(input.memories)) +
-  recentLifeLayer(trimmed(input.recentJournal)) +
-  menuOf(input)
-
-/**
- * The prompt used outside a decision turn: the same layers, without the decision preamble
- * and without an event.
- *
- * Deliberately the same layered layout as the autonomous prompt, minus the decision preamble and
- * the event: identity and direction must read identically whether the Sim is being chatted with
- * or living on its own, or the two paths drift into two different characters.
- */
-export function buildSystemPrompt(input: PromptInput = {}): string {
-  return BASE_PERSONALITY_AUTONOMOUS + commonLayers(input)
+const menuOf = (input: PromptInput): string => {
+  const menu = input.actionMenu ?? ''
+  if (menu === '') return ''
+  return menu + (input.menuTruncated ? '\nOnly the nearest part of the surrounding menu is shown.' : '')
 }
 
+export interface PromptLayer { name: string; text: string }
+
+export interface GenerationSpec {
+  system: string
+  messages: { role: 'user'; content: string }[]
+  layers: PromptLayer[]
+}
+
+export type GenerationInput =
+  | { kind: 'autonomous'; prompt?: PromptInput; event?: ModelFacingEvent | null | undefined }
+  | { kind: 'period_memory'; prompt?: PromptInput; days: number }
+  | {
+    kind: 'soul_reflection'
+    prompt?: PromptInput
+    currentSoul: string
+    canChooseAmbition: boolean
+  }
+  | {
+    kind: 'stage_summary'
+    prompt?: PromptInput
+    phrase: string
+    priorStages: string
+    stagePeriods: string
+  }
+
+const contextLayers = (input: PromptInput): PromptLayer[] => [
+    { name: 'CHARACTER SHEET', text: formatCharacterSheet(input.simContext, trimmed(input.soul)) },
+    { name: 'RIGHT NOW', text: formatLiveState(input.simContext) },
+    { name: 'WHERE YOU ARE', text: formatWhereYouAre(input.simContext) },
+    { name: 'MEMORIES', text: memoriesLayer(trimmed(input.memories)) },
+    { name: 'RECENT LIFE', text: recentLifeLayer(trimmed(input.recentJournal)) },
+    { name: 'ACTION MENU', text: menuOf(input) },
+  ].filter((layer) => layer.text.trim() !== '')
+
 /**
- * The AUTONOMOUS DECISION prompt.
- *
- * Same layers, wrapped by the decision preamble at the top and the EVENT at the very bottom. The
- * event goes last on purpose: it is what the model must react to, so it sits closest to the
- * generation boundary rather than being buried above the Sim's skill list.
+ * The sole production prompt boundary. Every model call receives the exact system text, messages,
+ * and ordered layer manifest returned here; callers never assemble a second prompt shape.
  */
-export function buildAutonomousPrompt(
-  input: PromptInput & { event?: PromptEvent | null | undefined } = {}
-): string {
-  return (
-    BASE_PERSONALITY_AUTONOMOUS +
-    '\n\n' +
-    AUTONOMOUS_DECISION +
-    commonLayers(input) +
-    formatEventBlock(input.event)
-  )
+export function buildGeneration(input: GenerationInput): GenerationSpec {
+  const prompt = input.prompt ?? {}
+  const autonomous = input.kind === 'autonomous'
+  const systemLayers: PromptLayer[] = [
+    {
+      name: 'SELF',
+      text: autonomous
+        ? `${BASE_PERSONALITY_AUTONOMOUS}\n\n${AUTONOMOUS_DECISION}`
+        : BASE_PERSONALITY_AUTONOMOUS,
+    },
+    ...contextLayers(prompt),
+  ]
+  let final: PromptLayer
+  switch (input.kind) {
+    case 'autonomous':
+      final = { name: 'EVENT', text: formatEventBlock(input.event) }
+      break
+    case 'period_memory':
+      final = { name: 'REFLECTION', text: periodMemoryPrompt(input.days) }
+      break
+    case 'soul_reflection':
+      final = {
+        name: 'REFLECTION',
+        text: reflectionPrompt(input.currentSoul, input.canChooseAmbition),
+      }
+      break
+    case 'stage_summary':
+      final = {
+        name: 'REFLECTION',
+        text: stageSummaryPrompt(input.phrase, input.priorStages, input.stagePeriods),
+      }
+      break
+  }
+  const layers = [...systemLayers, final]
+  return {
+    system: systemLayers.map((layer) => layer.text).join(''),
+    messages: [{ role: 'user', content: final.text.trimStart() }],
+    layers,
+  }
 }
 
 /* ─── the reflection ───────────────────────────────────────────────────────── */
@@ -514,14 +659,14 @@ export function capMemory(text: string): string {
  * The WEEKLY MEMORY prompt — factual, what happened. Distinct from the soul reflection: this is a
  * record to look back on, not a conclusion about who you are.
  */
-export function weeklyMemoryPrompt(): string {
+export function periodMemoryPrompt(days: number): string {
   return [
-    'A week of your life has just passed.',
+    `${days} days of your life have just passed.`,
     '',
     'Write down what actually happened, plainly — what you did, who you saw, what changed, what went '
     + 'well and what went wrong. First person, past tense, a few sentences. This is a record of the '
-    + 'week to look back on later, not a reflection on who you are: keep it to events and facts, and '
-    + 'do not repeat what you already wrote in earlier weeks.',
+    + 'period to look back on later, not a reflection on who you are: keep it to events and facts, and '
+    + 'do not repeat what you already wrote in earlier periods.',
   ].join('\n')
 }
 
@@ -530,10 +675,10 @@ export function weeklyMemoryPrompt(): string {
  * carry. `phrase` is a natural-language stage name ("a child"); the two blocks are the prior-stage
  * memory it already carries and this stage's week-by-week notes.
  */
-export function stageSummaryPrompt(phrase: string, priorStages: string, stageWeeks: string): string {
+export function stageSummaryPrompt(phrase: string, priorStages: string, stagePeriods: string): string {
   const lines = [`That part of your life is over — you are no longer ${phrase}.`, '']
   if (priorStages.trim() !== '') lines.push('What you still carry from before that:', priorStages.trim(), '')
-  if (stageWeeks.trim() !== '') lines.push(`What happened while you were ${phrase}, week by week:`, stageWeeks.trim(), '')
+  if (stagePeriods.trim() !== '') lines.push(`What happened while you were ${phrase}, period by period:`, stagePeriods.trim(), '')
   lines.push(
     'Sum up that whole stretch of your life in a few plain sentences — what mattered, the people, '
     + 'how you changed. Most of the small things are meant to fade now; keep only what you would still '

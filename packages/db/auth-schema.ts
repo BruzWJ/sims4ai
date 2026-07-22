@@ -10,7 +10,7 @@
  *
  * ─── WHY A SEPARATE `auth` SCHEMA ────────────────────────────────────────────
  * `sim.*` is operational and holds provider credentials; `research.*` is the public experimental
- * record, read by the Arena UI through a role granted `research` only (PORTING.md F3). Identity
+ * record, read by the Arena UI through a role granted `research` only (ARCHITECTURE.md §7/§9). Identity
  * belongs to neither: it is the control plane's own bookkeeping, it is the one place a password
  * hash lives, and it must never be reachable from the Arena role. A third schema makes that
  * boundary a `GRANT` rather than a habit.
@@ -58,7 +58,7 @@ const ts = (name: string) => timestamp(name, { withTimezone: true })
  * disagreeing about which tenant owned the Sim, so the human's settings never reached the running
  * one.
  *
- * `id` is text, not uuid: better-auth generates it. Fact-table ids are UUIDv7 (PORTING.md C5);
+ * `id` is text, not uuid: better-auth generates it. Fact-table ids are UUIDv7 (ARCHITECTURE.md §7);
  * this is a dimension key and never joins on id order, so its format is better-auth's business.
  */
 export const user = authSchema.table('user', {

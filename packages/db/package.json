@@ -1,5 +1,5 @@
 {
-  "name": "@simai/db",
+  "name": "@sims4ai/db",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -9,6 +9,7 @@
   "scripts": {
     "generate": "drizzle-kit generate",
     "migrate": "drizzle-kit migrate",
+    "provision:arena": "bun run provision-arena.ts",
     "push": "drizzle-kit push",
     "studio": "drizzle-kit studio --port ${SIMS4AI_STUDIO_PORT:-4983}"
   },

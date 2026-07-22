@@ -48,3 +48,23 @@ def test_a_broken_console_is_logged_not_swallowed(monkeypatch, caplog):
 
     chat_ui.show_cheat_output("important", 1)
     assert "important" in caplog.text
+
+
+def test_notification_failure_logs_and_uses_console_without_an_alternate_dialog(
+        monkeypatch, caplog):
+    import ai_sim_mod.chat_ui as chat_ui
+
+    console = []
+    monkeypatch.setattr(chat_ui, "UiDialogNotification", object)
+    monkeypatch.setattr(
+        chat_ui,
+        "_console",
+        lambda text, connection: console.append((text, connection)),
+    )
+    sim_info = type("SimInfo", (), {"first_name": "Bella", "last_name": "Goth"})()
+
+    chat_ui.show_sim_message(sim_info, "Hello")
+
+    assert "notification failed" in caplog.text
+    assert console == [("[Sims4AI] Bella: Hello", None)]
+    assert not hasattr(chat_ui, "_show_fallback_notification")

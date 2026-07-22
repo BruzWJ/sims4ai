@@ -3,7 +3,7 @@
  *
  * Two different callers, two different mechanisms:
  *   - The **control plane UI** authenticates humans with better-auth (sessions, cookies).
- *   - The **in-game mod** authenticates with an API key, verified by Unkey. It runs on the
+ *   - The **in-game mod** authenticates with a better-auth API key. It runs on the
  *     player's machine and cannot hold a session.
  *
  * ─── THE RULE THAT MATTERS ───────────────────────────────────────────────────
@@ -14,31 +14,22 @@
  * body's scope identifies WHICH SIM, and the key identifies WHOSE. A `player_id` is claimed by
  * the first tenant to present it and is bound to them from then on.
  *
- * The fallback matters too: with no auth configured (a single-user local install) there is no
- * tenant, `userId` is null, and every Sim is unowned. That must not silently become "every Sim
- * is owned by whoever asks first" once auth IS configured — hence the explicit claim step.
+ * There is no anonymous/local ownership mode: every API key resolves to one account, and only the
+ * authenticated household roster may establish the immutable player binding.
  */
-import { and, eq, isNull, or, sql } from 'drizzle-orm'
+import { sql } from 'drizzle-orm'
 
 import type { Db } from '../../../packages/db/index'
-import { simConfig } from '../../../packages/db/index'
 
 export interface Tenant {
-  /** null in a single-user local install with no auth configured. */
   /** NEVER null. Every Sim, key and credential belongs to an account. */
   userId: string
   keyId?: string
 }
 
 /**
- * THE header, and the only one. `X-API-Key` — the conventional name, and what
- * `@better-auth/api-key` uses by default, so the plugin and this reader agree without either
- * being configured.
- *
- * Three names were accepted before: `Authorization: Bearer`, `X-Sims4AI-Token` here, and a
- * separate `apiKeyHeaders: ['x-simai-key', 'x-api-key']` on the plugin — which listed two more
- * that the mod never sent. Every extra accepted name is another thing to check when a key is
- * rejected, and it is always the one nobody thinks to check.
+ * The one current header is `X-API-Key`, which is also the unconfigured default used by
+ * `@better-auth/api-key`. No alternate header names are accepted.
  */
 const KEY_HEADER = 'x-api-key'
 
@@ -50,11 +41,8 @@ function apiKey(req: Request): string | null {
 /**
  * Verify the caller's API key and return the tenant it belongs to.
  *
- * Returns `null` on an invalid key — the caller MUST treat that as 401 and stop. There is no
- * anonymous tenant: local mode was deleted because it was a second, parallel auth model, and it
- * produced exactly the failure it was meant to avoid — a control plane that rendered for anyone
- * while every control returned an error, because the page gate and the API gate disagreed about
- * whether the deployment had users.
+ * Returns `null` on an invalid key — the caller MUST treat that as 401 and stop. Every request has
+ * one verified tenant; callers must never substitute a default owner when verification fails.
  */
 export async function resolveTenant(req: Request): Promise<Tenant | null> {
   const key = apiKey(req)
@@ -82,40 +70,48 @@ export async function resolveTenant(req: Request): Promise<Tenant | null> {
 
 export type OwnershipResult =
   | { ok: true }
-  | { ok: false; reason: 'owned_by_another_tenant' }
+  | { ok: false; reason: 'unclaimed' | 'owned_by_another_tenant' }
 
 /**
- * Bind this (player_id, sim_id) to the tenant, or confirm it already is.
+ * Confirm an existing player binding without creating one.
+ *
+ * Only the authenticated household-roster endpoint may establish ownership. If an event, status
+ * poll, chat request, or control URL could claim an arbitrary player_id, any valid tenant could
+ * reserve a victim's id before that install completed its first roster sync.
+ */
+export async function verifyOwnership(
+  db: Db, tenant: Tenant, playerId: string,
+): Promise<OwnershipResult> {
+  const rows = await db.execute(sql`
+    SELECT user_id FROM sim.player_owner
+    WHERE player_id = ${playerId}
+    LIMIT 1`)
+  const owner = (rows[0] as { user_id: string } | undefined)?.user_id
+  if (owner === undefined) return { ok: false, reason: 'unclaimed' }
+  return owner === tenant.userId
+    ? { ok: true }
+    : { ok: false, reason: 'owned_by_another_tenant' }
+}
+
+/**
+ * Bind this player_id to the tenant, or confirm it already is.
  *
  * First tenant to present a player_id claims it. Any other tenant naming the same player_id is
  * refused — that is the check that makes the body's scope safe to use as an identity key while
  * still deriving *ownership* from the key.
  */
 export async function claimOwnership(
-  db: Db, tenant: Tenant, playerId: string, simId: string,
+  db: Db, tenant: Tenant, playerId: string,
 ): Promise<OwnershipResult> {
-  const claimed = await db
-    .update(simConfig)
-    .set({ userId: tenant.userId })
-    .where(and(
-      eq(simConfig.playerId, playerId),
-      eq(simConfig.simId, simId),
-      or(isNull(simConfig.userId), eq(simConfig.userId, tenant.userId)),
-    ))
-    .returning({ userId: simConfig.userId })
-
-  if (claimed.length > 0) return { ok: true }
-
-  // Either the row does not exist yet (fine — registration will create it owned by us) or it
-  // exists and belongs to somebody else.
-  const existing = await db
-    .select({ userId: simConfig.userId })
-    .from(simConfig)
-    .where(and(eq(simConfig.playerId, playerId), eq(simConfig.simId, simId)))
-    .limit(1)
-
-  if (existing.length === 0) return { ok: true }
-  return { ok: false, reason: 'owned_by_another_tenant' }
+  const rows = await db.execute(sql`
+    INSERT INTO sim.player_owner (player_id, user_id)
+    VALUES (${playerId}, ${tenant.userId})
+    ON CONFLICT (player_id) DO UPDATE SET user_id = sim.player_owner.user_id
+      WHERE sim.player_owner.user_id = EXCLUDED.user_id
+    RETURNING 1`)
+  return rows.length > 0
+    ? { ok: true }
+    : { ok: false, reason: 'owned_by_another_tenant' }
 }
 
 /**
@@ -133,6 +129,6 @@ export async function providerCredential(
   const row = rows[0] as { value: string | null } | undefined
   // NO env fallback for a tenant. Falling back would hand the OPERATOR's credential to any
   // tenant who had not set their own — exactly the shared-key billing this is meant to avoid.
-  // The env var is the untenanted local-install path only, handled above.
-  return row?.value ?? null
+  const value = row?.value?.trim() ?? ''
+  return value === '' ? null : value
 }

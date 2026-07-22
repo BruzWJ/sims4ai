@@ -9,6 +9,7 @@
  * surface, and the mod has no business writing credentials.
  */
 import { sql } from 'drizzle-orm'
+import { z } from 'zod'
 
 import { db } from '../../../../../../packages/db/index'
 import { getSessionUser } from '../../../../lib/better-auth'
@@ -16,27 +17,24 @@ import { getSessionUser } from '../../../../lib/better-auth'
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
 
-const SECRET_KEYS = new Set(['OPENROUTER_API_KEY'])
-
-
+const providerCredentialSchema = z.strictObject({
+  key: z.literal('OPENROUTER_API_KEY'),
+  value: z.string().min(1).refine((value) => value === value.trim()),
+})
 
 export async function GET(req: Request): Promise<Response> {
   const userId = await getSessionUser(req)
   if (userId === null) return Response.json({ error: 'not signed in' }, { status: 401 })
 
   const rows = await db.execute(sql`
-    SELECT key, is_secret, value FROM sim.user_setting WHERE user_id = ${userId}`)
-  // Secrets are reported as present/absent, never echoed. A settings page that renders the key
-  // back into an input is a key that leaks through screenshots, logs and browser history.
-  const settings = (rows as unknown as {
-    key: string
-    is_secret: boolean
-    value: string | null
-  }[]).map((r) => ({
-    key: r.key,
-    isSecret: r.is_secret,
-    value: r.is_secret ? null : r.value,
-    configured: r.value !== null && r.value !== '',
+    SELECT key FROM sim.user_setting
+    WHERE user_id = ${userId}
+      AND key = 'OPENROUTER_API_KEY'
+      AND value IS NOT NULL`)
+  // A credential is reported only as present. Its value never crosses this response boundary.
+  const settings = (rows as unknown as { key: string }[]).map((row) => ({
+    key: row.key,
+    configured: true as const,
   }))
   return Response.json({ settings })
 }
@@ -45,21 +43,23 @@ export async function POST(req: Request): Promise<Response> {
   const userId = await getSessionUser(req)
   if (userId === null) return Response.json({ error: 'not signed in' }, { status: 401 })
 
-  let body: { key?: unknown; value?: unknown }
+  let raw: unknown
   try {
-    body = (await req.json()) as typeof body
+    raw = await req.json()
   } catch {
     return Response.json({ error: 'body is not JSON' }, { status: 400 })
   }
-  const key = typeof body.key === 'string' ? body.key : ''
-  const value = typeof body.value === 'string' ? body.value : null
-  if (key === '') return Response.json({ error: 'key is required' }, { status: 400 })
+  const parsed = providerCredentialSchema.safeParse(raw)
+  if (!parsed.success) {
+    return Response.json({ error: 'invalid provider credential' }, { status: 400 })
+  }
+  const { key, value } = parsed.data
 
   await db.execute(sql`
     INSERT INTO sim.user_setting (user_id, key, value, is_secret)
-    VALUES (${userId}, ${key}, ${value}, ${SECRET_KEYS.has(key)})
+    VALUES (${userId}, ${key}, ${value}, true)
     ON CONFLICT (user_id, key) DO UPDATE
       SET value = EXCLUDED.value, is_secret = EXCLUDED.is_secret, updated_at = now()`)
 
-  return Response.json({ ok: true, key, configured: value !== null && value !== '' })
+  return Response.json({ key, configured: true })
 }

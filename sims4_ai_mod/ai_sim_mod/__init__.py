@@ -1,16 +1,11 @@
-"""
-Sims4AI — Make your Sims 4 characters talk to you with real AI.
+"""Sims4AI's provider-neutral in-game client.
 
-This mod hooks into The Sims 4's Python scripting engine and connects
-your active Sim to Claude's API. The Sim becomes self-aware: it knows
-it's inside The Sims 4, knows you're the player, and can chat with you
-about its simulated life using live game data.
+Every enabled household Sim is observed and driven independently, whether selected or off camera.
+The server presents each Sim's world as ordinary lived experience; the agent is never told that it
+is in a game or that a player exists.
 
-Usage:
-    Open the cheat console (Ctrl+Shift+C) and type:
-        ai.chat Hello there!
-        ai.hey
-        ai.help
+Cheat-console commands are read-only/suggestive: ``ai.chat``, ``ai.status``, and ``ai.help``.
+Configuration and enable/disable state live in the control plane.
 """
 
 # Import main to register all cheat commands on load

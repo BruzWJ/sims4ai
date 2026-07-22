@@ -1,61 +1,31 @@
-/**
- * Tests for the agent loop — the resume half of an LLM-driven action.
- *
- * What is under test is mostly NOT "does it produce a nice reply". It is the accounting and the
- * safety gate, because those are what the port is at risk of losing (docs/PORTING.md §A4, §F1):
- *
- *   - the resume is a REAL model call, so it must be counted once and recorded against the SAME
- *     decision that dispatched the action. The Python counted zero, which under-reported spend by
- *     roughly half on the act path and let the per-hour cap be exceeded silently;
- *   - `safeActCalls` must gate the RESUMED reply exactly as it gates the first one — a resumed
- *     model hallucinates action ids just as readily;
- *   - the lease must be renewed while the loop runs and released when it stops, or a Sim is wedged
- *     at `no_lease` for a full TTL after every chained action.
- *
- * Everything is driven through `ResumePorts` with fakes, because a chained tool call, a
- * hallucinated affordance and a provider timeout are precisely the states you cannot provoke on
- * demand against a running game.
- */
 import { describe, expect, it } from 'vitest'
 
 import {
   agentStateSchema,
   parseAgentState,
   resumeTurn,
+  validateToolResults,
   type AgentState,
+  type PendingClaim,
   type ResumeDeps,
+  type ResumeOutcome,
   type ResumePorts,
 } from '../agent'
-import type { CallMeta, GenerateResult } from '../llm'
+import { LlmCapacityExhaustedError, type CallMeta, type GenerateResult } from '../llm'
+import type { DecisionRecord as OperationalDecision } from '../../../../packages/db/ledger'
 import type { LlmCallRecord, ResearchRecord, ToolCallRecord } from '../recording/models'
-import { DecisionTrace, TraceIndex } from '../recording/trace'
 import type { Recorder } from '../recording/writer'
-
-/* ─── fakes ────────────────────────────────────────────────────────────────── */
+import { createRequestDeadline } from '../request-deadline'
 
 class FakeRecorder implements Recorder {
-  stats() {
-    return { queued: 0, written: 0, dropped: 0, failed: 0, pending: 0,
-             running: false, startError: null }
-  }
   readonly enabled = true
   readonly records: ResearchRecord[] = []
-  emit(record: ResearchRecord): void {
-    this.records.push(record)
-  }
-  async start(): Promise<void> {}
-  async close(): Promise<void> {}
-}
-
-/** B1: a recorder that throws on every call must be indistinguishable from a working one. */
-class HostileRecorder implements Recorder {
+  emit(record: ResearchRecord): void { this.records.push(record) }
   stats() {
-    return { queued: 0, written: 0, dropped: 0, failed: 0, pending: 0,
-             running: false, startError: null }
-  }
-  readonly enabled = true
-  emit(): never {
-    throw new Error('sink exploded')
+    return {
+      queued: 0, written: 0, dropped: 0, failed: 0, pending: 0,
+      running: false, startError: null,
+    }
   }
   async start(): Promise<void> {}
   async close(): Promise<void> {}
@@ -63,539 +33,1110 @@ class HostileRecorder implements Recorder {
 
 const META: CallMeta = {
   provider: 'openrouter',
-  model: 'test/model',
-  generationId: 'gen-resume',
+  model: 'served/model',
+  generationId: 'generation-2',
   finishReason: 'stop',
   latencyMs: 9,
   attempt: 1,
   usage: {
-    promptTokens: 1200, completionTokens: 80, totalTokens: 1280,
-    reasoningTokens: 50, cachedPromptTokens: 0,
+    promptTokens: 10,
+    completionTokens: 4,
+    totalTokens: 14,
+    reasoningTokens: 0,
+    cachedPromptTokens: 0,
   },
-  costUsd: '0.00031415',
+  costUsd: '0.00001',
   reasoningText: null,
-  rawUsage: { cost: '0.00031415' },
+  rawUsage: { cost: '0.00001' },
 }
 
-const replyOf = (o: Partial<GenerateResult> = {}): GenerateResult => ({
-  text: null, toolCalls: [], meta: META, ...o,
+const reply = (over: Partial<GenerateResult> = {}): GenerateResult => ({
+  text: 'I let the moment settle.',
+  toolCalls: [],
+  rawResponse: { id: 'raw-2' },
+  meta: META,
+  ...over,
 })
 
-const textReply = (text: string): GenerateResult => replyOf({ text })
-
-const actReply = (actionId: string, callId = 't2'): GenerateResult =>
-  replyOf({ toolCalls: [{ id: callId, name: 'act', args: { action_id: actionId } }] })
-
 const EAT = {
-  id: 'a-eat', label: 'Eat Leftovers', target: 'Fridge',
+  id: 'eat', label: 'Eat Leftovers', target: 'Fridge',
   category: 'object', commodities: ['hunger'], social: false,
 }
 const NAP = {
-  id: 'a-nap', label: 'Nap', target: 'Bed',
+  id: 'nap', label: 'Nap', target: 'Bed',
   category: 'object', commodities: ['energy'], social: false,
 }
+const DRINK_PLASMA = {
+  id: 'drink-plasma', label: 'Drink Plasma', target: 'Plasma Pack',
+  category: 'object', commodities: ['vampire_power'], social: false,
+}
 
-/** A turn parked by the decision path after dispatching `act(a-eat)` as tool call `t1`. */
-const parked = (over: Partial<AgentState> = {}): AgentState =>
-  agentStateSchema.parse({
-    requestId: 'e1',
-    scope: { playerId: 'p1', simId: 's1' },
-    trigger: 'social_incoming',
-    provider: 'openrouter',
-    model: 'test/model',
-    credentialKey: 'OPENROUTER_API_KEY',
-    maxTokens: 512,
-    leaseTtlSeconds: 120,
-    menu: [EAT, NAP],
-    menuText: '=== WHAT YOU CAN DO RIGHT NOW ===\n[a-eat] Eat Leftovers',
-    system: 'you are a Sim',
-    messages: [{ role: 'user', content: '(react to the event above)' }],
-    pendingToolCalls: [{ id: 't1', name: 'act', args: { action_id: 'a-eat' } }],
-    hop: 0,
-    ...over,
-  })
+const parked = (over: Partial<AgentState> = {}): AgentState => agentStateSchema.parse({
+  requestId: 'event-1',
+  userId: 'user-1',
+  scope: { playerId: 'player-1', simId: 'sim-1' },
+  trigger: 'queue_idle',
+  provider: 'openrouter',
+  model: 'requested/model',
+  credentialKey: 'OPENROUTER_API_KEY',
+  baseUrl: null,
+  maxTokens: 512,
+  leaseTtlSeconds: 120,
+  pendingToolCalls: [{
+    id: '00000000-0000-4000-8000-000000000001',
+    name: 'act',
+    args: { action_id: 'eat', reason: 'I eat because I am hungry.', preempt: false },
+    label: 'Eat Leftovers',
+    decisionUid: 'decision-1',
+  }],
+  resumeAfterResult: true,
+  prompt: {
+    soul: 'I value calm.', memories: 'I moved here.', recentJournal: '',
+    sinceAbsTicks: 0, sinceDecisionId: 0,
+  },
+  policy: {
+    actThreshold: 20,
+    comfortNeed: 55,
+    criticalNeed: 20,
+    maxConsecutive: 8,
+    maxLlmCallsPerHour: 40,
+    budgetUsd: null,
+    blockedTools: [],
+  },
+  record: {
+    decisionUid: 'decision-1',
+    sessionId: null,
+    clock: { simDay: 2, simHour: 9, absTicks: 500 },
+    runIdentity: {
+      provider: 'openrouter', model: 'requested/model', configDigest: 'digest-a', params: {},
+      codeVersion: null,
+    },
+  },
+  hop: 0,
+  ...over,
+})
 
 interface Harness {
   deps: ResumeDeps
-  recorder: FakeRecorder
-  index: TraceIndex
-  /** Every port call, in order — so ordering invariants (A4) are directly assertable. */
   log: string[]
-  /** What `park()` was last handed; `null` if the turn never re-parked. */
-  reparked: AgentState | null
-  /** The system prompt and messages the model was actually called with. */
-  calls: { system: string; messages: { role: string; content: string }[] }[]
-  /** The decision the dispatch was recorded under, for A4's attribution assertion. */
-  decisionUid: string
+  recorder: FakeRecorder
+  generated: {
+    system: string
+    messages: { role: string; content: string }[]
+    hasTools: boolean
+  }[]
+  reparked: () => AgentState | null
+  settledDecision: () => OperationalDecision | null
 }
 
 function harness(
-  over: Partial<ResumePorts> = {},
-  extra: Partial<ResumeDeps> & { recorder?: Recorder } = {},
+  overrides: Partial<ResumePorts> = {},
+  state: AgentState = parked(),
 ): Harness {
   const log: string[] = []
-  const calls: Harness['calls'] = []
-  const state: { reparked: AgentState | null } = { reparked: null }
-
-  const base: Record<string, unknown> = {
-    takeParked: async () => parked(),
-    park: async (s: AgentState) => {
-      state.reparked = s
+  const recorder = new FakeRecorder()
+  const generated: Harness['generated'] = []
+  let next: AgentState | null = null
+  let decision: OperationalDecision | null = null
+  const claim: PendingClaim = {
+    requestId: state.requestId,
+    userId: state.userId,
+    token: '01900000-0000-7000-8000-000000000099',
+    version: 0,
+    resultKey: 'result-key',
+    state,
+  }
+  const base: ResumePorts = {
+    claimParked: async (_requestId, userId, results) => {
+      if (userId !== state.userId) return { kind: 'absent' }
+      const expected = state.pendingToolCalls.map((call) => call.id).sort()
+      const received = Object.keys(results).sort()
+      if (expected.length !== received.length
+          || expected.some((id, index) => id !== received[index])) {
+        return { kind: 'incomplete', expected, received }
+      }
+      const validated = validateToolResults(state, results)
+      if (!validated.ok) {
+        return {
+          kind: 'invalid',
+          dispatchId: validated.dispatchId,
+          toolName: validated.toolName,
+        }
+      }
+      return { kind: 'claimed', claim, results: validated.results }
+    },
+    settleParked: async (_claim, value, _outcome, record) => {
+      next = value
+      decision = record
       return true
     },
-    providerCredential: async () => 'sk-test',
-    noteLlmCall: async () => {},
-    renewLease: async () => {},
-    releaseLease: async () => {},
+    releaseParkedClaim: async () => {},
+    parkedReceipt: async () => null,
+    providerCredential: async () => 'secret',
+    simStatus: async () => 'enabled',
+    recentLife: async () => [],
+    tryBeginLlmAttempt: async () => '1',
+    finishLlmAttempt: async () => {},
+    spendSince: async () => '0',
+    recentActionIds: async () => [],
+    consecutiveSameAction: async () => 0,
     recordDecisionOutcome: async () => {},
-    generate: async (_cfg: unknown, opts: { system: string; messages: never[] }) => {
-      calls.push({ system: opts.system, messages: opts.messages })
-      return textReply('Sul sul! That sandwich was worth it.')
+    markAspirationSet: async () => {},
+    renewLease: async () => true,
+    releaseLease: async () => {},
+    generate: async (_provider, options) => {
+      const attemptId = await options.beginAttempt({
+        provider: 'openrouter', model: 'model-a', providerConfigDigest: 'p'.repeat(64),
+        runConfigDigest: options.runConfigDigest, retryOrdinal: 1,
+      })
+      if (attemptId === null) throw new LlmCapacityExhaustedError(0)
+      await options.finishAttempt(attemptId, 'ok', null)
+      generated.push({
+        system: options.system,
+        messages: options.messages,
+        hasTools: options.tools !== undefined,
+      })
+      return reply()
     },
   }
-
-  // Ports are wrapped structurally rather than one by one, so adding a port to the interface
-  // cannot silently drop it out of the call log the ordering assertions read.
-  const merged: Record<string, unknown> = { ...base, ...(over as Record<string, unknown>) }
-  const ports: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(merged)) {
-    const fn = v as (...a: never[]) => unknown
-    ports[k] = (...a: unknown[]): unknown => {
-      log.push(k)
-      return fn(...(a as never[]))
-    }
-  }
-
-  const recorder = (extra.recorder ?? new FakeRecorder()) as FakeRecorder
-  const index = new TraceIndex()
-
-  // Seed the correlation index the way lib/decide.ts does on dispatch (E3): a real DecisionTrace,
-  // so the resume's records must resolve back to a decision that genuinely exists.
-  const trace = new DecisionTrace(recorder, {
-    event_id: 'e1',
-    type: 'social_incoming',
-    scope: { player_id: 'p1', sim_id: 's1' },
-    game_time: { sim_day: 3, sim_hour: 9 },
-  })
-  index.put('e1', trace, [{ id: 't1', name: 'act', args: { action_id: 'a-eat' } }])
-
-  const restExtra: Partial<ResumeDeps> = {}
-  if (extra.maxHops !== undefined) restExtra.maxHops = extra.maxHops
-
+  const merged = { ...base, ...overrides }
+  const ports = Object.fromEntries(Object.entries(merged).map(([name, fn]) => [
+    name,
+    (...args: unknown[]) => {
+      log.push(name)
+      return (fn as (...values: unknown[]) => unknown)(...args)
+    },
+  ])) as unknown as ResumePorts
   return {
-    recorder,
-    index,
-    log,
-    calls,
-    decisionUid: trace.decisionUid,
-    get reparked(): AgentState | null {
-      return state.reparked
-    },
     deps: {
-      ports: ports as unknown as ResumePorts,
+      ports,
       recorder,
-      traceIndex: index,
-      ...restExtra,
+      tenant: { userId: 'user-1' },
+      deadline: createRequestDeadline(60_000),
+    },
+    log,
+    recorder,
+    generated,
+    reparked: () => next,
+    settledDecision: () => decision,
+  }
+}
+
+const resultWorld = { day: null, sim_time: null, abs_ticks: null, game_speed: 1 }
+const idleResult = (context: Record<string, unknown> = {}) => {
+  const worldOverride = typeof context['world'] === 'object'
+      && context['world'] !== null && !Array.isArray(context['world'])
+    ? context['world'] as Record<string, unknown>
+    : {}
+  return {
+    '00000000-0000-4000-8000-000000000001': {
+      status: 'acted',
+      action_id: 'eat',
+      label: 'Eat Leftovers',
+      available_actions: [EAT, NAP],
+      available_actions_health: { status: 'ready', reasons: [] },
+      sim_context: {
+        sim_name: 'Bella',
+        age: 'Age.TEEN',
+        mood: { name: 'Fine', intensity: 0 },
+        needs: { hunger: 60 },
+        traits: [],
+        skills: {},
+        relationships: [],
+        career: null,
+        location: { current: 'area 1' },
+        on_lot: true,
+        ...context,
+        is_idle: true,
+        world: { ...resultWorld, ...worldOverride },
+      },
     },
   }
 }
 
-const kinds = (h: Harness, kind: string): ResearchRecord[] =>
-  h.recorder.records.filter((r) => r.kind === kind)
+const busyResult = () => ({
+  '00000000-0000-4000-8000-000000000001': {
+    status: 'acted',
+    action_id: 'eat',
+    label: 'Eat Leftovers',
+  },
+})
 
-const llmCalls = (h: Harness): LlmCallRecord[] => kinds(h, 'llm_call') as LlmCallRecord[]
-const toolCalls = (h: Harness): ToolCallRecord[] => kinds(h, 'tool_call') as ToolCallRecord[]
+const idleAspirationResult = () => ({
+  '00000000-0000-4000-8000-000000000001': {
+    status: 'acted',
+    aspiration: 'creative',
+    available_actions: [EAT, NAP],
+    available_actions_health: { status: 'ready', reasons: [] },
+    sim_context: {
+      sim_name: 'Bella',
+      age: 'Age.TEEN',
+      mood: { name: 'Fine', intensity: 0 },
+      is_idle: true,
+      needs: { hunger: 60 },
+      traits: [],
+      skills: {},
+      relationships: [],
+      career: null,
+      location: { current: 'area 1' },
+      on_lot: true,
+      world: resultWorld,
+    },
+  },
+})
 
-/** The mod's real result vocabulary — there is no `ok` key anywhere in it (E1). */
-const ACTED = { t1: { status: 'acted' } }
+async function settledOutcome(
+  requestId: string,
+  results: Record<string, unknown>,
+  deps: ResumeDeps,
+): Promise<ResumeOutcome> {
+  const result = await resumeTurn(requestId, results, deps)
+  if (result.kind !== 'settled' && result.kind !== 'replay') {
+    throw new Error(`expected settled result, received ${result.kind}`)
+  }
+  return result.outcome
+}
 
-/* ─── parked-state plumbing ────────────────────────────────────────────────── */
+const storedOutcome = (over: Partial<ResumeOutcome> = {}): ResumeOutcome => ({
+  reply: '',
+  provider: 'drive',
+  toolCalls: [],
+  decision: 'noop',
+  settlementReceipt: {
+    receiptId: '00000000-0000-4000-8000-000000000090',
+    requestId: 'event-1',
+    resultFingerprint: 'a'.repeat(64),
+    dispatchIds: ['00000000-0000-4000-8000-000000000001'],
+  },
+  ...over,
+})
+
+const firstAct = (outcome: ResumeOutcome) => {
+  const call = outcome.toolCalls[0]
+  if (call?.name !== 'act') throw new Error('expected act dispatch')
+  return call
+}
 
 describe('parked state', () => {
-  it('round-trips through JSON', () => {
+  it('round-trips the durable owner, run, dispatch, and policy envelope', () => {
     const state = parked()
-    const back = parseAgentState(JSON.stringify(state))
-    expect(back).toEqual(state)
+    expect(parseAgentState(JSON.stringify(state))).toEqual(state)
   })
 
-  it('survives a row this build did not write, so a deploy mid-turn is not a crash', () => {
-    // Only request_id and scope are load-bearing; everything else defaults.
-    const legacy = parseAgentState('{"requestId":"e9","scope":{"playerId":"p","simId":"s"}}')
-    expect(legacy?.requestId).toBe('e9')
-    expect(legacy?.menu).toEqual([])
-    expect(legacy?.hop).toBe(0)
-  })
-
-  it('treats unparseable or absent state as "nothing parked", never as an error', () => {
-    expect(parseAgentState('not json')).toBeNull()
-    expect(parseAgentState('{"scope":{}}')).toBeNull()
+  it('rejects incomplete and malformed state instead of guessing defaults', () => {
+    expect(parseAgentState('{"requestId":"old"}')).toBeNull()
+    expect(parseAgentState('not-json')).toBeNull()
     expect(parseAgentState(null)).toBeNull()
-    expect(parseAgentState('')).toBeNull()
   })
 })
 
-/* ─── the two shapes a resumed turn can take ───────────────────────────────── */
+describe('result contract', () => {
+  it('propagates a claim crash so the route can return a non-ACK error envelope', async () => {
+    const h = harness({
+      claimParked: async () => { throw new Error('claim database failed') },
+    })
+    await expect(resumeTurn('event-1', idleResult(), h.deps))
+      .rejects.toThrow('claim database failed')
+    expect(h.recorder.records).toEqual([])
+  })
 
-describe('resuming a turn', () => {
-  it('turns a tool result into a narration reply and ends the turn', async () => {
+  it('retains the turn when any expected result id is missing', async () => {
+    const state = parked({
+      pendingToolCalls: [
+        {
+          id: '00000000-0000-4000-8000-000000000001',
+          name: 'act',
+          args: { action_id: 'eat', reason: 'I eat because I am hungry.', preempt: false },
+          label: 'Eat Leftovers',
+          decisionUid: 'decision-1',
+        },
+        {
+          id: '00000000-0000-4000-8000-000000000003',
+          name: 'set_aspiration',
+          args: { aspiration: 'creative' },
+          label: 'Creative',
+          decisionUid: 'decision-2',
+        },
+      ],
+    })
+    const h = harness({}, state)
+
+    const out = await resumeTurn('event-1', idleResult(), h.deps)
+
+    expect(out).toEqual({
+      kind: 'incomplete',
+      expected: [
+        '00000000-0000-4000-8000-000000000001',
+        '00000000-0000-4000-8000-000000000003',
+      ],
+      received: ['00000000-0000-4000-8000-000000000001'],
+    })
+    expect(h.log).toEqual(['claimParked'])
+  })
+
+  it('replays a durable response receipt without applying results twice', async () => {
+    const receipt = storedOutcome({
+      reply: 'I start eating.',
+      toolCalls: [{
+        id: '00000000-0000-4000-8000-000000000005',
+        name: 'act',
+        args: { action_id: 'eat', reason: 'I eat because I am hungry.', preempt: false },
+      }],
+      decision: 'act',
+    })
+    const h = harness({
+      claimParked: async () => ({ kind: 'replay', outcome: receipt }),
+    })
+
+    await expect(resumeTurn('event-1', idleResult(), h.deps)).resolves.toEqual({
+      kind: 'replay', outcome: receipt,
+    })
+    expect(h.log).toEqual(['claimParked'])
+  })
+
+  it('records a busy result, releases the lease, and never calls the model', async () => {
     const h = harness()
-    const out = await resumeTurn('e1', ACTED, h.deps)
+    const out = await settledOutcome('event-1', busyResult(), h.deps)
 
-    expect(out.resumed).toBe(true)
-    expect(out.reply).toBe('Sul sul! That sandwich was worth it.')
-    expect(out.provider).toBe('openrouter')
-    // Empty tool_calls is what tells the mod's loop to stop.
     expect(out.toolCalls).toEqual([])
-    expect(out.decision).toBe('noop')
-  })
-
-  it('shows the model what it did and what the game reported back', async () => {
-    const h = harness()
-    await resumeTurn('e1', ACTED, h.deps)
-
-    const sent = h.calls[0]
-    expect(sent?.system).toBe('you are a Sim')
-    // The parked transcript, then the model's own act, then the outcome.
-    expect(sent?.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user'])
-    expect(sent?.messages[1]?.content).toContain('a-eat')
-    expect(sent?.messages[2]?.content).toContain('[tool results]')
-    // The label, so the model knows what it actually did — not just an opaque id.
-    expect(sent?.messages[2]?.content).toContain('Eat Leftovers')
-  })
-
-  it('reports the mod’s own status vocabulary, and never invents success (E1)', async () => {
-    // `gone` = the world changed under the Sim between menu build and execution. Telling the model
-    // that worked — which is what checking for a non-existent `ok` key does — is a fabrication.
-    const h = harness()
-    await resumeTurn('e1', { t1: { status: 'gone' } }, h.deps)
-    expect(h.calls[0]?.messages[2]?.content).toContain('gone')
-    expect(h.calls[0]?.messages[2]?.content).not.toContain('acted')
-  })
-
-  it('surfaces a raised tool error to the model', async () => {
-    const h = harness()
-    await resumeTurn('e1', { t1: { error: 'no such interaction' } }, h.deps)
-    expect(h.calls[0]?.messages[2]?.content).toContain('no such interaction')
-  })
-
-  it('parks again and hands back the tool calls when the model chains another action', async () => {
-    const h = harness({ generate: async () => actReply('a-nap') })
-    const out = await resumeTurn('e1', ACTED, h.deps)
-
-    expect(out.resumed).toBe(true)
-    expect(out.decision).toBe('act')
-    expect(out.toolCalls).toEqual([{ id: 't2', name: 'act', args: { action_id: 'a-nap' } }])
-
-    // Parked with the NEW call, the grown transcript, and an incremented hop.
-    expect(h.reparked?.pendingToolCalls).toEqual([
-      { id: 't2', name: 'act', args: { action_id: 'a-nap' } },
-    ])
-    expect(h.reparked?.hop).toBe(1)
-    expect(h.reparked?.messages).toHaveLength(3)
-    // The menu is carried forward verbatim: it is what F1 checks the NEXT reply against.
-    expect(h.reparked?.menu).toEqual([EAT, NAP])
-  })
-
-  it('carries the whole trajectory forward, so hop 3 can see what happened on hop 1', async () => {
-    // The Python rebuilt the message list from scratch on every resume, so a chained model kept
-    // re-choosing the thing that had just failed.
-    const h = harness({
-      takeParked: async () => parked({ hop: 1 }),
-      generate: async () => actReply('a-nap'),
-    })
-    await resumeTurn('e1', ACTED, h.deps)
-    expect(h.reparked?.hop).toBe(2)
-    expect(h.reparked?.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user'])
-  })
-})
-
-/* ─── A4: the resume is a real model call ──────────────────────────────────── */
-
-describe('A4 — the resume is counted and recorded', () => {
-  it('counts the resume exactly once', async () => {
-    const h = harness()
-    await resumeTurn('e1', ACTED, h.deps)
-    expect(h.log.filter((c) => c === 'noteLlmCall')).toHaveLength(1)
-  })
-
-  it('counts it exactly once when the model chains, too', async () => {
-    const h = harness({ generate: async () => actReply('a-nap') })
-    await resumeTurn('e1', ACTED, h.deps)
-    expect(h.log.filter((c) => c === 'noteLlmCall')).toHaveLength(1)
-  })
-
-  it('counts BEFORE calling the provider, so a call that fails still costs budget', async () => {
-    const h = harness({
-      generate: async () => {
-        throw new Error('gateway timeout')
-      },
-    })
-    await resumeTurn('e1', ACTED, h.deps)
-    expect(h.log.filter((c) => c === 'noteLlmCall')).toHaveLength(1)
-    expect(h.log.indexOf('noteLlmCall')).toBeLessThan(h.log.indexOf('generate'))
-  })
-
-  it('records the call against the SAME decision that dispatched the action', async () => {
-    const h = harness()
-    await resumeTurn('e1', ACTED, h.deps)
-
-    const rows = llmCalls(h)
-    expect(rows).toHaveLength(1)
-    // Not a new decision — the one lib/decide.ts recorded when it dispatched the act. Orphaning it
-    // is what made an LLM-driven action look half as expensive as it is.
-    expect(rows[0]?.decisionUid).toBe(h.decisionUid)
-    expect(rows[0]?.outcome).toBe('ok')
-    expect(rows[0]?.model).toBe('test/model')
-    // A1: the exact decimal string, never a float.
-    expect(rows[0]?.costUsd).toBe('0.00031415')
-    // A2: reasoning ⊂ completion — 1200 + 80, not + 50 again.
-    expect(rows[0]?.totalTokens).toBe(1280)
-  })
-
-  it('records a provider failure as one, and does not count it twice', async () => {
-    const h = harness({
-      generate: async () => {
-        throw new Error('gateway timeout')
-      },
-    })
-    const out = await resumeTurn('e1', ACTED, h.deps)
-
-    const rows = llmCalls(h)
-    expect(rows).toHaveLength(1)
-    expect(rows[0]?.outcome).toBe('provider_error')
-    expect(rows[0]?.error).toContain('gateway timeout')
-    // The turn ends cleanly rather than failing: the mod raises inside the game tick on non-2xx.
-    expect(out.toolCalls).toEqual([])
+    expect(h.log).toContain('recordDecisionOutcome')
     expect(h.log).toContain('releaseLease')
-  })
-
-  it('does not blame the provider for OUR failure (D5)', async () => {
-    // A missing credential means the model was never invoked. A `provider_error` row here would
-    // invent a failure that never happened and inflate the per-model call count.
-    const h = harness({ providerCredential: async () => null })
-    const out = await resumeTurn('e1', ACTED, h.deps)
-
-    expect(llmCalls(h)).toHaveLength(0)
     expect(h.log).not.toContain('generate')
-    expect(h.log).not.toContain('noteLlmCall')
-    expect(out.resumed).toBe(true)
-    expect(out.toolCalls).toEqual([])
   })
 
-  it('records the whole reply, not just .text (D6)', async () => {
-    // A tool-call reply has no `.text`, so recording `.text` alone stores null exactly when the
-    // model chose to act again.
-    const h = harness({ generate: async () => actReply('a-nap') })
-    await resumeTurn('e1', ACTED, h.deps)
-    expect(llmCalls(h)[0]?.responseText?.body).toContain('a-nap')
-  })
-})
-
-/* ─── F1: the safety gate applies to the resumed reply too ─────────────────── */
-
-describe('F1 — safeActCalls gates the resumed model', () => {
-  it('drops an action id the resumed model was never offered', async () => {
-    const h = harness({ generate: async () => actReply('a-cheat-money') })
-    const out = await resumeTurn('e1', ACTED, h.deps)
-
-    // Nothing dispatched, and the turn ends rather than parking a hallucinated action.
-    expect(out.toolCalls).toEqual([])
-    expect(out.decision).toBe('noop')
-    expect(h.reparked).toBeNull()
-    expect(h.log).toContain('releaseLease')
-    // Enumeration surfaces every affordance the game has, so a dropped id must not reach the mod.
-    expect(toolCalls(h)).toHaveLength(0)
-  })
-
-  it('drops a tool that is not `act` at all', async () => {
+  it('keeps the parked turn retryable when result journaling crashes', async () => {
     const h = harness({
-      generate: async () =>
-        replyOf({ toolCalls: [{ id: 't2', name: 'exec', args: { cmd: 'rm -rf' } }] }),
+      recordDecisionOutcome: async () => { throw new Error('result journal failed') },
     })
-    const out = await resumeTurn('e1', ACTED, h.deps)
-    expect(out.toolCalls).toEqual([])
-    expect(h.reparked).toBeNull()
+    await expect(resumeTurn('event-1', idleResult(), h.deps))
+      .rejects.toThrow('result journal failed')
+    expect(h.settledDecision()).toBeNull()
+    expect(h.recorder.records).toEqual([])
+    expect(h.log).toContain('releaseParkedClaim')
   })
 
-  it('keeps only the on-menu calls out of a mixed reply', async () => {
+  it('keeps the parked turn retryable when status lookup crashes', async () => {
     const h = harness({
-      generate: async () =>
-        replyOf({
-          toolCalls: [
-            { id: 't2', name: 'act', args: { action_id: 'a-nap' } },
-            { id: 't3', name: 'act', args: { action_id: 'a-ghost' } },
-          ],
-        }),
+      simStatus: async () => { throw new Error('status lookup failed') },
     })
-    const out = await resumeTurn('e1', ACTED, h.deps)
-    expect(out.toolCalls.map((c) => c.args['action_id'])).toEqual(['a-nap'])
+    await expect(resumeTurn('event-1', idleResult(), h.deps))
+      .rejects.toThrow('status lookup failed')
+    expect(h.settledDecision()).toBeNull()
+    expect(h.log).not.toContain('settleParked')
   })
-})
 
-/* ─── the lease ────────────────────────────────────────────────────────────── */
+  it.each(['spendSince', 'renewLease'] as const)(
+    'keeps the parked turn retryable when %s admission crashes',
+    async (failedPort) => {
+      const failure = new Error(`${failedPort} unavailable`)
+      const prior = parked()
+      const state = parked({
+        policy: {
+          ...prior.policy,
+          budgetUsd: failedPort === 'spendSince' ? '1.00' : null,
+        },
+      })
+      const overrides: Partial<ResumePorts> = failedPort === 'spendSince'
+        ? { spendSince: async () => { throw failure } }
+        : { renewLease: async () => { throw failure } }
+      const h = harness(overrides, state)
 
-describe('the lease', () => {
-  it('is released when the turn ends', async () => {
+      await expect(resumeTurn('event-1', idleResult(), h.deps)).rejects.toBe(failure)
+
+      expect(h.log).toContain(failedPort)
+      expect(h.log).toContain('releaseParkedClaim')
+      expect(h.log).not.toContain('generate')
+      expect(h.log).not.toContain('tryBeginLlmAttempt')
+      expect(h.log).not.toContain('settleParked')
+      expect(h.log).not.toContain('releaseLease')
+      expect(h.generated).toEqual([])
+      expect(h.settledDecision()).toBeNull()
+      expect(h.reparked()).toBeNull()
+      expect(h.recorder.records).toEqual([])
+    },
+  )
+
+  it('replays an exact receipt after an ambiguous settlement miss without flushing research', async () => {
+    const receipt = storedOutcome({
+      reply: 'Already settled.',
+    })
+    const h = harness({
+      settleParked: async () => false,
+      parkedReceipt: async () => receipt,
+    })
+    await expect(resumeTurn('event-1', idleResult(), h.deps)).resolves.toEqual({
+      kind: 'replay', outcome: receipt,
+    })
+    expect(h.recorder.records).toEqual([])
+    expect(h.log).toContain('parkedReceipt')
+  })
+
+  it('propagates an unconfirmed settlement throw without flushing research', async () => {
+    const h = harness({
+      settleParked: async () => { throw new Error('settlement connection lost') },
+    })
+    await expect(resumeTurn('event-1', idleResult(), h.deps))
+      .rejects.toThrow('settlement connection lost')
+    expect(h.recorder.records).toEqual([])
+    expect(h.log).toContain('releaseParkedClaim')
+    expect(h.log).not.toContain('releaseLease')
+  })
+
+  it('uses a fresh idle menu and keeps EVENT as the final generation message', async () => {
     const h = harness()
-    await resumeTurn('e1', ACTED, h.deps)
-    expect(h.log).toContain('releaseLease')
-    expect(h.log).not.toContain('renewLease')
+    await resumeTurn('event-1', idleResult(), h.deps)
+
+    expect(h.generated).toHaveLength(1)
+    expect(h.generated[0]?.system).toContain('Eat Leftovers')
+    const messages = h.generated[0]?.messages ?? []
+    expect(messages).toHaveLength(1)
+    expect(messages.at(-1)?.content).toContain('EVENT')
+    expect(messages.at(-1)?.content).toContain('finished Eat Leftovers')
+    expect(h.log.indexOf('generate')).toBeLessThan(h.log.indexOf('tryBeginLlmAttempt'))
   })
 
-  it('is renewed, not released, while the loop continues', async () => {
-    const h = harness({ generate: async () => actReply('a-nap') })
-    await resumeTurn('e1', ACTED, h.deps)
+  it('never resumes an aspiration-only confirmation, even if it carries a menu', async () => {
+    let marked = 0
+    const state = parked({
+      resumeAfterResult: false,
+      pendingToolCalls: [{
+        id: '00000000-0000-4000-8000-000000000001',
+        name: 'set_aspiration',
+        args: { aspiration: 'creative' },
+        label: 'Creative',
+        decisionUid: 'decision-1',
+      }],
+    })
+    const h = harness({ markAspirationSet: async () => { marked += 1 } }, state)
+    await resumeTurn('event-1', idleAspirationResult(), h.deps)
+
+    expect(marked).toBe(1)
+    expect(h.log).not.toContain('generate')
+    expect(h.log).toContain('releaseLease')
+  })
+
+  it('validates a result against the pending tool instead of a shared status shape', async () => {
+    const state = parked({
+      resumeAfterResult: false,
+      pendingToolCalls: [{
+        id: '00000000-0000-4000-8000-000000000001',
+        name: 'set_aspiration',
+        args: { aspiration: 'creative' },
+        label: 'Creative',
+        decisionUid: 'decision-1',
+      }],
+    })
+    const h = harness({}, state)
+
+    await expect(resumeTurn('event-1', busyResult(), h.deps)).resolves.toEqual({
+      kind: 'invalid',
+      dispatchId: '00000000-0000-4000-8000-000000000001',
+      toolName: 'set_aspiration',
+    })
+    expect(h.log).toEqual(['claimParked'])
+    expect(h.recorder.records).toEqual([])
+  })
+
+  it('does not consume a turn belonging to another tenant', async () => {
+    const h = harness()
+    h.deps.tenant = { userId: 'other-user' }
+    const out = await resumeTurn('event-1', idleResult(), h.deps)
+    expect(out).toEqual({ kind: 'absent' })
+    expect(h.log).toEqual(['claimParked'])
+  })
+})
+
+describe('resumed decisions', () => {
+  it('atomically completes a resumed turn when no generation budget remains', async () => {
+    const h = harness()
+    h.deps.deadline = createRequestDeadline(0)
+
+    const out = await settledOutcome('event-1', idleResult(), h.deps)
+
+    expect(out.toolCalls).toEqual([])
+    expect(h.log).not.toContain('generate')
+    expect(h.reparked()).toBeNull()
+    expect(h.settledDecision()).toMatchObject({
+      eventId: 'event-1:1', source: 'fallback_no_actions', usedLlm: false,
+    })
+    expect(h.log).toContain('releaseLease')
+  })
+
+  it('atomically replaces a resumed turn only with the fallback action returned to the mod', async () => {
+    const h = harness()
+    h.deps.deadline = createRequestDeadline(0)
+
+    const out = await settledOutcome('event-1', idleResult({ needs: { hunger: 5 } }), h.deps)
+
+    expect(h.log).not.toContain('generate')
+    expect(out.toolCalls).toHaveLength(1)
+    expect(firstAct(out).args).toMatchObject({ action_id: 'eat', preempt: false })
+    expect(h.reparked()?.pendingToolCalls[0]?.id).toBe(out.toolCalls[0]?.id)
+    expect(h.settledDecision()?.dispatchId).toBe(out.toolCalls[0]?.id)
+    expect(h.log).not.toContain('releaseLease')
+  })
+
+  it('settles an attempted resumed provider timeout without an orphaned next hop', async () => {
+    let now = 1_000
+    const h = harness({
+      generate: async (_provider, options) => {
+        expect(options.timeoutMs).toBe(100)
+        now += 101
+        throw new DOMException('request deadline', 'TimeoutError')
+      },
+    })
+    h.deps.deadline = createRequestDeadline(100, () => now)
+
+    const out = await settledOutcome('event-1', idleResult(), h.deps)
+
+    expect(out.toolCalls).toEqual([])
+    expect(h.reparked()).toBeNull()
+    expect(h.settledDecision()).toMatchObject({ source: 'fallback_no_actions', usedLlm: true })
+    expect(h.log).toContain('releaseLease')
+  })
+
+  it('settles pre-generation lease loss through the durable receipt and research journal', async () => {
+    const h = harness({ renewLease: async () => false })
+    const out = await settledOutcome('event-1', idleResult(), h.deps)
+
+    expect(out.toolCalls).toEqual([])
+    expect(h.reparked()).toBeNull()
+    expect(h.log).not.toContain('generate')
+    expect(h.settledDecision()).toMatchObject({
+      eventId: 'event-1:1',
+      source: 'no_lease',
+      usedLlm: false,
+    })
+    expect(h.recorder.records.filter((record) =>
+      record.kind === 'decision' && record.outcome === 'no_lease')).toHaveLength(1)
+  })
+
+  it('settles pre-dispatch lease loss without returning or re-parking the model action', async () => {
+    let renewals = 0
+    const h = harness({
+      renewLease: async () => { renewals += 1; return renewals === 1 },
+      generate: async () => reply({
+        text: 'I want a quick nap because I am tired.',
+        toolCalls: [{
+          id: '00000000-0000-4000-8000-000000000002', name: 'act',
+          args: { action_id: 'nap', reason: 'I want a quick nap because I am tired.' },
+        }],
+      }),
+    })
+    const out = await settledOutcome('event-1', idleResult(), h.deps)
+
+    expect(out.toolCalls).toEqual([])
+    expect(h.reparked()).toBeNull()
+    expect(h.log).toContain('generate')
+    expect(h.settledDecision()).toMatchObject({
+      eventId: 'event-1:1',
+      source: 'no_lease',
+      usedLlm: true,
+    })
+    expect(h.recorder.records.filter((record) =>
+      record.kind === 'decision' && record.outcome === 'no_lease')).toHaveLength(1)
+  })
+
+  it('re-parks one safe action selected from the fresh menu', async () => {
+    const h = harness({
+      generate: async () => reply({
+        text: 'I want a quick nap because I am tired.',
+        toolCalls: [{
+          id: '00000000-0000-4000-8000-000000000002', name: 'act',
+          args: { action_id: 'nap', reason: 'I want a quick nap because I am tired.' },
+        }],
+      }),
+    })
+    const out = await settledOutcome('event-1', idleResult(), h.deps)
+
+    expect(out.toolCalls).toHaveLength(1)
+    expect(firstAct(out).args).toMatchObject({ action_id: 'nap', preempt: false })
+    expect(h.reparked()?.pendingToolCalls[0]?.id).toBe(out.toolCalls[0]?.id)
+    expect(out.toolCalls[0]?.id).toMatch(/^[0-9a-f-]{36}$/)
+    expect(h.reparked()?.hop).toBe(1)
     expect(h.log).toContain('renewLease')
     expect(h.log).not.toContain('releaseLease')
-  })
-
-  it('is still released when the resume itself blows up', async () => {
-    // Otherwise a bug in here wedges the Sim at `no_lease` for a full TTL on every decision.
-    const h = harness({
-      providerCredential: async () => {
-        throw new Error('credential store down')
-      },
+    expect(h.settledDecision()).toMatchObject({
+      dispatchId: out.toolCalls[0]?.id,
+      actionHash: 'nap',
+      causedBy: '00000000-0000-4000-8000-000000000001',
     })
-    const out = await resumeTurn('e1', ACTED, h.deps)
-    expect(h.log).toContain('releaseLease')
-    expect(out.toolCalls).toEqual([])
   })
 
-  it('never lets a failed release break the turn', async () => {
+  it('replaces a provider-local id reused on a later hop with a fresh server UUID', async () => {
     const h = harness({
-      releaseLease: async () => {
-        throw new Error('db down')
-      },
+      generate: async () => reply({
+        text: 'I want a quick nap because I am tired.',
+        toolCalls: [{
+          id: 'call_0', name: 'act',
+          args: { action_id: 'nap', reason: 'I want a quick nap because I am tired.' },
+        }],
+      }),
     })
-    const out = await resumeTurn('e1', ACTED, h.deps)
-    expect(out.resumed).toBe(true)
-    expect(out.reply).toContain('Sul sul')
+
+    const out = await settledOutcome('event-1', idleResult(), h.deps)
+    const dispatchId = out.toolCalls[0]?.id
+
+    expect(dispatchId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    expect(dispatchId).not.toBe('call_0')
+    expect(dispatchId).not.toBe('00000000-0000-4000-8000-000000000001')
+    expect(h.reparked()?.pendingToolCalls[0]?.id).toBe(dispatchId)
+    expect(h.settledDecision()?.dispatchId).toBe(dispatchId)
   })
-})
 
-/* ─── nothing parked ───────────────────────────────────────────────────────── */
+  it('does not acknowledge or flush research when re-parking fails', async () => {
+    const h = harness({
+      settleParked: async () => false,
+      generate: async () => reply({
+        text: 'I want a quick nap because I am tired.',
+        toolCalls: [{
+          id: '00000000-0000-4000-8000-000000000002', name: 'act',
+          args: { action_id: 'nap', reason: 'I want a quick nap because I am tired.' },
+        }],
+      }),
+    })
+    await expect(resumeTurn('event-1', idleResult(), h.deps))
+      .rejects.toThrow('pending result settlement was not acknowledged')
 
-describe('when nothing is parked', () => {
-  it('reports `resumed: false` and calls no model', async () => {
-    // A deterministic drive-layer act parks no resumable turn, and it is the majority of traffic.
-    const h = harness({ takeParked: async () => null })
-    const out = await resumeTurn('e1', ACTED, h.deps)
-
-    expect(out.resumed).toBe(false)
-    expect(out.toolCalls).toEqual([])
-    expect(h.log).not.toContain('generate')
-    expect(h.log).not.toContain('noteLlmCall')
-    // The caller owns the lease on this path — releasing here could free another Sim's.
     expect(h.log).not.toContain('releaseLease')
+    expect(h.log).toContain('releaseParkedClaim')
+    expect(h.log).toContain('renewLease')
+    expect(h.recorder.records).toEqual([])
   })
 
-  it('reports `resumed: false` when the parked state cannot even be read', async () => {
+  it('rejects a hallucinated id and ends without dispatching it', async () => {
     const h = harness({
-      takeParked: async () => {
-        throw new Error('db down')
+      generate: async () => reply({
+        text: 'I want to teleport.',
+        toolCalls: [{
+          id: 'bad', name: 'act',
+          args: { action_id: 'teleport', reason: 'I want to teleport.' },
+        }],
+      }),
+    })
+    const out = await settledOutcome('event-1', idleResult(), h.deps)
+    expect(out.toolCalls).toEqual([])
+    expect(out.decision).toBe('noop')
+    expect(h.reparked()).toBeNull()
+    expect(h.log).toContain('releaseLease')
+    expect(h.settledDecision()).toMatchObject({
+      description: 'I want to teleport.',
+      usedLlm: true,
+    })
+    expect(h.recorder.records).toContainEqual(expect.objectContaining({
+      kind: 'decision',
+      outcome: 'rejected_action',
+      reason: 'I want to teleport.',
+    }))
+  })
+
+  it.each([
+    ['an offered act missing its reason', reply({
+      text: 'I try to eat.',
+      toolCalls: [{ id: 'missing-reason', name: 'act', args: { action_id: 'eat' } }],
+    }), 'act call missing authored reason'],
+    ['a blank authored noop', reply({ text: '   ', toolCalls: [] }), 'noop missing authored sentence'],
+  ])('routes %s through malformed fallback without inventing a noop', async (
+    _name, generatedReply, error,
+  ) => {
+    const h = harness({ generate: async () => generatedReply })
+    const out = await settledOutcome('event-1', idleResult(), h.deps)
+
+    expect(out.toolCalls).toEqual([])
+    expect(out.decision).toBe('error')
+    expect(h.reparked()).toBeNull()
+    expect(h.log).toContain('releaseLease')
+    expect(h.settledDecision()).toMatchObject({ source: 'malformed_generation', usedLlm: true })
+    expect(h.recorder.records).toContainEqual(expect.objectContaining({
+      kind: 'llm_call',
+      outcome: 'malformed_generation',
+      error,
+    }))
+    expect(h.recorder.records).toContainEqual(expect.objectContaining({
+      kind: 'decision',
+      outcome: 'error',
+      error,
+    }))
+  })
+
+  it('does not replace critical malformed resumed output with survival', async () => {
+    const h = harness({
+      generate: async () => reply({
+        text: 'I try to eat.',
+        toolCalls: [{ id: 'missing-reason-critical', name: 'act', args: { action_id: 'eat' } }],
+      }),
+    })
+    const out = await settledOutcome(
+      'event-1', idleResult({ needs: { hunger: 5 } }), h.deps,
+    )
+
+    expect(out.toolCalls).toEqual([])
+    expect(out.decision).toBe('error')
+    expect(h.reparked()).toBeNull()
+    expect(h.log).toContain('releaseLease')
+    expect(h.recorder.records).toContainEqual(expect.objectContaining({
+      kind: 'decision',
+      outcome: 'error',
+      error: 'act call missing authored reason',
+    }))
+  })
+
+  it('runs the survival fallback only for a critical model noop', async () => {
+    const critical = idleResult({ needs: { hunger: 5 } })
+    const h = harness({ generate: async () => reply({ text: 'I stay put.' }) })
+    const out = await settledOutcome('event-1', critical, h.deps)
+    expect(firstAct(out).args).toMatchObject({ action_id: 'eat', preempt: false })
+    expect(out.provider).toBe('drive')
+  })
+
+  it('does not replace a critical rejected resumed action with survival', async () => {
+    const h = harness({
+      generate: async () => reply({
+        text: 'I teleport to food.',
+        toolCalls: [{
+          id: 'bad-critical', name: 'act',
+          args: { action_id: 'teleport', reason: 'I teleport to food.' },
+        }],
+      }),
+    })
+    const out = await settledOutcome(
+      'event-1',
+      idleResult({ needs: { hunger: 5 } }),
+      h.deps,
+    )
+    expect(out.toolCalls).toEqual([])
+    expect(out.decision).toBe('noop')
+    expect(h.reparked()).toBeNull()
+    expect(h.log).toContain('releaseLease')
+    expect(h.recorder.records).toContainEqual(expect.objectContaining({
+      kind: 'decision',
+      outcome: 'rejected_action',
+    }))
+  })
+
+  it('uses the budget outcome path when capacity is exhausted', async () => {
+    const h = harness({ tryBeginLlmAttempt: async () => null })
+    const out = await settledOutcome('event-1', idleResult({ needs: { hunger: 5 } }), h.deps)
+    expect(firstAct(out).args).toMatchObject({ action_id: 'eat', preempt: false })
+    expect(h.log).toContain('generate')
+    expect(h.log).toContain('tryBeginLlmAttempt')
+    expect(h.generated).toEqual([])
+  })
+
+  it('matches a critical multiword motive during resumed survival fallback', async () => {
+    const h = harness({ tryBeginLlmAttempt: async () => null })
+    const result = idleResult({ needs: { vampire_power: 5, hunger: 60 } })
+    result['00000000-0000-4000-8000-000000000001'].available_actions = [EAT, DRINK_PLASMA]
+    const out = await settledOutcome('event-1', result, h.deps)
+
+    expect(firstAct(out).args).toMatchObject({ action_id: 'drink-plasma', preempt: false })
+    expect(h.recorder.records).toContainEqual(expect.objectContaining({
+      kind: 'decision', outcome: 'budget', actionId: 'drink-plasma',
+    }))
+  })
+
+  it('does not spend rate capacity when the resumed provider credential is missing', async () => {
+    const h = harness({ providerCredential: async () => null })
+    const result = idleResult()
+    result['00000000-0000-4000-8000-000000000001'].available_actions = []
+    const out = await settledOutcome('event-1', result, h.deps)
+
+    expect(out.toolCalls).toEqual([])
+    expect(h.log).not.toContain('tryBeginLlmAttempt')
+    expect(h.log).not.toContain('generate')
+    expect(h.log).toContain('releaseLease')
+    expect(h.settledDecision()).toMatchObject({ source: 'fallback_no_actions', usedLlm: false })
+    expect(h.recorder.records).toContainEqual(expect.objectContaining({
+      kind: 'decision',
+      outcome: 'no_actions',
+      error: 'fallback:model_unavailable',
+    }))
+  })
+
+  it('records no_actions for an exhausted budget with no executable survival action', async () => {
+    const state = parked({ policy: { ...parked().policy, budgetUsd: '1.00' } })
+    const h = harness({ spendSince: async () => '1.00' }, state)
+    const out = await settledOutcome('event-1', idleResult(), h.deps)
+
+    expect(out.toolCalls).toEqual([])
+    expect(h.settledDecision()).toMatchObject({ source: 'fallback_no_actions', usedLlm: false })
+    expect(h.recorder.records).toContainEqual(expect.objectContaining({
+      kind: 'decision', outcome: 'no_actions',
+      error: 'fallback:budget: cumulative USD budget reached',
+    }))
+  })
+
+  it.each([
+    ['not-a-cost', '1.00', 'invalid spent accounting decimal'],
+    ['0', '', 'invalid budget accounting decimal'],
+  ])(
+    'fails closed before resumed generation for malformed accounting values %s / %s',
+    async (spent, budget, error) => {
+      const prior = parked()
+      const state = parked({ policy: { ...prior.policy, budgetUsd: budget } })
+      const h = harness({ spendSince: async () => spent }, state)
+      const out = await settledOutcome('event-1', idleResult(), h.deps)
+
+      expect(out.toolCalls).toEqual([])
+      expect(h.generated).toEqual([])
+      expect(h.recorder.records).toContainEqual(expect.objectContaining({
+        kind: 'decision', outcome: 'no_actions',
+        error: `fallback:budget: ${error}`,
+      }))
+    },
+  )
+
+  it('records provider failure as the cause of a no_actions resume', async () => {
+    const h = harness({ generate: async () => { throw new Error('provider down') } })
+    const out = await settledOutcome('event-1', idleResult(), h.deps)
+
+    expect(out.toolCalls).toEqual([])
+    expect(h.settledDecision()).toMatchObject({ source: 'fallback_no_actions', usedLlm: true })
+    expect(h.recorder.records.some((record) => record.kind === 'llm_call')).toBe(false)
+    expect(h.recorder.records).toContainEqual(expect.objectContaining({
+      kind: 'decision', outcome: 'no_actions', error: 'fallback:provider_error',
+    }))
+  })
+
+  it('treats an unavailable exact-action snapshot as a diagnostic empty menu', async () => {
+    const h = harness()
+    const result = { '00000000-0000-4000-8000-000000000001': {
+      ...idleResult()['00000000-0000-4000-8000-000000000001'],
+      available_actions: [],
+      available_actions_health: {
+        status: 'unavailable', reasons: ['potential_interactions unavailable'],
+      },
+    } }
+    const out = await settledOutcome('event-1', result, h.deps)
+
+    expect(out.toolCalls).toEqual([])
+    expect(h.log).toContain('tryBeginLlmAttempt')
+    expect(h.log).toContain('generate')
+    expect(h.generated).toHaveLength(1)
+    expect(h.generated[0]?.hasTools).toBe(false)
+    expect(h.log).toContain('releaseLease')
+    expect(h.recorder.records).toContainEqual(expect.objectContaining({
+      kind: 'decision',
+      outcome: 'noop',
+      error: 'action menu unavailable: potential_interactions unavailable',
+    }))
+  })
+
+  it.each([
+    ['bare acted result', { status: 'acted' }],
+    ['wrong acted fields', {
+      status: 'acted', action_id: 'eat', label: 'Eat Leftovers', error: 'not current',
+    }],
+    ['partial fresh-state group', {
+      ...busyResult()['00000000-0000-4000-8000-000000000001'],
+      available_actions: [],
+      available_actions_health: { status: 'ready', reasons: [] },
+    }],
+    ['missing health reasons', {
+      ...idleResult()['00000000-0000-4000-8000-000000000001'],
+      available_actions_health: { status: 'ready' },
+    }],
+    ['extra health field', {
+      ...idleResult()['00000000-0000-4000-8000-000000000001'],
+      available_actions_health: { status: 'ready', reasons: [], unexpected: true },
+    }],
+    ['non-idle fresh context', {
+      ...idleResult()['00000000-0000-4000-8000-000000000001'],
+      sim_context: {
+        ...idleResult()['00000000-0000-4000-8000-000000000001'].sim_context,
+        is_idle: false,
+      },
+    }],
+    ['extra result field', {
+      ...idleResult()['00000000-0000-4000-8000-000000000001'],
+      unexpected: true,
+    }],
+    ['string clock day', {
+      ...idleResult()['00000000-0000-4000-8000-000000000001'],
+      sim_context: {
+        ...idleResult()['00000000-0000-4000-8000-000000000001'].sim_context,
+        world: { day: '4', sim_time: '17:30', abs_ticks: 900, game_speed: 1 },
+      },
+    }],
+    ['weekday outside range', {
+      ...idleResult()['00000000-0000-4000-8000-000000000001'],
+      sim_context: {
+        ...idleResult()['00000000-0000-4000-8000-000000000001'].sim_context,
+        world: { day: 7, sim_time: '17:30', abs_ticks: 900, game_speed: 1 },
+      },
+    }],
+    ['weekday below range', {
+      ...idleResult()['00000000-0000-4000-8000-000000000001'],
+      sim_context: {
+        ...idleResult()['00000000-0000-4000-8000-000000000001'].sim_context,
+        world: { day: -1, sim_time: '17:30', abs_ticks: 900, game_speed: 1 },
+      },
+    }],
+    ['hour outside range', {
+      ...idleResult()['00000000-0000-4000-8000-000000000001'],
+      sim_context: {
+        ...idleResult()['00000000-0000-4000-8000-000000000001'].sim_context,
+        world: { day: 4, sim_time: '24:00', abs_ticks: 900, game_speed: 1 },
+      },
+    }],
+    ['negative absolute ticks', {
+      ...idleResult()['00000000-0000-4000-8000-000000000001'],
+      sim_context: {
+        ...idleResult()['00000000-0000-4000-8000-000000000001'].sim_context,
+        world: { day: 4, sim_time: '17:30', abs_ticks: -1, game_speed: 1 },
+      },
+    }],
+    ['fractional absolute ticks', {
+      ...idleResult()['00000000-0000-4000-8000-000000000001'],
+      sim_context: {
+        ...idleResult()['00000000-0000-4000-8000-000000000001'].sim_context,
+        world: { day: 4, sim_time: '17:30', abs_ticks: 0.5, game_speed: 1 },
+      },
+    }],
+    ['unsafe absolute ticks', {
+      ...idleResult()['00000000-0000-4000-8000-000000000001'],
+      sim_context: {
+        ...idleResult()['00000000-0000-4000-8000-000000000001'].sim_context,
+        world: {
+          day: 4, sim_time: '17:30', abs_ticks: Number.MAX_SAFE_INTEGER + 1, game_speed: 1,
+        },
+      },
+    }],
+  ])('rejects a non-current result before settlement: %s', async (_name, raw) => {
+    const h = harness()
+    const out = await resumeTurn(
+      'event-1', { '00000000-0000-4000-8000-000000000001': raw }, h.deps,
+    )
+
+    expect(out).toEqual({
+      kind: 'invalid',
+      dispatchId: '00000000-0000-4000-8000-000000000001',
+      toolName: 'act',
+    })
+    expect(h.log).toEqual(['claimParked'])
+    expect(h.recorder.records).toEqual([])
+    expect(h.reparked()).toBeNull()
+  })
+
+  it.each([
+    ['weekday outside range', { simDay: 7, simHour: 9, absTicks: 500 }],
+    ['weekday below range', { simDay: -1, simHour: 9, absTicks: 500 }],
+    ['hour outside range', { simDay: 2, simHour: 24, absTicks: 500 }],
+    ['hour below range', { simDay: 2, simHour: -1, absTicks: 500 }],
+    ['negative absolute ticks', { simDay: 2, simHour: 9, absTicks: -1 }],
+    ['fractional absolute ticks', { simDay: 2, simHour: 9, absTicks: 0.5 }],
+    [
+      'unsafe absolute ticks',
+      { simDay: 2, simHour: 9, absTicks: Number.MAX_SAFE_INTEGER + 1 },
+    ],
+  ])('rejects a malformed parked clock: %s', (_name, clock) => {
+    const valid = parked()
+    const raw = { ...valid, record: { ...valid.record, clock } }
+
+    expect(agentStateSchema.safeParse(raw).success).toBe(false)
+  })
+
+  it('accepts the inclusive fresh-result and parked-clock boundaries', () => {
+    const dispatchId = '00000000-0000-4000-8000-000000000001'
+    const lowerResult = idleResult({
+      world: { day: 0, sim_time: '00:00', abs_ticks: 0, game_speed: 1 },
+    })
+    const upperResult = idleResult({
+      world: {
+        day: 6, sim_time: '23:59', abs_ticks: Number.MAX_SAFE_INTEGER, game_speed: 1,
       },
     })
-    const out = await resumeTurn('e1', ACTED, h.deps)
-    expect(out.resumed).toBe(false)
-    expect(h.log).not.toContain('generate')
+
+    expect(validateToolResults(parked(), lowerResult)).toMatchObject({ ok: true })
+    expect(validateToolResults(parked(), upperResult)).toMatchObject({ ok: true })
+    for (const clock of [
+      { simDay: 0, simHour: 0, absTicks: 0 },
+      { simDay: 6, simHour: 23, absTicks: Number.MAX_SAFE_INTEGER },
+    ]) {
+      const valid = parked()
+      expect(agentStateSchema.safeParse({
+        ...valid,
+        pendingToolCalls: [{ ...valid.pendingToolCalls[0], id: dispatchId }],
+        record: { ...valid.record, clock },
+      }).success).toBe(true)
+    }
   })
 
-  it('ignores an empty request id', async () => {
-    const h = harness()
-    const out = await resumeTurn('', ACTED, h.deps)
-    expect(out.resumed).toBe(false)
-    expect(h.log).toEqual([])
-  })
-})
-
-/* ─── the loop is bounded ──────────────────────────────────────────────────── */
-
-describe('the tool loop is bounded', () => {
-  it('stops chaining at the hop cap without calling the model again', async () => {
-    // The Python had no bound at all, and the per-hour budget gate lives on the EVENT path — so a
-    // model that chains acts never re-passes it. This is the stop.
-    const h = harness({
-      takeParked: async () => parked({ hop: 4 }),
-      generate: async () => actReply('a-nap'),
-    })
-    const out = await resumeTurn('e1', ACTED, h.deps)
-
+  it('stops at the hop limit and releases the lease', async () => {
+    const h = harness({}, parked({ hop: 4 }))
+    h.deps.maxHops = 4
+    const out = await settledOutcome('event-1', idleResult(), h.deps)
     expect(out.toolCalls).toEqual([])
     expect(h.log).not.toContain('generate')
-    expect(h.log).not.toContain('noteLlmCall')
     expect(h.log).toContain('releaseLease')
   })
-
-  it('honours a caller-supplied cap', async () => {
-    const h = harness(
-      { takeParked: async () => parked({ hop: 1 }), generate: async () => actReply('a-nap') },
-      { maxHops: 1 },
-    )
-    const out = await resumeTurn('e1', ACTED, h.deps)
-    expect(out.toolCalls).toEqual([])
-    expect(h.log).not.toContain('generate')
-  })
 })
 
-/* ─── E3/E4: the chained dispatch stays attributable ───────────────────────── */
-
-describe('E3/E4 — a chained dispatch is recorded and re-correlated', () => {
-  it('chains ONE act, still under the original decision', async () => {
-    const h = harness({
-      generate: async () =>
-        replyOf({
-          toolCalls: [
-            { id: 't2', name: 'act', args: { action_id: 'a-nap' } },
-            { id: 't3', name: 'act', args: { action_id: 'a-eat' } },
-          ],
-        }),
-    })
-    await resumeTurn('e1', ACTED, h.deps)
-
-    const rows = toolCalls(h)
-    // E4: the resumed model is capped exactly like the first one. A resume that could dispatch
-    // several acts would be the same bug one hop later, where it is harder to see.
-    expect(rows).toHaveLength(1)
-    expect(rows[0]?.toolCallId).toBe('t2')
-    // E3: the chained act still hangs off the decision that started the turn, not a new one —
-    // otherwise a multi-step action fragments into unattributable pieces.
-    expect(rows.every((r) => r.decisionUid === h.decisionUid)).toBe(true)
-    expect(rows.every((r) => r.status === 'dispatched' && r.ok === null)).toBe(true)
-    expect(rows[0]?.simId).toBe('s1')
-  })
-
-  it('re-registers the index so the NEXT result resolves its own args (E3)', async () => {
-    const h = harness({ generate: async () => actReply('a-nap') })
-    await resumeTurn('e1', ACTED, h.deps)
-
-    // Same decision, so the second hop's result still lands on the right decision — but keyed on
-    // the NEW call id, or a chained loop reports hop 2's outcome with hop 1's arguments.
-    const entry = h.index.get('e1')
-    expect(entry?.decisionUid).toBe(h.decisionUid)
-    expect(entry?.argsById.get('t2')).toEqual({ action_id: 'a-nap' })
-  })
-})
-
-/* ─── B1: recording can never change the turn ──────────────────────────────── */
-
-describe('B1 — recording cannot change what the Sim does', () => {
-  it('still resumes when every emit throws', async () => {
-    const h = harness({ generate: async () => actReply('a-nap') }, {
-      recorder: new HostileRecorder() as unknown as FakeRecorder,
-    })
-    const out = await resumeTurn('e1', ACTED, h.deps)
-
-    expect(out.resumed).toBe(true)
-    expect(out.toolCalls).toEqual([{ id: 't2', name: 'act', args: { action_id: 'a-nap' } }])
-    expect(h.reparked?.hop).toBe(1)
-  })
-
-  it('still resumes when the correlation index has forgotten the request', async () => {
-    // The index is bounded and LRU-evicting, so a long-delayed result can miss. Losing the record
-    // is the documented degradation; losing the turn is not.
+describe('research recording', () => {
+  it('records the durable result without a process-local trace index', async () => {
     const h = harness()
-    h.deps.traceIndex = new TraceIndex()
-    const out = await resumeTurn('e1', ACTED, h.deps)
-    expect(out.reply).toContain('Sul sul')
+    await resumeTurn('event-1', idleResult(), h.deps)
+    const result = h.recorder.records.find((record): record is ToolCallRecord =>
+      record.kind === 'tool_call' && record.status === 'acted')
+    expect(result?.decisionUid).toBe('decision-1')
+    expect(result?.dispatchId).toBe('00000000-0000-4000-8000-000000000001')
+    expect(result?.phase).toBe('result')
+    expect(result?.revision).toBe(0)
+  })
+
+  it('stores exact prompt layers, messages, raw response, and served metadata', async () => {
+    const h = harness()
+    await resumeTurn('event-1', idleResult(), h.deps)
+    const call = h.recorder.records.find((record): record is LlmCallRecord =>
+      record.kind === 'llm_call')
+    expect(call?.model).toBe('served/model')
+    expect(call?.promptLayers).not.toBeNull()
+    expect(call?.messages).not.toBeNull()
+    expect(call?.rawResponse).not.toBeNull()
+    expect(call?.costUsd).toBe('0.00001')
+  })
+
+  it('threads one fresh result clock through every resumed fact and parked continuation', async () => {
+    let recentLifeUpperBound: number | undefined
+    const h = harness({
+      recentLife: async (_scope, options) => {
+        recentLifeUpperBound = options.upToAbsTicks ?? undefined
+        return []
+      },
+      generate: async () => reply({
+        text: 'I take a quick nap.',
+        toolCalls: [{
+          id: '00000000-0000-4000-8000-000000000004', name: 'act',
+          args: { action_id: 'nap', reason: 'I take a quick nap.' },
+        }],
+      }),
+    })
+    await resumeTurn('event-1', idleResult({
+      needs: { hunger: 60, energy: 40 },
+      world: { abs_ticks: 900, day: 6, sim_time: '17:30', game_speed: 1 },
+    }), h.deps)
+
+    const liveClock = { absTicks: 900, simDay: 6, simHour: 17 }
+    expect(recentLifeUpperBound).toBe(900)
+    expect(h.recorder.records.find((record) =>
+      record.kind === 'tool_call' && record.phase === 'result')?.clock).toEqual(liveClock)
+    expect(h.recorder.records.find((record) => record.kind === 'event')?.clock).toEqual(liveClock)
+    expect(h.recorder.records.find((record) => record.kind === 'decision')?.clock).toEqual(liveClock)
+    expect(h.settledDecision()).toMatchObject({ absTicks: 900, simDay: 6, simHour: 17 })
+    expect(h.reparked()?.record.clock).toEqual(liveClock)
+  })
+
+  it('falls back only explicit null live-clock fields to the parked clock', async () => {
+    const h = harness()
+    await resumeTurn('event-1', idleResult({
+      needs: { hunger: 60 },
+      world: { abs_ticks: null, day: 5, sim_time: null, game_speed: 1 },
+    }), h.deps)
+
+    const mixedClock = { absTicks: 500, simDay: 5, simHour: 9 }
+    expect(h.recorder.records.find((record) =>
+      record.kind === 'tool_call' && record.phase === 'result')?.clock).toEqual(mixedClock)
+    expect(h.recorder.records.find((record) => record.kind === 'decision')?.clock).toEqual(mixedClock)
+    expect(h.settledDecision()).toMatchObject({ absTicks: 500, simDay: 5, simHour: 9 })
   })
 })

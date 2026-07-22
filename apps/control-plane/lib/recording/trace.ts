@@ -7,8 +7,8 @@
  * a dataset where "the model chose to do nothing" and "the model was never asked" look identical.
  *
  * `DecisionTrace` owns that bookkeeping. Created once per request, it records the event
- * immediately (D1 — before any gate) and emits exactly one decision record however the request
- * ends (D2 — idempotent).
+ * when the decision path crosses its recording boundary and emits exactly one decision record
+ * however the accepted request ends (D2 — idempotent).
  *
  * **Every public method here is individually guarded (B1).** Guarding only the `emit` call is not
  * enough: *building* a record can throw as easily as storing one. That was the worst defect found
@@ -17,45 +17,75 @@
  * deterministic drive layer, and the record then claimed `used_llm: false`. Recording was
  * silently rewriting the experiment it exists to observe.
  */
+import type { AvailableAction, AvailableActionsHealth } from '../actions'
+import type { CallMeta } from '../llm'
+import type { PromptLayer } from '../prompts'
 import {
-  asBool,
-  asFloat,
-  asInt,
-  asRecord,
-  asString,
   blobOf,
   jsonBlobOf,
-  pick,
-  simClockOf,
+  promptLayerBlobsOf,
   uuidv7,
-  type CallMetaLike,
   type DecisionOutcome,
   type SimClock,
-  type TextBlob,
 } from './models'
 import {
   decisionRecord,
   eventRecord,
   llmCallRecordFromMeta,
   observationRecord,
+  runtimeHealthRecord,
   toolCallRecord,
 } from './models'
 import type { RunIdentity } from './models'
 import type { Recorder } from './writer'
 
-/**
- * The mod's event body, read structurally.
- *
- * Deliberately `unknown`-tolerant rather than typed against a Zod schema this module does not
- * own: the payload originates in a Python 3.7 sandbox inside the game that cannot be redeployed
- * quickly, and every field is read through {@link pick} so both `snake_case` (the wire form) and
- * `camelCase` (a parsed form) resolve. Reading one spelling yields a uniformly NULL column that
- * nobody notices until they query the data months later.
- */
-export type TraceBody = Record<string, unknown>
+export interface TraceGameTime {
+  sim_day: number | null
+  sim_hour: number | null
+  abs_ticks: number | null
+}
+
+export interface TraceWorld extends Record<string, unknown> {
+  game_speed: number
+  household_funds?: number | undefined
+}
+
+export interface TraceSimContext extends Record<string, unknown> {
+  sim_name: string
+  age: string
+  mood: { name: string; intensity: number }
+  needs: Record<string, number>
+  traits: unknown
+  skills: unknown
+  relationships: unknown
+  career: Record<string, unknown> | null
+  location: { current: string | null } & Record<string, unknown>
+  world: TraceWorld
+  on_lot: boolean
+  is_idle: boolean
+}
+
+/** The one current body shared by parsed game events and synthetic action-result turns. */
+export interface TraceBody {
+  event_id: string
+  type: string
+  dedupe_key?: string | null | undefined
+  scope: { player_id: string; sim_id: string }
+  game_time: TraceGameTime
+  on_lot: boolean
+  game_speed: number
+  payload: Record<string, unknown>
+  sim_context: TraceSimContext
+  available_actions: readonly AvailableAction[]
+  available_actions_health: AvailableActionsHealth
+}
+
+export interface TraceRuntimeHealth extends Record<string, unknown> {
+  zone_generation: number
+  healthy: boolean
+}
 
 export interface DecisionTraceOptions {
-  runId?: string | null | undefined
   sessionId?: string | null | undefined
   /**
    * Whether to store prompts, menus and full contexts. Off makes the record much smaller and
@@ -72,7 +102,6 @@ export class DecisionTrace {
   readonly playerId: string
   readonly simId: string
   readonly clock: SimClock
-  runId: string | null
   sessionId: string | null
 
   private readonly recorder: Recorder
@@ -86,14 +115,17 @@ export class DecisionTrace {
   private ranked = 0
   private pendingError: string | null = null
   private decided = false
+  private begun = false
+  private beginningEmitted = false
+  private beginDedupeKey: string | null | undefined
+  private healthEmitted = false
 
   private runIdentity: RunIdentity | undefined
 
-  constructor(recorder: Recorder, body: unknown, options: DecisionTraceOptions = {}) {
+  constructor(recorder: Recorder, body: TraceBody, options: DecisionTraceOptions = {}) {
     this.recorder = recorder
     this.enabled = recorder.enabled === true
-    this.body = asRecord(body) ?? {}
-    this.runId = options.runId ?? null
+    this.body = body
     this.sessionId = options.sessionId ?? null
     this.onError =
       options.onError ??
@@ -104,10 +136,13 @@ export class DecisionTrace {
     // other before the async writer has flushed any of them (C5).
     this.eventUid = uuidv7()
     this.decisionUid = uuidv7()
-    const scope = asRecord(pick(this.body, 'scope'))
-    this.playerId = asString(pick(scope, 'player_id', 'playerId')) ?? ''
-    this.simId = asString(pick(scope, 'sim_id', 'simId')) ?? ''
-    this.clock = simClockOf(pick(this.body, 'game_time', 'gameTime'))
+    this.playerId = body.scope.player_id
+    this.simId = body.scope.sim_id
+    this.clock = {
+      simDay: body.game_time.sim_day,
+      simHour: body.game_time.sim_hour,
+      absTicks: body.game_time.abs_ticks,
+    }
   }
 
   /** True once {@link decision} has recorded an outcome. Exposed so a wrapper can assert D2. */
@@ -115,35 +150,64 @@ export class DecisionTrace {
     return this.decided
   }
 
-  /* ─── the event, recorded before any gate ────────────────────────────────── */
+  get hasBegun(): boolean {
+    return this.begun
+  }
+
+  /** Record mod health only for an admitted lived event. */
+  runtimeHealth(snapshot: TraceRuntimeHealth): void {
+    if (!this.begun || this.healthEmitted) return
+    this.healthEmitted = true
+    this.safely('runtimeHealth', () => {
+      if (!this.enabled) return
+      this.flushBeginning()
+      this.emit(runtimeHealthRecord({
+        ...this.common(),
+        eventUid: this.eventUid,
+        eventId: this.body.event_id,
+        zoneGeneration: snapshot.zone_generation,
+        healthy: snapshot.healthy,
+        snapshot,
+      }))
+    })
+  }
+
+  /* ─── the event, recorded at the decision path's explicit boundary ───────── */
 
   /**
    * Record the event and a snapshot of the Sim (D1).
    *
-   * Call this before the gates run, so an event that is deduped, gated off-lot, throttled or
-   * refused for budget is still in the record. Otherwise a run where the Sim was blocked for six
-   * hours is indistinguishable from one where the model had nothing to say.
+   * Call this after ownership/status/tempo and before the recorded world gates. An event that is
+   * deduped, gated off-lot, or refused for budget remains visible, while a paused or throttled
+   * event leaves no research row because it never entered the Sim's lived decision stream.
    */
-  begin(options: { dedupeKey?: string | null | undefined; routine?: boolean | undefined } = {}): void {
+  begin(options: { dedupeKey?: string | null | undefined } = {}): void {
+    if (this.begun) return
+    this.begun = true
+    this.beginDedupeKey = options.dedupeKey
+  }
+
+  /** Emit the admitted event only once its run is attached or another fact requires it. */
+  private flushBeginning(): void {
+    if (!this.begun || this.beginningEmitted) return
+    this.beginningEmitted = true
     this.safely('begin', () => {
       if (!this.enabled) return
-      const eventId = asString(pick(this.body, 'event_id', 'eventId')) ?? ''
       this.emit(
         eventRecord({
           ...this.common(),
           eventUid: this.eventUid,
           // The mod REUSES event_id on retry, so it is an identifier, not a key (E2).
-          eventId,
-          requestId: eventId,
-          type: asString(pick(this.body, 'type')) ?? '',
-          dedupeKey: options.dedupeKey ?? asString(pick(this.body, 'dedupe_key', 'dedupeKey')),
-          routine: options.routine ?? false,
-          onLot: asBool(pick(this.body, 'on_lot', 'onLot'), true),
-          gameSpeed: asInt(pick(this.body, 'game_speed', 'gameSpeed')) ?? 0,
-          payload: asRecord(pick(this.body, 'payload')) ?? {},
+          eventId: this.body.event_id,
+          type: this.body.type,
+          dedupeKey: this.beginDedupeKey ?? this.body.dedupe_key ?? null,
+          onLot: this.body.on_lot,
+          gameSpeed: this.body.game_speed,
+          payload: this.body.payload,
           // D7: the action space verbatim. Without it a recorded decision cannot be re-posed to
           // another model, because the set of things the Sim could even do is gone.
-          actions: jsonBlobOf(pick(this.body, 'available_actions', 'availableActions') ?? [], 'available_actions'),
+          actions: jsonBlobOf(this.body.available_actions, 'available_actions'),
+          actionsHealth: this.body.available_actions_health,
         }),
       )
       this.emitObservation()
@@ -151,34 +215,28 @@ export class DecisionTrace {
   }
 
   private emitObservation(): void {
-    const ctx = asRecord(pick(this.body, 'sim_context', 'simContext'))
-    if (ctx === null) return
+    const ctx = this.body.sim_context
     // The slow-moving half (who the Sim is) is content-addressed so it collapses to one stored
     // row until it actually changes; the volatile half lands in columns.
     const sheet = {
-      traits: pick(ctx, 'traits') ?? null,
-      skills: pick(ctx, 'skills') ?? null,
-      relationships: pick(ctx, 'relationships') ?? null,
-      career: pick(ctx, 'career') ?? null,
-      age: pick(ctx, 'age') ?? null,
+      traits: ctx.traits,
+      skills: ctx.skills,
+      relationships: ctx.relationships,
+      career: ctx.career,
+      age: ctx.age,
     }
-    const mood = pick(ctx, 'mood')
-    const moodRecord = asRecord(mood)
-    const world = asRecord(pick(ctx, 'world')) ?? {}
     this.emit(
       observationRecord({
         ...this.common(),
         eventUid: this.eventUid,
-        simName: asString(pick(ctx, 'sim_name', 'simName')),
-        age: asString(pick(ctx, 'age')),
-        mood: moodRecord === null ? asString(mood) : asString(pick(moodRecord, 'name')),
-        moodIntensity: moodRecord === null ? null : asInt(pick(moodRecord, 'intensity')),
-        needs: lowercasedNeeds(pick(ctx, 'needs')),
-        career: asRecord(pick(ctx, 'career')),
-        // The mod's `_get_world_state()` emits `household_funds`, not `money`, and sends no
-        // location at all — reading only the obvious keys made both columns uniformly NULL.
-        location: asString(pick(world, 'location', 'lot')),
-        money: asFloat(pick(world, 'household_funds', 'householdFunds', 'money')),
+        simName: ctx.sim_name,
+        age: ctx.age,
+        mood: ctx.mood.name,
+        moodIntensity: ctx.mood.intensity,
+        needs: ctx.needs,
+        career: ctx.career,
+        location: ctx.location.current,
+        money: ctx.world.household_funds ?? null,
         sheet: jsonBlobOf(sheet, 'sheet'),
         context: jsonBlobOf(ctx, 'sim_context'),
       }),
@@ -201,7 +259,6 @@ export class DecisionTrace {
     offered: number
     blocked: number
     ranked?: number | undefined
-    text?: string | null | undefined
   }): void {
     this.safely('menu', () => {
       if (!this.enabled) return
@@ -250,6 +307,7 @@ export class DecisionTrace {
   ): void {
     this.safely('decision', () => {
       if (!this.enabled || this.decided) return
+      this.flushBeginning()
       // Set BEFORE the emit: if building the record somehow threw, a retry would double-record.
       this.decided = true
       this.emit(
@@ -257,8 +315,8 @@ export class DecisionTrace {
           ...this.common(),
           decisionUid: this.decisionUid,
           eventUid: this.eventUid, // soft link — no FK between fact tables (C3)
-          requestId: asString(pick(this.body, 'event_id', 'eventId')) ?? '',
-          trigger: asString(pick(this.body, 'type')) ?? '',
+          requestId: this.body.event_id,
+          trigger: this.body.type,
           outcome,
           usedLlm: options.usedLlm ?? false,
           actionId: options.actionId ?? null,
@@ -289,22 +347,34 @@ export class DecisionTrace {
    * the most interesting output there is.
    */
   llmCall(
-    meta: CallMetaLike | null | undefined,
+    meta: CallMeta,
     options: {
       outcome?: string | undefined
       error?: string | null | undefined
-      memories?: unknown
+      promptLayers?: readonly PromptLayer[] | undefined
+      messages?: unknown
+      rawResponse?: unknown
       responseText?: string | null | undefined
     } = {},
   ): void {
     this.safely('llmCall', () => {
       if (!this.enabled) return
+      this.flushBeginning()
+      const promptLayers = options.promptLayers === undefined
+        ? { manifest: null, bodies: [] }
+        : promptLayerBlobsOf(options.promptLayers)
       this.emit(
         llmCallRecordFromMeta(meta, {
           ...this.common(),
           decisionUid: this.decisionUid,
           outcome: options.outcome ?? 'ok',
           error: options.error ?? null,
+          promptLayers: promptLayers.manifest,
+          promptLayerBodies: promptLayers.bodies,
+          messages: options.messages === undefined ? null : jsonBlobOf(options.messages, 'messages'),
+          rawResponse: options.rawResponse === undefined
+            ? null
+            : jsonBlobOf(options.rawResponse, 'raw_response'),
           responseText: blobOf(options.responseText, 'response'),
         }),
       )
@@ -324,27 +394,26 @@ export class DecisionTrace {
     name: string,
     args: Record<string, unknown>,
     options: {
-      callId?: string | undefined
-      status?: string | undefined
-      ok?: boolean | null | undefined
-      result?: Record<string, unknown> | null | undefined
-      error?: string | null | undefined
-    } = {},
+      dispatchId: string
+    },
   ): void {
     this.safely('toolCall', () => {
       if (!this.enabled) return
+      this.flushBeginning()
       this.emit(
         toolCallRecord({
           ...this.common(),
           decisionUid: this.decisionUid,
-          requestId: asString(pick(this.body, 'event_id', 'eventId')) ?? '',
-          toolCallId: options.callId ?? '',
+          requestId: this.body.event_id,
+          dispatchId: options.dispatchId,
+          phase: 'dispatch',
+          revision: 0,
           name,
           args,
-          status: options.status ?? 'dispatched',
-          ok: options.ok ?? null,
-          result: options.result ?? null,
-          error: options.error ?? null,
+          status: 'dispatched',
+          result: null,
+          error: null,
+          latencyMs: 0,
         }),
       )
     })
@@ -366,18 +435,16 @@ export class DecisionTrace {
   private common(): {
     playerId: string
     simId: string
-    runId: string | null
     sessionId: string | null
     clock: SimClock
-    runMeta: RunIdentity | undefined
+    runIdentity: RunIdentity | undefined
   } {
     return {
       playerId: this.playerId,
       simId: this.simId,
-      runId: this.runId,
       sessionId: this.sessionId,
       clock: this.clock,
-      runMeta: this.runIdentity,
+      runIdentity: this.runIdentity,
     }
   }
 
@@ -409,296 +476,3 @@ export class DecisionTrace {
     }
   }
 }
-
-/* ─── correlating the deferred tool result ─────────────────────────────────── */
-
-interface TraceIndexEntry {
-  decisionUid: string
-  playerId: string
-  simId: string
-  runId: string | null
-  sessionId: string | null
-  clock: SimClock
-  t0: number
-  argsById: Map<string, Record<string, unknown>>
-}
-
-export interface DispatchedCall {
-  id?: string | undefined
-  name?: string | undefined
-  args?: Record<string, unknown> | undefined
-}
-
-/**
- * Correlates a deferred tool result back to the decision that dispatched it (E3).
- *
- * An `act` is dispatched on one request and reported by the game on a *later* one, carrying only
- * a `request_id`. Without this map every action outcome is unattributable — you know what the Sim
- * tried and never whether it worked.
- *
- * Bounded and LRU-evicting: a result that never arrives must not leak memory, and a stale entry is
- * worth less than a live one.
- */
-export class TraceIndex {
-  private readonly max: number
-  private readonly items = new Map<string, TraceIndexEntry>()
-
-  constructor(maxEntries = 512) {
-    this.max = maxEntries
-  }
-
-  /**
-   * Register a dispatch. `calls` are the tool calls sent to the game, keyed by their id so the
-   * later result can be matched back to the args that produced it.
-   *
-   * Re-registering the SAME `requestId` is expected — the mod's tool loop reuses one request id
-   * across round trips. `t0` is refreshed on every put so a chained loop reports **per-hop**
-   * latency instead of a total that grows with every iteration (E3).
-   */
-  put(requestId: string, trace: DecisionTrace, calls: readonly DispatchedCall[] = []): void {
-    if (!trace.enabled || requestId === '') return
-    const argsById = new Map<string, Record<string, unknown>>()
-    for (const call of calls) argsById.set(String(call.id ?? ''), { ...(call.args ?? {}) })
-    this.items.delete(requestId)
-    this.items.set(requestId, {
-      decisionUid: trace.decisionUid,
-      playerId: trace.playerId,
-      simId: trace.simId,
-      runId: trace.runId,
-      sessionId: trace.sessionId,
-      clock: trace.clock,
-      t0: performance.now(),
-      argsById,
-    })
-    while (this.items.size > this.max) {
-      const oldest = this.items.keys().next()
-      if (oldest.done === true) break
-      this.items.delete(oldest.value)
-    }
-  }
-
-  /** Look up WITHOUT removing — a chained tool loop reports more than once. */
-  get(requestId: string): TraceIndexEntry | null {
-    const entry = this.items.get(requestId)
-    if (entry === undefined) return null
-    this.items.delete(requestId)
-    this.items.set(requestId, entry) // refresh LRU position
-    return entry
-  }
-
-  get size(): number {
-    return this.items.size
-  }
-}
-
-export interface DeferredOptions {
-  onError?: ((message: string, error: unknown) => void) | undefined
-}
-
-function warn(options: DeferredOptions, message: string, error: unknown): void {
-  try {
-    ;(options.onError ?? ((m, e) => { console.warn(`[recording] ${m}`, e) }))(message, error)
-  } catch {
-    /* never break the tool loop */
-  }
-}
-
-/**
- * Record a model call that happens on a LATER request than the decision it belongs to.
- *
- * The agent resumes on the tool-result endpoint, by which point the originating `DecisionTrace` is
- * long gone — only the `requestId` survives. Resolving through the index keeps the call bound to
- * the decision that caused it instead of orphaning it or dropping it (A4: this IS the second of
- * the two calls an LLM-driven action costs).
- *
- * Deliberately rebuilt from the stored context rather than by retaining the trace object: the
- * index would otherwise pin a whole event body — sim context plus the entire action menu — per
- * entry for the life of the process.
- */
-export function recordLlmCallFor(
-  recorder: Recorder,
-  index: TraceIndex,
-  requestId: string,
-  meta: CallMetaLike | null | undefined,
-  options: DeferredOptions & {
-    responseText?: string | null | undefined
-    outcome?: string | undefined
-    error?: string | null | undefined
-  } = {},
-): void {
-  if (!recorder.enabled) return
-  try {
-    const ctx = index.get(requestId)
-    if (ctx === null) return
-    recorder.emit(
-      llmCallRecordFromMeta(meta, {
-        decisionUid: ctx.decisionUid,
-        outcome: options.outcome ?? 'ok',
-        error: options.error ?? null,
-        responseText: blobOf(options.responseText, 'response'),
-        playerId: ctx.playerId,
-        simId: ctx.simId,
-        runId: ctx.runId,
-        sessionId: ctx.sessionId,
-        clock: ctx.clock,
-      }),
-    )
-  } catch (error) {
-    warn(options, 'failed to record deferred llm call', error)
-  }
-}
-
-/**
- * Record what the game reported back for dispatched actions. Never throws.
- *
- * One row per reported tool call (E4), carrying the args it was dispatched with — the mod keys
- * `results` by tool-call id, so a multi-act reply stays attributable per action instead of
- * collapsing into a single row with no args.
- */
-export function recordToolResult(
-  recorder: Recorder,
-  index: TraceIndex,
-  requestId: string,
-  results: unknown,
-  options: DeferredOptions & {
-    name?: string | undefined
-    /** Force a status. Omit to derive it from the mod's own vocabulary. */
-    status?: string | undefined
-    error?: string | null | undefined
-  } = {},
-): void {
-  if (!recorder.enabled) return
-  try {
-    const ctx = index.get(requestId)
-    if (ctx === null) return
-    const map = asRecord(results)
-    const [batchStatus, batchOk] = resultStatus(results)
-    const elapsed = performance.now() - ctx.t0
-
-    const entries: [string, Record<string, unknown>][] = []
-    if (map !== null) {
-      for (const [callId, value] of Object.entries(map)) {
-        const payload = asRecord(value)
-        if (payload !== null) entries.push([callId, payload])
-      }
-    }
-    if (entries.length === 0) entries.push(['', {}])
-
-    for (const [callId, payload] of entries) {
-      const [status, ok] = callId === '' ? [batchStatus, batchOk] : resultStatus({ [callId]: payload })
-      recorder.emit(
-        toolCallRecord({
-          decisionUid: ctx.decisionUid,
-          requestId,
-          name: options.name ?? 'act',
-          args: ctx.argsById.get(callId) ?? {},
-          toolCallId: callId,
-          status: options.status ?? status,
-          ok,
-          result: Object.keys(payload).length > 0 ? payload : map,
-          error: options.error ?? asString(pick(payload, 'error')),
-          // Per-hop, because TraceIndex.put refreshed t0 on this dispatch (E3).
-          latencyMs: elapsed,
-          playerId: ctx.playerId,
-          simId: ctx.simId,
-          runId: ctx.runId,
-          sessionId: ctx.sessionId,
-          clock: ctx.clock,
-        }),
-      )
-    }
-  } catch (error) {
-    warn(options, 'failed to record tool result', error)
-  }
-}
-
-/* ─── the mod's result vocabulary ──────────────────────────────────────────── */
-
-/**
- * The vocabulary the mod actually speaks.
- *
- * `available_actions.execute()` returns `{status: "acted"|"failed"|"gone"|"unavailable"|
- * "no_career"}` and `tool_executor.execute()` returns a bare `{error: "..."}` when a tool raises
- * or is unknown. **Nothing anywhere emits an `ok` key.** The original checked for exactly that, so
- * every action recorded as having succeeded and the dataset's entire action-success signal was
- * fabricated (E1).
- */
-const ACTED = 'acted'
-const FAILED_STATUSES: ReadonlySet<string> = new Set([
-  'failed',
-  'gone',
-  'unavailable',
-  'no_career', 'not_available', 'unsupported',
-])
-
-/**
- * Reduce the mod's per-tool-call results to `[status, ok]`.
- *
- * The RAW status is preserved rather than collapsed to a boolean, because *why* an action failed
- * is the interesting part: `gone` (the world changed under the Sim between menu build and
- * execution) is a different phenomenon from `failed` (the engine refused the push). The boolean is
- * derived alongside it, never instead of it.
- */
-export function resultStatus(results: unknown): [status: string, ok: boolean | null] {
-  const map = asRecord(results)
-  if (map === null || Object.keys(map).length === 0) return ['unknown', null]
-
-  const statuses: string[] = []
-  let ok: boolean | null = null
-  for (const value of Object.values(map)) {
-    const entry = asRecord(value)
-    if (entry === null) continue
-    const status = (asString(pick(entry, 'status')) ?? '').toLowerCase()
-    if (status === '' && pick(entry, 'error') !== undefined) {
-      // `tool_executor.execute()` raised: `{error: "..."}` with no status at all.
-      statuses.push('error')
-      ok = false
-      continue
-    }
-    if (status !== '') {
-      statuses.push(status)
-      if (FAILED_STATUSES.has(status)) ok = false
-      else if (status === ACTED && ok === null) ok = true
-      continue
-    }
-    // No status and no error. `ok` is NOT part of the mod's vocabulary today — tolerated only
-    // for forward-compatibility, and never as the primary signal.
-    const legacyOk = pick(entry, 'ok')
-    if (legacyOk === false) {
-      statuses.push('failed')
-      ok = false
-    } else if (legacyOk === true && ok === null) {
-      statuses.push('ok')
-      ok = true
-    }
-  }
-  if (statuses.length === 0) return ['unknown', null]
-
-  // Report the WORST outcome in the batch — one failed act makes the dispatch a failure.
-  for (const s of statuses) {
-    if (FAILED_STATUSES.has(s) || s === 'error') return [s, false]
-  }
-  return [statuses[0] ?? 'unknown', ok]
-}
-
-/* ─── helpers ──────────────────────────────────────────────────────────────── */
-
-/**
- * Lowercased need percentages.
- *
- * Matches `needsPct()` in lib/actions.ts: the mod emits friendly names ("Hunger") while every
- * consumer lowercases, so recording them verbatim left the observation in a different key space
- * from the scoring input and from the action commodities — making the two impossible to join.
- */
-function lowercasedNeeds(raw: unknown): Record<string, number> {
-  const out: Record<string, number> = {}
-  const src = asRecord(raw)
-  if (src === null) return out
-  for (const [k, v] of Object.entries(src)) {
-    if (typeof v === 'boolean') continue
-    const n = asFloat(v)
-    if (n !== null) out[k.toLowerCase()] = n
-  }
-  return out
-}
-

@@ -1,8 +1,7 @@
 /**
  * The model-calling layer.
  *
- * The Vercel AI SDK replaces the hand-rolled provider/chain classes from the Python sidecar, but
- * NOT the accounting properties they existed to protect. Read docs/PORTING.md §A and §G before
+ * Read docs/ARCHITECTURE.md §7-§8 before
  * changing anything that touches usage, cost, or the recorded model name — every one of those
  * was a real defect.
  *
@@ -27,7 +26,7 @@ export interface TokenUsage {
   promptTokens: number
   completionTokens: number
   totalTokens: number
-  /** ⊂ completionTokens — a subset, never an addend. PORTING.md A2. */
+  /** ⊂ completionTokens — a subset, never an addend. ARCHITECTURE.md §8. */
   reasoningTokens: number
   /** ⊂ promptTokens — the portion served from the provider's prompt cache. */
   cachedPromptTokens: number
@@ -43,7 +42,7 @@ export interface CallMeta {
   /** Which attempt produced this reply; retries count. 1 on a first-try success. */
   attempt: number
   usage: TokenUsage
-  /** Exact decimal string. NEVER parse this into a number. PORTING.md A1. */
+  /** Exact decimal string. NEVER parse this into a number. ARCHITECTURE.md §7-§8. */
   costUsd: string | null
   reasoningText: string | null
   /** The verbatim usage blob, kept for re-analysis of fields we do not model yet. */
@@ -53,6 +52,8 @@ export interface CallMeta {
 export interface GenerateResult {
   text: string | null
   toolCalls: { id?: string; name?: string; args?: Record<string, unknown> }[]
+  /** Provider response body exactly as received, excluding transport headers and credentials. */
+  rawResponse?: Record<string, unknown> | null
   meta: CallMeta
 }
 
@@ -68,6 +69,39 @@ export interface GenerateOptions {
   messages: { role: 'user' | 'assistant'; content: string }[]
   tools?: unknown
   maxTokens?: number
+  timeoutMs: number
+  /** Exact run configuration whose behavior this physical request measures. */
+  runConfigDigest: string
+  /** Exact physical-attempt gate, invoked immediately before every provider request. */
+  beginAttempt: (attempt: ProviderAttemptIdentity) => Promise<string | null>
+  /** Persist the physical provider outcome before interpreting the returned generation. */
+  finishAttempt: (
+    attemptId: string,
+    outcome: ProviderAttemptOutcome,
+    error: string | null,
+  ) => Promise<void>
+}
+
+export interface ProviderAttemptIdentity {
+  provider: string
+  model: string
+  providerConfigDigest: string
+  runConfigDigest: string
+  retryOrdinal: number
+}
+
+export type ProviderAttemptOutcome = 'ok' | 'error'
+
+export class LlmCapacityExhaustedError extends Error {
+  readonly attemptsStarted: number
+  readonly lastProviderError: unknown
+
+  constructor(attemptsStarted: number, lastProviderError?: unknown) {
+    super('per-hour model-call cap reached')
+    this.name = 'LlmCapacityExhaustedError'
+    this.attemptsStarted = attemptsStarted
+    this.lastProviderError = lastProviderError
+  }
 }
 
 /** OpenRouter fronts 400+ models behind one key; every other endpoint we serve is the same shape. */
@@ -118,7 +152,7 @@ export function toDecimalString(v: unknown): string | null {
     return PLAIN_DECIMAL.test(t) ? t : expandExponent(t)
   }
   if (typeof v === 'number') {
-    // NaN/Infinity are valid JS and invalid JSON; Postgres rejects both. PORTING.md B4.
+    // NaN/Infinity are valid JS and invalid JSON; Postgres rejects both. ARCHITECTURE.md §7.
     if (!Number.isFinite(v)) return null
     const s = String(v)
     return PLAIN_DECIMAL.test(s) ? s : expandExponent(s)
@@ -155,50 +189,21 @@ interface SdkUsage {
 }
 
 /**
- * Build the token counts from the SDK's usage, falling back to the raw body.
- *
- * A missing usage block degrades to zeros. Providers omit it (LM Studio, some vLLM builds) and
- * an event is not worth failing over an accounting field.
+ * Build token counts from the one Vercel AI SDK usage contract.
  */
-function readUsage(sdk: SdkUsage | null, raw: Record<string, unknown> | null): TokenUsage {
-  let promptTokens = intOr0(sdk?.inputTokens)
-  let completionTokens = intOr0(sdk?.outputTokens)
-
-  // §G: Ollama's native API has no OpenAI-shaped `usage` object at all — the counts sit at the
-  // top level under different names, so the read above yields zeros and the call looks free.
-  if (promptTokens === 0 && completionTokens === 0 && raw !== null) {
-    promptTokens = intOr0(raw['prompt_eval_count'])
-    completionTokens = intOr0(raw['eval_count'])
-  }
+function readUsage(sdk: SdkUsage | null): TokenUsage {
+  const promptTokens = intOr0(sdk?.inputTokens)
+  const completionTokens = intOr0(sdk?.outputTokens)
 
   // A2: reasoning ⊂ completion and cached ⊂ prompt. Adding either into the total double-charges
   // every reasoning model. prompt + completion is the whole of it.
-  let totalTokens = promptTokens + completionTokens
-  if (totalTokens === 0 && raw !== null) totalTokens = intOr0(raw['total_tokens'])
-
   return {
     promptTokens,
     completionTokens,
-    totalTokens,
+    totalTokens: promptTokens + completionTokens,
     reasoningTokens: intOr0(sdk?.outputTokenDetails?.reasoningTokens),
     cachedPromptTokens: intOr0(sdk?.inputTokenDetails?.cacheReadTokens),
   }
-}
-
-/** Ollama reports every duration in NANOSECONDS. §G. */
-const OLLAMA_DURATION_KEYS = [
-  'total_duration', 'load_duration', 'prompt_eval_duration', 'eval_duration',
-] as const
-const OLLAMA_COUNT_KEYS = ['prompt_eval_count', 'eval_count'] as const
-
-/** Salvage an Ollama-shaped body into a usage blob worth recording. */
-function ollamaUsageFrom(body: Record<string, unknown> | null): Record<string, unknown> | null {
-  if (body === null) return null
-  const out: Record<string, unknown> = {}
-  for (const k of [...OLLAMA_COUNT_KEYS, ...OLLAMA_DURATION_KEYS]) {
-    if (k in body) out[k] = body[k]
-  }
-  return Object.keys(out).length > 0 ? out : null
 }
 
 /* ─── provider cache ───────────────────────────────────────────────────────── */
@@ -227,6 +232,20 @@ const modelCache = new Map<string, CachedModel>()
 export function providerCacheKey(cfg: ProviderConfig): string {
   const keyHash = createHash('sha256').update(cfg.apiKey).digest('hex').slice(0, 16)
   return `${cfg.provider}|${cfg.model}|${cfg.baseUrl ?? DEFAULT_BASE_URL}|${keyHash}`
+}
+
+/** Stable provider identity including the credential, without persisting the credential itself. */
+export function providerConfigDigest(cfg: ProviderConfig): string {
+  const hash = createHash('sha256')
+  for (const value of [
+    cfg.provider,
+    cfg.model,
+    cfg.baseUrl ?? DEFAULT_BASE_URL,
+    cfg.apiKey,
+  ]) {
+    hash.update(String(value.length)).update(':').update(value)
+  }
+  return hash.digest('hex')
 }
 
 /** Resolve (and memoise) the language model for one Sim's provider config. */
@@ -278,20 +297,20 @@ export function providerCacheSize(): number {
  */
 function toToolSet(tools: unknown): ToolSet | undefined {
   if (tools === null || tools === undefined) return undefined
-  const specs: unknown[] = Array.isArray(tools) ? tools : [tools]
+  if (!Array.isArray(tools)) throw new TypeError('tools must use the current tool-spec array')
+  const specs: unknown[] = tools
   const set: ToolSet = {}
   for (const spec of specs) {
     const rec = asRecord(spec)
-    if (rec === null) continue
+    if (rec === null) throw new TypeError('tool spec must be an object')
     const name = rec['name']
-    if (typeof name !== 'string') {
-      // Already an SDK tool set (`{ act: tool({...}) }`) — pass it through untouched.
-      Object.assign(set, rec)
-      continue
-    }
+    if (typeof name !== 'string' || name === '') throw new TypeError('tool spec has no name')
+    if (typeof rec['description'] !== 'string') throw new TypeError('tool spec has no description')
+    const parameters = asRecord(rec['parameters'])
+    if (parameters === null) throw new TypeError('tool spec has no parameter schema')
     set[name] = {
-      description: typeof rec['description'] === 'string' ? rec['description'] : '',
-      inputSchema: jsonSchema((asRecord(rec['parameters']) ?? {}) as JSONSchema7),
+      description: rec['description'],
+      inputSchema: jsonSchema(parameters as JSONSchema7),
     }
   }
   return Object.keys(set).length > 0 ? set : undefined
@@ -306,7 +325,25 @@ function isRetryable(err: unknown): boolean {
   return err instanceof TypeError
 }
 
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+function providerFailureDetail(err: unknown): string {
+  const value = err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+  return value.slice(0, 300) || 'provider request failed'
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 export async function generate(
   cfg: ProviderConfig,
@@ -314,12 +351,28 @@ export async function generate(
 ): Promise<GenerateResult> {
   const model = getModel(cfg)
   const tools = toToolSet(opts.tools)
+  const abortSignal = AbortSignal.timeout(opts.timeoutMs)
+  const providerDigest = providerConfigDigest(cfg)
 
   let lastErr: unknown
+  let attemptsStarted = 0
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    abortSignal.throwIfAborted()
+    const attemptId = await opts.beginAttempt({
+      provider: cfg.provider,
+      model: cfg.model,
+      providerConfigDigest: providerDigest,
+      runConfigDigest: opts.runConfigDigest,
+      retryOrdinal: attempt,
+    })
+    if (attemptId === null) {
+      throw new LlmCapacityExhaustedError(attemptsStarted, lastErr)
+    }
+    attemptsStarted += 1
     const started = performance.now()
+    let result: GenerateTextLike
     try {
-      const result = await generateText({
+      result = await generateText({
     // ai@7 defaults `responseBody` to false, and the provider's raw usage blob — where the
     // cost string lives — is only present when it is on. Without this, costUsd is null on
     // every call (A1) and everything else still works, so it fails silently.
@@ -331,16 +384,22 @@ export async function generate(
         // Retries are ours, not the SDK's, so `attempt` in the record is a real number rather
         // than an invisible 1 that hid two silent retries behind it.
         maxRetries: 0,
+        abortSignal,
         ...(tools === undefined ? {} : { tools }),
       })
-      return buildResult(cfg, result, performance.now() - started, attempt)
     } catch (err) {
       lastErr = err
-      if (attempt >= MAX_ATTEMPTS || !isRetryable(err)) break
-      await sleep(250 * 2 ** (attempt - 1))
+      if (APICallError.isInstance(err) || err instanceof TypeError || abortSignal.aborted) {
+        await opts.finishAttempt(attemptId, 'error', providerFailureDetail(err))
+      }
+      if (abortSignal.aborted || attempt >= MAX_ATTEMPTS || !isRetryable(err)) break
+      await abortableSleep(250 * 2 ** (attempt - 1), abortSignal)
+      continue
     }
+    await opts.finishAttempt(attemptId, 'ok', null)
+    return buildResult(cfg, result, performance.now() - started, attempt)
   }
-  throw lastErr
+  throw lastErr ?? abortSignal.reason
 }
 
 /** The shape of `generateText`'s result that we read; kept structural so tests can hand-build it. */
@@ -367,23 +426,11 @@ export function buildResult(
   // `addLanguageModelUsage`, which does not carry `raw` forward, so `result.usage.raw` is
   // undefined on every call and reading it would record a null cost every time.
   const stepUsage = result.finalStep?.usage ?? null
-  const rawUsage =
-    asRecord(stepUsage?.raw) ??
-    asRecord(result.usage?.raw) ??
-    asRecord(body?.['usage']) ??
-    ollamaUsageFrom(body)
+  const rawUsage = asRecord(stepUsage?.raw)
 
-  const usage = readUsage(stepUsage ?? result.usage ?? null, rawUsage ?? body)
+  const usage = readUsage(stepUsage ?? result.usage ?? null)
 
-  // OpenRouter reports spend on the usage blob; `total_cost` is the spelling some proxies use.
-  const costUsd =
-    toDecimalString(rawUsage?.['cost']) ?? toDecimalString(rawUsage?.['total_cost'])
-
-  // §G: Ollama's durations are NANOSECONDS. Prefer the server-reported total when it is there —
-  // it excludes our HTTP overhead — but only after the unit conversion, or latency reads as
-  // millions of milliseconds.
-  const totalNs = intOr0(rawUsage?.['total_duration'] ?? body?.['total_duration'])
-  const latencyMs = totalNs > 0 ? totalNs / 1e6 : wallMs
+  const costUsd = toDecimalString(rawUsage?.['cost'])
 
   const text = result.text ?? ''
   const reasoningText = result.finalStep?.reasoningText ?? result.reasoningText ?? null
@@ -397,6 +444,7 @@ export function buildResult(
       name: tc.toolName ?? '',
       args: asRecord(tc.input) ?? {},
     })),
+    rawResponse: body,
     meta: {
       provider: cfg.provider,
       // §G: what the provider ACTUALLY served. OpenRouter silently reroutes to a variant or a
@@ -408,7 +456,7 @@ export function buildResult(
       generationId: nonEmpty(body?.['id']) ?? nonEmpty(result.response?.id),
       // The provider's own word where it gave one; the SDK's unified value otherwise.
       finishReason: nonEmpty(result.rawFinishReason) ?? nonEmpty(result.finishReason),
-      latencyMs,
+      latencyMs: wallMs,
       attempt,
       usage,
       costUsd,

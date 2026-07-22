@@ -1,1 +1,0 @@
-ALTER TABLE "sim"."config" ADD COLUMN "soul_week" integer;

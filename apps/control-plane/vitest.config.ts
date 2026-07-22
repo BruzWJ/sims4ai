@@ -5,6 +5,7 @@ import { defineConfig } from 'vitest/config'
 // same shape of failure that once hid every `configureSim` test and let a real persistence bug
 // ship behind it. One loader, shared with next.config and drizzle.config.
 import { loadRootEnv } from '../../load-env.mjs'
+import { safeTestDatabase } from '../../packages/db/test-database'
 
 loadRootEnv()
 
@@ -24,20 +25,11 @@ loadRootEnv()
  * Swapping the variable itself means there is no second connection string to get wrong: every
  * client in the process, however it is constructed, resolves to the test database.
  */
-const testUrl = process.env.SIMS4AI_TEST_DATABASE_URL
-if (testUrl === undefined || testUrl.trim() === '') {
-  throw new Error(
-    'SIMS4AI_TEST_DATABASE_URL is not set. The suite will NOT fall back to DATABASE_URL — that is ' +
-    'how test fixtures ended up in the real database. Run `bun run db:test:reset`.',
-  )
-}
-if (testUrl === process.env.DATABASE_URL) {
-  throw new Error(
-    'SIMS4AI_TEST_DATABASE_URL points at the SAME database as DATABASE_URL. The suite inserts and ' +
-    'deletes freely; point it at a throwaway database (`bun run db:test:reset`).',
-  )
-}
-process.env.DATABASE_URL = testUrl
+const testDatabase = safeTestDatabase(
+  process.env.DATABASE_URL,
+  process.env.SIMS4AI_TEST_DATABASE_URL,
+)
+process.env.DATABASE_URL = testDatabase.testUrl
 
 // No aliases. Every import is a plain relative path, so a module has exactly one identity —
 // which is also why the db package and the app agree on types instead of resolving it twice.

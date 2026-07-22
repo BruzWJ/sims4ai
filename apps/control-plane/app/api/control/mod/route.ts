@@ -9,7 +9,7 @@
  * Human-authenticated, never the mod's own key: removing the mod is an operator action.
  */
 import { getSessionUser } from '../../../../lib/better-auth'
-import { uninstall } from '../../../../lib/install-key'
+import { uninstall } from '../../../../lib/uninstall-mod'
 
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'

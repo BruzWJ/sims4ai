@@ -1,4 +1,4 @@
-"""Verifies that error codes from the sidecar are rendered with player-friendly text."""
+"""Verifies that control-plane error codes are rendered with player-friendly text."""
 from __future__ import annotations
 
 import sys
@@ -32,12 +32,8 @@ def test_render_messages_table():
     import ai_sim_mod.main as m
     importlib.reload(m)
 
-    assert "isn't reachable" in m.render_friendly_error("SIDECAR_UNREACHABLE", "x", None)
-    assert "key rejected" in m.render_friendly_error("AUTH_TOKEN_MISMATCH", "x", None)
-    # New control-plane states the player can actually hit.
+    assert "isn't reachable" in m.render_friendly_error("CONTROL_PLANE_UNREACHABLE", "x", None)
+    assert "key rejected" in m.render_friendly_error("AUTH_KEY_MISMATCH", "x", None)
     assert "another account" in m.render_friendly_error("NOT_YOUR_SIM", "x", None)
-    assert "control plane" in m.render_friendly_error("UNCONFIGURED", "x", None)
-    assert "brain feels foggy" in m.render_friendly_error("PROVIDER_CHAIN_EXHAUSTED", "x", None)
-    assert "overloaded" in m.render_friendly_error("RATE_LIMITED", "x", None).lower()
     # Unknown code falls back to the raw message
     assert "raw thing" in m.render_friendly_error("WHATEVER", "raw thing", None)

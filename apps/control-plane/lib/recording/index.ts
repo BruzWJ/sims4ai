@@ -4,65 +4,62 @@
  *
  * Recording is **off unless a database is configured**, and is built so that it can never change
  * what the Sim does: `Recorder.emit` is synchronous, non-blocking and non-raising, and all real
- * work happens on a background writer task. See docs/PORTING.md §A, §B, §C, §D, §E.
+ * work happens on a background writer task. See docs/ARCHITECTURE.md §7-§8.
  *
  * Typical wiring:
  *
  * ```ts
- * const recorder = createRecorder(db, { provider, model, codeVersion, params })
+ * const recorder = createRecorder(db, { codeVersion })
  * await recorder.start()                       // once, at startup
  *
  * const trace = new DecisionTrace(recorder, body, { sessionId })
- * trace.begin()                                // D1 — BEFORE any gate
+ * trace.begin()                                // after pre-record gates, before recorded gates
  * // …gates, menu, model call…
  * trace.decision('act', { usedLlm: true })     // D2 — exactly once, however it ends
  * ```
  */
 export {
-  asBool,
-  asFloat,
-  asInt,
-  asRecord,
-  asString,
   blobByteLength,
   blobOf,
-  costString,
   decisionRecord,
-  EMPTY_CLOCK,
-  EMPTY_USAGE,
   eventRecord,
   jsonBlobOf,
   jsonSafe,
   llmCallRecord,
   llmCallRecordFromMeta,
   observationRecord,
-  pick,
-  simClockOf,
+  runtimeHealthRecord,
+  promptLayerBlobsOf,
   stableStringify,
   toolCallRecord,
-  usageOf,
   uuidv7,
-  type CallMetaLike,
+  type DecisionRecordInit,
   type DecisionOutcome,
   type DecisionRecord,
+  type EventRecordInit,
   type EventRecord,
   type Fact,
+  type LlmCallFromMetaInit,
+  type LlmCallRecordInit,
   type LlmCallRecord,
+  type ObservationRecordInit,
   type ObservationRecord,
+  type PromptLayerManifestEntry,
   type ResearchRecord,
+  type RuntimeHealthRecordInit,
+  type RuntimeHealthRecord,
   type SimClock,
   type TextBlob,
-  type TokenUsage,
+  type ToolCallRecordInit,
   type ToolCallRecord,
 } from './models'
 
 export {
-  configDigest,
   PostgresSink,
   type PostgresSinkOptions,
   type RecordSink,
-  type RunMeta,
 } from './sink'
+export { configDigest, type RunMeta } from './run'
 
 export {
   NullRecorder,
@@ -74,19 +71,18 @@ export {
 
 export {
   DecisionTrace,
-  recordLlmCallFor,
-  recordToolResult,
-  resultStatus,
-  TraceIndex,
   type DecisionTraceOptions,
-  type DeferredOptions,
-  type DispatchedCall,
   type TraceBody,
+  type TraceGameTime,
+  type TraceRuntimeHealth,
+  type TraceSimContext,
+  type TraceWorld,
 } from './trace'
 
 import type { Db } from '../../../../packages/db/index'
 
-import { PostgresSink, type RunMeta } from './sink'
+import { PostgresSink } from './sink'
+import type { RunMeta } from './run'
 import { NullRecorder, QueueRecorder, type QueueRecorderOptions, type Recorder } from './writer'
 
 /**
@@ -96,14 +92,14 @@ import { NullRecorder, QueueRecorder, type QueueRecorderOptions, type Recorder }
  * `Recorder.start()` does that. Pass `db: null` (no database configured) and recording is inert,
  * which is the default-safe posture the rest of the system assumes.
  *
- * `runMeta.model` must be the model as RESOLVED. Recording an unexpanded `${OPENROUTER_MODEL}`
- * collapses every model into a single run and quietly destroys the comparison (C6).
+ * The process metadata labels the writer session only. Every configured fact carries its own
+ * immutable per-Sim run identity; there is no process-global fallback for model attribution.
  */
 export function createRecorder(
   db: Db | null | undefined,
-  runMeta: RunMeta = {},
+  sessionMeta: RunMeta = {},
   options: QueueRecorderOptions = {},
 ): Recorder {
   if (db === null || db === undefined) return new NullRecorder()
-  return new QueueRecorder(new PostgresSink(db, { runMeta }), options)
+  return new QueueRecorder(new PostgresSink(db, { sessionMeta }), options)
 }

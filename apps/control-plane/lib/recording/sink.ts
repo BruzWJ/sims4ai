@@ -5,7 +5,7 @@
  * folder it is allowed to block and allowed to throw. The writer needs it to throw: that is what
  * drives the retry-then-salvage path in `writer.ts` (B3).
  *
- * The two rules that matter here, both from docs/PORTING.md §C:
+ * The two rules that matter here are the durability boundaries in docs/ARCHITECTURE.md §7:
  *
  * - **C2 — dimensions resolve in their own COMMITTED transaction, before the facts.** Resolving
  *   `sim`/`run` inside the fact transaction and caching the ids there means a rolled-back batch
@@ -19,8 +19,6 @@
  *   FKs one lost event batch cascades into rejecting every decision that referenced it, turning
  *   partial data loss into total loss.
  */
-import { createHash } from 'node:crypto'
-
 import { sql } from 'drizzle-orm'
 
 import type { Db } from '../../../../packages/db/index'
@@ -29,6 +27,7 @@ import {
   gameEvent,
   llmCall as llmCallTable,
   observation as observationTable,
+  runtimeHealth as runtimeHealthTable,
   session as sessionTable,
   textBlob,
   toolCall as toolCallTable,
@@ -37,11 +36,12 @@ import {
 import {
   blobByteLength,
   jsonSafe,
-  stableStringify,
   uuidv7,
   type ResearchRecord,
+  type RunIdentity,
   type TextBlob,
 } from './models'
+import { configDigest, type RunMeta } from './run'
 
 /**
  * The storage half, separated from the queueing half.
@@ -55,64 +55,36 @@ export interface RecordSink {
   close(): Promise<void>
 }
 
-/** What a recorded run is *of*. Changing any of it opens a new run — see {@link configDigest}. */
-export interface RunMeta {
-  label?: string | null | undefined
-  provider?: string | null | undefined
-  /** Must be the model as RESOLVED, never an unexpanded `${ENV_VAR}` — that collapses every model into one run. */
-  model?: string | null | undefined
-  params?: Record<string, unknown> | null | undefined
-  codeVersion?: string | null | undefined
-  sidecarVersion?: string | null | undefined
-}
-
-/**
- * Everything that could change the Sim's behaviour but is not the model itself (C6).
- *
- * A run is keyed by (sim, model, **config digest**). Keying on the model alone was not enough:
- * `params` and `codeVersion` were written only on the very first INSERT, so changing the act
- * threshold, the memory provider, or the code itself silently continued the *old* run under its
- * *old* recorded config — and every later comparison attributed the new behaviour to a
- * configuration that was no longer in effect. A config change now opens a new run, which is the
- * honest thing to compare.
- */
-export function configDigest(meta: RunMeta): string {
-  const canonical = stableStringify({
-    params: meta.params ?? {},
-    codeVersion: meta.codeVersion ?? '',
-    provider: meta.provider ?? '',
-  })
-  return sha256Hex(canonical ?? '').slice(0, 16)
-}
-
-function sha256Hex(s: string): string {
-  return createHash('sha256').update(s, 'utf8').digest('hex')
-}
-
 interface Dimension {
   simUid: string
-  runId: string
+  runId: string | null
+}
+
+interface ResolvedIdentity {
+  model: string
+  digest: string
+  meta: RunIdentity
 }
 
 export interface PostgresSinkOptions {
-  runMeta?: RunMeta | undefined
+  sessionMeta?: RunMeta | undefined
   /** Bounded so a long-lived process cannot grow a digest set without limit. */
   blobCacheSize?: number | undefined
 }
 
 const SCOPE_SEP = '\u001F'
 const scopeKey = (playerId: string, simId: string): string => `${playerId}${SCOPE_SEP}${simId}`
+const dimensionKey = (
+  playerId: string, simId: string, identity: RunIdentity | undefined,
+): string => `${scopeKey(playerId, simId)}${SCOPE_SEP}${
+  identity === undefined ? '' : `${identity.model}${SCOPE_SEP}${identity.configDigest}`
+}`
 
 export class PostgresSink implements RecordSink {
   private readonly db: Db
-  private readonly runMeta: RunMeta
-  private readonly model: string
-  private readonly digest: string
+  private readonly sessionMeta: RunMeta
   private readonly blobCacheSize: number
 
-  /** Populated ONLY after the dimension transaction commits — C2. */
-  private readonly simUids = new Map<string, string>()
-  private readonly runIds = new Map<string, string>()
   /** Insertion-ordered Map used as an LRU; populated ONLY after the fact transaction commits — C2. */
   private readonly seenBlobs = new Map<string, true>()
 
@@ -123,9 +95,7 @@ export class PostgresSink implements RecordSink {
     // the connection count for no benefit and can deadlock the writer against the request path
     // under saturation.
     this.db = db
-    this.runMeta = options.runMeta ?? {}
-    this.model = String(this.runMeta.model ?? '')
-    this.digest = configDigest(this.runMeta)
+    this.sessionMeta = options.sessionMeta ?? {}
     this.blobCacheSize = options.blobCacheSize ?? 4096
   }
 
@@ -138,9 +108,8 @@ export class PostgresSink implements RecordSink {
     const sessionId = uuidv7()
     await this.db.insert(sessionTable).values({
       sessionId,
-      sidecarVersion: String(this.runMeta.sidecarVersion ?? ''),
-      codeVersion: String(this.runMeta.codeVersion ?? ''),
-      meta: jsonSafe(this.runMeta),
+      codeVersion: this.sessionMeta.codeVersion ?? null,
+      meta: jsonSafe(this.sessionMeta),
     })
     this.sessionId = sessionId
   }
@@ -187,11 +156,12 @@ export class PostgresSink implements RecordSink {
       const calls: LlmCallRow[] = []
       const tools: ToolCallRow[] = []
       const observations: ObservationRow[] = []
+      const health: RuntimeHealthRow[] = []
 
       for (const record of records) {
-        const dim = dims.get(scopeKey(record.playerId, record.simId))
-        if (dim === undefined) continue // unresolvable scope; the batch still writes the rest
-        const runId = record.runId ?? dim.runId
+        const dim = dims.get(dimensionKey(record.playerId, record.simId, record.runIdentity))
+        if (dim === undefined) throw new Error('research fact dimension was not resolved')
+        const runId = dim.runId
         const sessionId = record.sessionId ?? this.sessionId
         switch (record.kind) {
           case 'event':
@@ -209,6 +179,9 @@ export class PostgresSink implements RecordSink {
           case 'observation':
             observations.push(observationRow(record, dim.simUid, runId, sessionId))
             break
+          case 'runtime_health':
+            health.push(runtimeHealthRow(record, dim.simUid, runId, sessionId))
+            break
         }
       }
 
@@ -223,6 +196,19 @@ export class PostgresSink implements RecordSink {
       }
       if (calls.length > 0) await tx.insert(llmCallTable).values(calls).onConflictDoNothing()
       if (tools.length > 0) await tx.insert(toolCallTable).values(tools).onConflictDoNothing()
+      if (health.length > 0) {
+        await tx.insert(runtimeHealthTable).values(health).onConflictDoNothing()
+        const invalidRunIds = [...new Set(
+          health.flatMap((row) => !row.healthy && row.runId !== null ? [row.runId] : []),
+        )]
+        if (invalidRunIds.length > 0) {
+          await tx.execute(sql`
+            UPDATE research.run
+            SET valid = false,
+                invalid_reason = coalesce(invalid_reason, 'required_mod_runtime_unhealthy')
+            WHERE run_id IN (${sql.join(invalidRunIds.map((id) => sql`${id}::uuid`), sql`, `)})`)
+        }
+      }
     })
 
     // C2: only now. A rolled-back batch must not leave us believing bodies are stored that never
@@ -239,159 +225,87 @@ export class PostgresSink implements RecordSink {
   private async resolveDimensions(
     records: readonly ResearchRecord[],
   ): Promise<Map<string, Dimension>> {
-    // Identity is per RECORD (C6), so a batch spanning two Sims on two different models
-    // resolves two distinct runs rather than collapsing onto one.
-    interface Pending {
-      scope: [string, string]
-      model: string
-      digest: string
-      /** Did this come from a record that actually carried an identity, or from the fallback? */
-      explicit: boolean
-    }
-    const scopes = new Map<string, Pending>()
-    for (const r of records) {
-      const key = scopeKey(r.playerId, r.simId)
-      const { model, digest } = this.identityOf(r)
-      const explicit = r.runMeta !== undefined
-      const prior = scopes.get(key)
-      // Last-write-wins was wrong: a batch mixes records that carry an identity (the decision
-      // path) with records that do not (a deferred tool result resolved from the trace index).
-      // If the identity-less one happened to be last, the whole scope resolved to the PROCESS
-      // default — model '' — and that Sim's rows were attributed to the wrong run. So an
-      // explicit identity always wins, and only the first explicit one counts.
-      if (prior !== undefined && (prior.explicit || !explicit)) continue
-      scopes.set(key, { scope: [r.playerId, r.simId], model, digest, explicit })
-    }
-
-    const out = new Map<string, Dimension>()
-    const missing: [string, string][] = []
-    const cached: [string, string][] = []
-    const identities = new Map<string, { model: string; digest: string }>()
-    for (const [key, pending] of scopes) {
-      identities.set(key, { model: pending.model, digest: pending.digest })
-      const simUid = this.simUids.get(key)
-      const runId = simUid === undefined
-        ? undefined
-        : this.runIds.get(this.runKey(simUid, pending.model, pending.digest))
-      if (simUid !== undefined && runId !== undefined) {
-        out.set(key, { simUid, runId })
-        cached.push(pending.scope)
-      } else {
-        missing.push(pending.scope)
+    const scopes = new Map<string, [string, string]>()
+    const runs = new Map<string, {
+      playerId: string
+      simId: string
+      identity: RunIdentity
+      startedAt: Date
+    }>()
+    for (const record of records) {
+      scopes.set(scopeKey(record.playerId, record.simId), [record.playerId, record.simId])
+      if (record.runIdentity !== undefined) {
+        const key = dimensionKey(record.playerId, record.simId, record.runIdentity)
+        const prior = runs.get(key)
+        if (prior === undefined || record.ts < prior.startedAt) {
+          runs.set(key, {
+            playerId: record.playerId,
+            simId: record.simId,
+            identity: record.runIdentity,
+            startedAt: record.ts,
+          })
+        }
       }
     }
-
-    // `last_seen` is refreshed for the cached scopes too. The original returned early on a full
-    // cache hit, so `last_seen` only ever recorded the FIRST sighting per process — which made a
-    // Sim that had been live for eight hours look abandoned.
-    await this.touchSeen(cached)
-
-    if (missing.length === 0) return out
-
-    // Sorted so every writer acquires the per-sim advisory locks in the SAME order. One
-    // transaction resolves several Sims and holds each lock until commit, so two writers that
-    // walked a batch in different orders would deadlock — Postgres would detect it and abort one,
-    // which the salvage path survives, but at the cost of a whole batch on a household with more
-    // than one active Sim. Ordering it away is free.
-    missing.sort((a, b) => scopeKey(...a).localeCompare(scopeKey(...b)))
-
-    const resolved = new Map<string, Dimension>()
+    const out = new Map<string, Dimension>()
+    const orderedScopes = [...scopes.entries()].sort(([a], [b]) => a.localeCompare(b))
+    const resolvedSims = new Map<string, string>()
     await this.db.transaction(async (tx) => {
-      for (const [playerId, simId] of missing) {
-        const key = scopeKey(playerId, simId)
-        const id = identities.get(key) ?? { model: this.model, digest: this.digest }
+      // One lock per Sim serializes all model/config transitions, including A and B arriving from
+      // different writers. Scope order prevents multi-Sim batches from deadlocking each other.
+      for (const [skey, [playerId, simId]] of orderedScopes) {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${skey}, 0))`)
         const simUid = await upsertSim(tx, playerId, simId)
-        const runId = await this.resolveRun(tx, simUid, id.model, id.digest)
-        resolved.set(key, { simUid, runId })
+        resolvedSims.set(skey, simUid)
+      }
+
+      for (const [key, spec] of [...runs.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+        const simUid = resolvedSims.get(scopeKey(spec.playerId, spec.simId))
+        if (simUid === undefined) continue
+        out.set(key, {
+          simUid,
+          runId: await this.resolveRun(tx, simUid, spec.identity, spec.startedAt),
+        })
+      }
+      for (const [skey, [playerId, simId]] of scopes) {
+        const simUid = resolvedSims.get(skey)
+        if (simUid !== undefined) {
+          out.set(dimensionKey(playerId, simId, undefined), { simUid, runId: null })
+        }
       }
     })
 
-    // Committed — only now is it safe to remember these (C2).
-    for (const [key, dim] of resolved) {
-      const id = identities.get(key) ?? { model: this.model, digest: this.digest }
-      this.simUids.set(key, dim.simUid)
-      this.runIds.set(this.runKey(dim.simUid, id.model, id.digest), dim.runId)
-      out.set(key, dim)
-    }
     return out
   }
 
-  /**
-   * The run identity for one record — C6.
-   *
-   * Falls back to the process-wide RunMeta only when the record carries none (a Sim with no
-   * model configured cannot act anyway). `codeVersion` always comes from the process: it
-   * describes the server, not the Sim.
-   */
-  private identityOf(record: ResearchRecord): { model: string; digest: string } {
-    const meta = record.runMeta
-    if (meta === undefined) return { model: this.model, digest: this.digest }
-    const merged: RunMeta = {
-      provider: meta.provider ?? this.runMeta.provider ?? null,
-      model: meta.model ?? this.runMeta.model ?? null,
-      params: meta.params ?? this.runMeta.params ?? {},
-      codeVersion: this.runMeta.codeVersion ?? null,
-    }
-    return { model: String(merged.model ?? ''), digest: configDigest(merged) }
+  private identityOf(meta: RunIdentity): ResolvedIdentity {
+    return { model: meta.model, digest: meta.configDigest, meta }
   }
 
-  private runKey(simUid: string, model: string, digest: string): string {
-    // C6: the run identity is (sim, model, config digest), so the cache key must be too.
-    return `${simUid}${SCOPE_SEP}${model}${SCOPE_SEP}${digest}`
-  }
-
-  private async touchSeen(scopes: readonly [string, string][]): Promise<void> {
-    if (scopes.length === 0) return
-    try {
-      const pairs = scopes.map(([p, s]) => sql`(${p}, ${s})`)
-      await this.db.execute(sql`
-        UPDATE research.sim SET last_seen = now()
-        WHERE (player_id, sim_id) IN (${sql.join(pairs, sql`, `)})`)
-    } catch {
-      // A stale timestamp is cosmetic. It must never fail a batch of real facts.
-    }
-  }
-
-  /**
-   * Resolve the open run for this Sim, opening one on first sight.
-   *
-   * Resolved HERE — on the writer task — rather than on the request path, because it costs a
-   * round trip and the decision loop may never wait on the database.
-   *
-   * The Python original relied on a partial unique index (`... WHERE status = 'running'`) to make
-   * this a single atomic upsert. That index is not in the Drizzle schema, and this module does not
-   * own the schema, so atomicity comes from a transaction-scoped advisory lock instead: it is
-   * released on commit, costs one statement, and — unlike the SELECT-then-INSERT it guards — is
-   * safe across processes, which matters because two servers may share this database during the
-   * port. Do NOT drop the lock and keep the read; that is the C1 defect wearing a different hat.
-   */
   private async resolveRun(
-    tx: Tx, simUid: string, model: string, digest: string,
+    tx: Tx, simUid: string, runIdentity: RunIdentity, startedAt: Date,
   ): Promise<string> {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${this.runKey(simUid, model, digest)}, 0))`)
-
-    const existing = await tx.execute(sql`
-      SELECT run_id FROM research.run
-      WHERE sim_uid = ${simUid}::uuid
-        AND coalesce(model, '') = ${model}
-        AND config_digest = ${digest}
-        AND status = 'running'
-      ORDER BY started_at DESC
-      LIMIT 1`)
-    const found = (existing as unknown as { run_id: string }[])[0]
-    if (found !== undefined) return String(found.run_id)
-
-    const runId = uuidv7()
-    const inserted = await tx.execute(sql`
+    const identity = this.identityOf(runIdentity)
+    const { model, digest, meta } = identity
+    if (model === '' || digest === '' || configDigest(meta) !== digest) {
+      throw new Error('research fact has an invalid run identity')
+    }
+    const runId = uuidv7(startedAt.getTime())
+    const rows = await tx.execute(sql`
       INSERT INTO research.run
-        (run_id, sim_uid, label, provider, model, params, code_version, config_digest)
-      VALUES (${runId}::uuid, ${simUid}::uuid, ${this.runMeta.label ?? null},
-              ${this.runMeta.provider ?? null}, ${model},
-              ${JSON.stringify(jsonSafe(this.runMeta.params ?? {}))}::jsonb,
-              ${this.runMeta.codeVersion ?? null}, ${digest})
-      RETURNING run_id`)
-    const row = (inserted as unknown as { run_id: string }[])[0]
-    return row === undefined ? runId : String(row.run_id)
+        (run_id, sim_uid, label, provider, model, params, code_version, config_digest,
+         started_at, status)
+      VALUES (${runId}::uuid, ${simUid}::uuid, ${this.sessionMeta.label ?? null},
+              ${meta.provider ?? null}, ${model},
+              ${JSON.stringify(jsonSafe(meta.params))}::jsonb,
+              ${meta.codeVersion ?? null}, ${digest}, ${startedAt.toISOString()}::timestamptz,
+              'running')
+      ON CONFLICT (sim_uid, model, config_digest) WHERE status = 'running'
+      DO UPDATE SET started_at = least(research.run.started_at, EXCLUDED.started_at)
+      RETURNING run_id`) as unknown as { run_id: string }[]
+    const row = rows[0]
+    if (row === undefined) throw new Error('failed to resolve research.run identity')
+    return row.run_id
   }
 
   /* ─── blobs ──────────────────────────────────────────────────────────────── */
@@ -433,7 +347,14 @@ function blobsOf(r: ResearchRecord): (TextBlob | null)[] {
     case 'decision':
       return []
     case 'llm_call':
-      return [r.responseText, r.reasoningText]
+      return [
+        r.promptLayers,
+        ...r.promptLayerBodies,
+        r.messages,
+        r.rawResponse,
+        r.responseText,
+        r.reasoningText,
+      ]
     case 'observation':
       return [r.sheet, r.context]
     default:
@@ -449,7 +370,7 @@ async function upsertSim(tx: Tx, playerId: string, simId: string): Promise<strin
     RETURNING sim_uid`)
   const row = (rows as unknown as { sim_uid: string }[])[0]
   if (row === undefined) throw new Error(`failed to resolve research.sim for ${playerId}/${simId}`)
-  return String(row.sim_uid)
+  return row.sim_uid
 }
 
 /* ─── row mapping ──────────────────────────────────────────────────────────── */
@@ -459,6 +380,7 @@ type DecisionRow = typeof decisionTable.$inferInsert
 type LlmCallRow = typeof llmCallTable.$inferInsert
 type ToolCallRow = typeof toolCallTable.$inferInsert
 type ObservationRow = typeof observationTable.$inferInsert
+type RuntimeHealthRow = typeof runtimeHealthTable.$inferInsert
 
 function eventRow(
   r: Extract<ResearchRecord, { kind: 'event' }>,
@@ -473,15 +395,14 @@ function eventRow(
     sessionId,
     simUid,
     eventId: r.eventId,
-    requestId: r.requestId,
     type: r.type,
-    routine: r.routine,
     dedupeKey: r.dedupeKey,
     onLot: r.onLot,
     gameSpeed: r.gameSpeed,
     ...clockColumns(r.clock),
     payload: jsonSafe(r.payload), // B4
     actions: r.actions?.digest ?? null,
+    actionsHealth: jsonSafe(r.actionsHealth),
   }
 }
 
@@ -510,12 +431,7 @@ function decisionRow(
     actionsBlocked: r.actionsBlocked,
     actionsRanked: r.actionsRanked,
     error: r.error,
-    simDay: r.clock.simDay,
-    simHour: r.clock.simHour,
-    // The monotonic clock. It was already carried on `clock` and dropped here, so the only field
-    // that can order a life or detect a reload never reached the table that needed it.
-    absTicks: r.clock.absTicks,
-    saveGen: r.clock.saveGen,
+    ...clockColumns(r.clock),
   }
 }
 
@@ -548,10 +464,13 @@ function llmCallRow(
     costUsd: r.costUsd,
     outcome: r.outcome,
     error: r.error,
-    // Only the layer manifest is inlined; the bodies live once in `text_blob`.
+    promptLayers: r.promptLayers?.digest ?? null,
+    messages: r.messages?.digest ?? null,
+    rawResponse: r.rawResponse?.digest ?? null,
     responseText: r.responseText?.digest ?? null,
     reasoningText: r.reasoningText?.digest ?? null,
     rawUsage: r.rawUsage === null ? null : jsonSafe(r.rawUsage),
+    ...clockColumns(r.clock),
   }
 }
 
@@ -563,20 +482,22 @@ function toolCallRow(
 ): ToolCallRow {
   return {
     toolUid: r.toolUid,
+    dispatchId: r.dispatchId,
+    phase: r.phase,
+    revision: r.revision,
     ts: r.ts,
     runId,
     sessionId,
     simUid,
     decisionUid: r.decisionUid,
     requestId: r.requestId,
-    toolCallId: r.toolCallId,
     name: r.name,
     args: jsonSafe(r.args),
     status: r.status,
-    ok: r.ok,
     result: r.result === null ? null : jsonSafe(r.result),
     error: r.error,
     latencyMs: r.latencyMs,
+    ...clockColumns(r.clock),
   }
 }
 
@@ -603,23 +524,40 @@ function observationRow(
     money: r.money,
     sheet: r.sheet?.digest ?? null,
     context: r.context?.digest ?? null,
-    simDay: r.clock.simDay,
-    simHour: r.clock.simHour,
-    saveGen: r.clock.saveGen,
+    ...clockColumns(r.clock),
   }
 }
 
-/** Only `game_event` keeps `abs_ticks`; the rest carry the coarse clock. C4 either way. */
+function runtimeHealthRow(
+  r: Extract<ResearchRecord, { kind: 'runtime_health' }>,
+  simUid: string,
+  runId: string | null,
+  sessionId: string | null,
+): RuntimeHealthRow {
+  return {
+    healthUid: r.healthUid,
+    ts: r.ts,
+    runId,
+    sessionId,
+    simUid,
+    eventUid: r.eventUid,
+    eventId: r.eventId,
+    zoneGeneration: r.zoneGeneration,
+    healthy: r.healthy,
+    snapshot: jsonSafe(r.snapshot),
+    ...clockColumns(r.clock),
+  }
+}
+
+/** Project the complete current Sim clock onto every persisted research fact. */
 function clockColumns(clock: {
   simDay: number | null
   simHour: number | null
   absTicks: number | null
-  saveGen: string
-}): { simDay: number | null; simHour: number | null; absTicks: number | null; saveGen: string } {
+}): { simDay: number | null; simHour: number | null; absTicks: number | null } {
   return {
     simDay: clock.simDay,
     simHour: clock.simHour,
     absTicks: clock.absTicks,
-    saveGen: clock.saveGen,
   }
 }

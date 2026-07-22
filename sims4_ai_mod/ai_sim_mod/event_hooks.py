@@ -6,23 +6,21 @@
 # `available_actions.describe` — the same function that names the actions the agent may take. So
 # what the Sim can do and what the Sim notices are one vocabulary, produced by one piece of code.
 #
-# Emission is debounced (a global floor + per-type min-interval) and can be suppressed
-# instantly by the mod-side kill switch (`ai.live off`) — so turning living off stops
-# emission even if the sidecar is wedged. Returned tool_calls are executed via
-# tool_executor (which marshals game-state mutations onto the sim thread).
+# Routine emission is debounced per Sim and per dynamic event type; urgent events and the
+# queue-idle consequence bypass that pacing. Zone teardown suppresses emission immediately.
+# Returned tool calls are executed via tool_executor, which marshals game-state mutations onto
+# the simulation thread.
 
 import logging
 import threading
 import time
 import uuid
 
-from . import available_actions, http_client, tool_executor
+from . import available_actions, game_thread, http_client, sim_context, tool_executor
 from . import injector as _injector
 
-_log = logging.getLogger("simai.event_hooks")
+_log = logging.getLogger("sims4ai.event_hooks")
 
-# Debounce: a global floor between ANY two emissions + a per-type minimum interval.
-#
 # There is NO table of known event types, deliberately. Event types are whatever the game gives us
 # — a buff's name, an interaction's name, a life-state change — exactly as the action space is
 # whatever affordances the game currently offers, never a hard-coded tool list. A table here would
@@ -35,24 +33,11 @@ _log = logging.getLogger("simai.event_hooks")
 #
 # Debouncing is still PER TYPE — `_last_emit_by_type` is keyed dynamically by whatever type string
 # arrives, so a new event type debounces correctly the first time it is ever seen, with no
-# registration step.
-# PER SIM, not global. Every Sim the server is running lives at the same rate whether or not the
+# registration step. Pacing is PER SIM, never global. Every Sim the server is running lives at the
 # researcher happens to be looking at it — selection is a camera, not a life-support switch. A
 # global floor would have made the household take turns: with four Sims, one emitting would block
 # the other three, and an identical event on a DIFFERENT Sim would be suppressed as a duplicate of
 # something that never happened to it.
-#
-# A global floor survives underneath purely as flood protection: the world hook fires on the
-# simulation thread for every affordance push in the zone, and a party must not turn into hundreds
-# of HTTP requests. That is a different concern from pacing, which is per-Sim and now also
-# configurable server-side as `min_response_interval_s`.
-#
-# It is deliberately far below the per-Sim floor. Anything close to it shapes behaviour rather than
-# just capping bursts: at a 1-second global floor an eight-Sim household is back to taking turns,
-# because the per-Sim floor already limits each Sim to roughly 7 events a minute and eight of those
-# interleave to about one a second. 0.25s allows a short burst and still caps a pathological zone
-# at four requests a second.
-_EMIT_FLOOR_S = 0.25
 _PER_SIM_FLOOR_S = 8.0
 # How far away something can happen and still be noticed, in metres. A Sim cannot react to a
 # conversation two houses over, and enumeration reaches every Sim in the zone.
@@ -62,31 +47,32 @@ _DEFAULT_MIN_INTERVAL_S = 30.0
 _LOCK = threading.Lock()
 _SUPPRESSED = False
 _INSTALLED = False
-_last_hook_at = [0.0]
+_INSTALL_ERRORS = []
 # Keyed (sim_id, event_type) so two Sims never debounce each other.
 _last_emit_by_type = {}
 _last_emit_by_sim = {}
 
 # Injected by main.configure_event_hooks(...): providers that read live game state.
-_active_sim = [None]   # callable() -> sim_info or None (the SELECTED Sim: observation only)
 _driven_sims = [None]  # callable() -> [sim_info] — every Sim this install may live
 _scope_of = [None]     # callable(sim_info) -> scope dict
 _context_of = [None]   # callable(sim_info) -> sim_context dict
-
-# Marks interactions WE pushed, so the world hook does not report the Sim's own actions back to
-# it as things it noticed happening.
-_INTERNAL_PUSH = threading.local()
+_health_of = [None]    # callable(zone_generation) -> JSON-safe mod health dict
 
 
-def configure(active_sim=None, scope_of=None, context_of=None, driven_sims=None):
-    if active_sim is not None:
-        _active_sim[0] = active_sim
+def _record_hook_error(message):
+    with _LOCK:
+        _INSTALL_ERRORS.append(str(message))
+        del _INSTALL_ERRORS[:-8]
+
+def configure(scope_of=None, context_of=None, driven_sims=None, health_of=None):
     if driven_sims is not None:
         _driven_sims[0] = driven_sims
     if scope_of is not None:
         _scope_of[0] = scope_of
     if context_of is not None:
         _context_of[0] = context_of
+    if health_of is not None:
+        _health_of[0] = health_of
 
 
 def set_suppressed(flag):
@@ -106,21 +92,15 @@ def driven():
     camera happens to be on it — otherwise "is this model living well" silently becomes "was the
     human looking at it", and the record cannot tell the difference.
 
-    Falls back to the selected Sim alone, so an install whose household could not be read keeps
-    working on one Sim rather than going dark.
+    An unreadable roster means no driven Sims; selection never becomes an autonomy fallback.
     """
     if _driven_sims[0] is not None:
         try:
             out = [s for s in (_driven_sims[0]() or []) if s is not None]
-            if out:
-                return out
+            return out
         except Exception as e:
             _log.warning("[Sims4AI] driven-sims read failed: %s", e)
-    try:
-        one = _active_sim[0]() if _active_sim[0] else None
-        return [one] if one is not None else []
-    except Exception:
-        return []
+    return []
 
 
 def _min_interval(etype):
@@ -131,14 +111,16 @@ def _min_interval(etype):
 
 def _sim_key(sim_info):
     try:
-        return str(getattr(sim_info, "sim_id", "?"))
+        return sim_context.wire_sim_id(sim_info)
     except Exception:
-        return "?"
+        return None
 
 
-def _should_emit(etype, now, sim_key="?"):
+def _should_emit(etype, now, sim_key="?", urgent=False):
     if _SUPPRESSED:
         return False
+    if urgent or etype == "queue_idle":
+        return True
     # NO global gap here. Pacing is per-Sim; a global minimum gap makes the household take turns,
     # and it also blocked `emit_all`, whose N emits share one timestamp by construction. Flood
     # protection lives at the world hook instead (`_hook_allowed`), which is where the unbounded
@@ -157,81 +139,149 @@ def _mark_emitted(etype, now, sim_key="?"):
     _last_emit_by_type[(sim_key, etype)] = now
 
 
-def _hour_of(world):
-    st = world.get("sim_time") if isinstance(world, dict) else None
-    if st and ":" in st:
-        try:
-            return int(st.split(":")[0])
-        except (ValueError, IndexError):
-            return None
-    return None
-
-
-def _build_event(etype, payload, scope, ctx, avail=None):
-    world = ctx.get("world", {}) if isinstance(ctx, dict) else {}
-    return {
-        "event_id": uuid.uuid4().hex,
+def _build_event(
+        etype, payload, scope, ctx, snapshot, mod_health, urgent=False,
+        dedupe_key=None):
+    world = ctx["world"]
+    details = dict(payload or {})
+    if urgent:
+        # Urgency is established beside the live game event (direct address/emergency), not
+        # reconstructed later from an English affordance label.
+        details["urgent"] = True
+    body = {
+        "event_id": str(uuid.uuid4()),
         "type": etype,
         "scope": scope,
         "ts": time.time(),
         "game_time": {
-            "sim_day": world.get("day"),
-            "sim_hour": _hour_of(world),
-            "abs_ticks": world.get("abs_ticks"),
+            "sim_day": world["day"],
+            "sim_hour": (
+                None if world["sim_time"] is None
+                else int(world["sim_time"].split(":", 1)[0])
+            ),
+            "abs_ticks": world["abs_ticks"],
         },
-        "on_lot": ctx.get("on_lot", True) if isinstance(ctx, dict) else True,
-        "game_speed": world.get("game_speed", 1) if isinstance(world, dict) else 1,
-        "payload": payload or {},
-        "sim_context": ctx or {},
-        "available_actions": avail or [],
+        "on_lot": ctx["on_lot"],
+        "game_speed": world["game_speed"],
+        "payload": details,
+        "sim_context": ctx,
+        "available_actions": snapshot["available_actions"],
+        "available_actions_health": dict(snapshot["available_actions_health"]),
+    }
+    if dedupe_key:
+        body["dedupe_key"] = dedupe_key
+    body["mod_health"] = mod_health
+    return body
+
+
+def _unavailable_mod_health(zone_generation, message):
+    """Canonical unhealthy wire shape used when the lifecycle health reader itself fails."""
+    zone_generation = zone_generation if isinstance(zone_generation, int) else 0
+    error = str(message)
+    simple = {"installed": False, "healthy": False, "errors": [error]}
+    return {
+        "zone_generation": zone_generation,
+        "active": False,
+        "healthy": False,
+        "components": {
+            "world_hook": dict(simple),
+            "state_bus": {
+                "zone_generation": zone_generation,
+                "installed": False,
+                "healthy": False,
+                "required_members": [],
+                "registered_members": [],
+                "missing_members": [],
+                "counters": {"handled": 0, "emitted": 0, "filtered": 0},
+                "errors": [{"stage": "health_snapshot", "message": error}],
+            },
+            "heartbeat": dict(simple),
+        },
+        "player_identity": {
+            "healthy": False,
+            "source": None,
+            "path": "",
+            "error": error,
+        },
+        "errors": [{"stage": "health_snapshot", "message": error}],
     }
 
 
-def emit(etype, payload=None, sim_info=None, now=None):
-    """Emit an event to the sidecar if debounce/suppression allow. Returns True if sent.
+def _health_snapshot(zone_generation):
+    """Read local health on the simulation thread without making health a new failure mode."""
+    provider = _health_of[0]
+    if provider is None:
+        return _unavailable_mod_health(zone_generation, "health provider unavailable")
+    try:
+        return provider(zone_generation)
+    except Exception as e:
+        _log.warning("[Sims4AI] local health snapshot failed: %s", e)
+        return _unavailable_mod_health(zone_generation, e)
+
+
+def emit(etype, payload=None, sim_info=None, now=None, urgent=False, dedupe_key=None):
+    """Emit an event to the control plane if debounce/suppression allow. Returns True if sent.
     Non-blocking: the POST + any returned actions run on a background thread."""
     now = time.time() if now is None else now
     # Resolve the Sim FIRST — the debounce is keyed by it, so deciding before we know who this is
     # would put every Sim in the household into one shared bucket.
-    if sim_info is None and _active_sim[0] is not None:
-        try:
-            sim_info = _active_sim[0]()
-        except Exception:
-            sim_info = None
     if sim_info is None:
         return False
+    zone_generation = game_thread.generation()
+    if zone_generation is None:
+        return False
     key = _sim_key(sim_info)
+    if key is None:
+        return False
     with _LOCK:
-        if not _should_emit(etype, now, key):
+        if not _should_emit(etype, now, key, urgent):
             return False
         _mark_emitted(etype, now, key)
-    t = threading.Thread(target=_emit_worker, args=(etype, payload or {}, sim_info))
+    ok, captured = game_thread.run_on_sim_thread_sync(
+        lambda: (
+            _scope_of[0](sim_info) if _scope_of[0] else {},
+            _context_of[0](sim_info) if _context_of[0] else {},
+            available_actions.snapshot(sim_info),
+            _health_snapshot(zone_generation),
+        ),
+        timeout=8.0,
+        generation=zone_generation,
+    )
+    if not ok:
+        return False
+    scope, ctx, snapshot, mod_health = captured
+    # A missing verified perception API is not an empty state. Do not ask the model to act on a
+    # fabricated empty motive projection; lifecycle health keeps the failure visible to ai.status.
+    if not sim_context.contract_healthy("motives"):
+        return False
+    if game_thread.generation() != zone_generation:
+        return False
+    try:
+        body = _build_event(
+            etype, payload, scope, ctx, snapshot, mod_health, urgent=urgent,
+            dedupe_key=dedupe_key,
+        )
+    except (KeyError, TypeError, ValueError) as e:
+        _log.warning("[Sims4AI] exact event snapshot unavailable: %s", e)
+        return False
+    t = threading.Thread(
+        target=_emit_worker, args=(etype, body, sim_info, zone_generation)
+    )
     t.daemon = True
     t.start()
     return True
 
 
-def _emit_worker(etype, payload, sim_info):
+def _emit_worker(etype, body, sim_info, zone_generation=None):
     try:
-        scope = _scope_of[0](sim_info) if _scope_of[0] else {}
-        ctx = _context_of[0](sim_info) if _context_of[0] else {}
-    except Exception as e:
-        _log.warning("[Sims4AI] event context build failed: %s", e)
-        return
-    try:
-        avail = available_actions.snapshot(sim_info)
-    except Exception:
-        avail = []
-    body = _build_event(etype, payload, scope, ctx, avail)
-    try:
+        if (zone_generation is not None
+                and game_thread.generation() != zone_generation):
+            return
         resp = http_client.post_event(body)
-        rid = body["event_id"]
-        while resp.get("tool_calls"):
-            results = {}
-            for tc in resp["tool_calls"]:
-                results[tc["id"]] = tool_executor.execute(tc["name"], tc.get("args", {}), sim_info=sim_info)
-            resp = http_client.post_tools_result({"request_id": rid, "results": results})
-    except http_client.SimAIClientError as e:
+        tool_executor.run_response_loop(
+            resp, body["event_id"], sim_info=sim_info, generation=zone_generation,
+        )
+    except http_client.ControlPlaneClientError as e:
         _log.warning("[Sims4AI] emit(%s) transport error: %s", etype, e)
     except Exception as e:
         _log.warning("[Sims4AI] emit(%s) failed: %s", etype, e)
@@ -239,53 +289,49 @@ def _emit_worker(etype, payload, sim_info):
 
 # ── Hook: anything happening near our Sim ───────────────────────────────────
 def install():
-    """Best-effort install of the world hook. Idempotent; fails silently if the game's interaction
-    classes aren't importable (the heartbeat still covers liveness)."""
+    """Install the process-wide world hook and retain concrete installation errors for health."""
     global _INSTALLED
     with _LOCK:
         if _INSTALLED:
             return True
         try:
             from interactions.aop import AffordanceObjectPair
-        except Exception:
+        except Exception as e:
+            message = "cannot import AffordanceObjectPair: %s" % e
+            _INSTALL_ERRORS.append(message)
+            _log.warning("[Sims4AI] world hook: %s", message)
             return False
         try:
             @_injector.inject_to(AffordanceObjectPair, "execute_interaction")
-            def _world_watch(original, *a, **kw):
-                # PASS THROUGH VERBATIM. Never name, reorder or drop the engine's positional
-                # arguments. Decompiled EA source says `execute_interaction` is a staticmethod
-                # taking one argument, but that is decompiled source and not the build on any
-                # given player's machine — and naming parameters is precisely what broke every
-                # interaction in the game once already. This wrapper is correct whether the
-                # method is `staticmethod(interaction)` or `method(self, interaction)`, and
-                # survives a future EA signature change. Perception finds what it needs by
-                # SHAPE, below.
-                try:
-                    _notice_interaction(_find_interaction(a))
-                except Exception:
-                    pass
-                # Deliberately NOT wrapped in try/except: swallowing an engine error here would
-                # turn a loud failure into interactions that silently do nothing, which is the
-                # exact bug this replaces and the hardest kind to diagnose.
-                return original(*a, **kw)
+            def _world_watch(original, interaction):
+                result = original(interaction)
+                if result:
+                    try:
+                        _notice_interaction(interaction)
+                    except Exception as e:
+                        # Perception must never break the interaction, but a broken world hook
+                        # must become visible in the same operational health stream as the bus.
+                        _record_hook_error("handler failed: %s" % e)
+                        _log.warning("[Sims4AI] world hook handler failed: %s", e)
+                return result
 
             _INSTALLED = True
+            del _INSTALL_ERRORS[:]
             return True
-        except Exception:
+        except Exception as e:
+            message = "installation failed: %s" % e
+            _INSTALL_ERRORS.append(message)
+            _log.warning("[Sims4AI] world hook: %s", message)
             return False
 
 
-def _find_interaction(args):
-    """The interaction among the engine's positional args, identified by SHAPE not by position.
-
-    Under a staticmethod it is `args[0]`; under an instance method `args[0]` is the AffordanceObjectPair
-    and the interaction is `args[1]`. An AOP carries no `.sim`, so the shape separates them with no
-    guess about which calling convention the running build uses.
-    """
-    for a in args:
-        if getattr(a, "sim", None) is not None and getattr(a, "affordance", None) is not None:
-            return a
-    return None
+def installation_health():
+    with _LOCK:
+        return {
+            "installed": bool(_INSTALLED),
+            "healthy": bool(_INSTALLED) and not _INSTALL_ERRORS,
+            "errors": list(_INSTALL_ERRORS[-8:]),
+        }
 
 
 def _notice_interaction(interaction):
@@ -302,59 +348,12 @@ def _notice_interaction(interaction):
     chose. Without that the record cannot separate the two, and behaviour the game produced would
     be read as the model's.
     """
-    if interaction is None:
-        return
-    sim = getattr(interaction, "sim", None)
-    if sim is None:
-        return
-    affordance = getattr(interaction, "affordance", None)
-    if affordance is None:
-        return
-
-    # ── ONLY WHAT THE WORLD DID ON ITS OWN ───────────────────────────────────
-    # `is_autonomous` is true exactly when the ENGINE chose the interaction. Everything else was
-    # directed by somebody, and there are only two somebodies:
-    #
-    #   the human, clicking     — the Sim must never learn of it. The whole point of the research
-    #                             is a life the model lived; an event stream containing the
-    #                             researcher's clicks is a contaminated one, and the model would
-    #                             be reacting to a hand it cannot see.
-    #   us, dispatching an act  — already known through the tool-result round trip. Noticing it
-    #                             here as well would record every action twice, so the Sim would
-    #                             remember doing everything two times over.
-    #
-    # One check covers both, because both arrive non-autonomous: the player's click is
-    # SOURCE_PIE_MENU and our own push is SOURCE_SCRIPT_WITH_USER_INTENT (see
-    # available_actions.py — chosen deliberately so the engine treats the model's decisions as
-    # intentional rather than idle).
-    #
-    # Missing attribute means we cannot attribute it, and an unattributable interaction is
-    # dropped rather than guessed. Perceiving nothing is recoverable — the heartbeat still runs.
-    # Perceiving the researcher is not: it silently invalidates the run.
-    if not bool(getattr(interaction, "is_autonomous", False)):
-        return
-
-    _notice(sim, affordance, getattr(interaction, "target", None), autonomous=True)
-
-
-def _hook_allowed(now=None):
-    """Burst cap on the WORLD HOOK, and only on it.
-
-    This hook runs on the simulation thread for every affordance push in the zone; a party is
-    thousands of them. The cap is here rather than in `emit()` because this is the only unbounded
-    source — a heartbeat fan-out is bounded by household size, and gating it globally would make
-    the Sims take turns for no safety benefit.
-
-    Bailing here also skips `describe()` and the proximity walk, so a busy zone costs one clock
-    read per push rather than a full evaluation.
-    """
-    now = time.time() if now is None else now
-    with _LOCK:
-        g = _last_hook_at[0]
-        if g and now - g < _EMIT_FLOOR_S:
-            return False
-        _last_hook_at[0] = now
-    return True
+    sim = interaction.sim
+    affordance = interaction.affordance
+    _notice(
+        sim, affordance, interaction.target,
+        autonomous=bool(interaction.is_autonomous),
+    )
 
 
 def _notice(actor_sim, affordance, target, autonomous=False):
@@ -373,9 +372,6 @@ def _notice(actor_sim, affordance, target, autonomous=False):
     whatever it omitted as unimportant — which is how three types ended up in a throttle table
     with no emitter at all.
     """
-    if not _hook_allowed():
-        return
-
     watchers = driven()
     if not watchers:
         return
@@ -383,7 +379,7 @@ def _notice(actor_sim, affordance, target, autonomous=False):
     what = None
     for info in watchers:
         try:
-            our_sim = info.get_sim_instance() if hasattr(info, "get_sim_instance") else None
+            our_sim = info.get_sim_instance()
         except Exception:
             our_sim = None
         # Not spawned in this zone — at work, on another lot. It has a SimInfo but cannot see.
@@ -393,7 +389,7 @@ def _notice(actor_sim, affordance, target, autonomous=False):
         # A Sim's own action is not news to it. It already knows what it chose, and the server
         # records that on the decision which caused it. It IS news to everyone else in the room,
         # which is why this skips one watcher rather than returning.
-        if actor_sim is our_sim:
+        if actor_sim is our_sim and not autonomous:
             continue
 
         # Enumeration reaches every Sim in the zone; a Sim cannot notice something happening in a
@@ -408,6 +404,9 @@ def _notice(actor_sim, affordance, target, autonomous=False):
             if what is None:
                 return
 
+        direct = target is our_sim
+        urgent = direct or any(word in (what["label"] + " " + what["category"]).lower()
+                               for word in ("fire", "emergency", "drown", "starv", "death"))
         emit(
             what["id"],
             payload={
@@ -415,8 +414,8 @@ def _notice(actor_sim, affordance, target, autonomous=False):
                 # and a thing it may do are recognisably the one thing.
                 "what": what["label"],
                 "category": what["category"],
-                "who": _full_name(getattr(actor_sim, "sim_info", None)),
-                "to_me": target is our_sim,
+                "actor": _actor(actor_sim.sim_info),
+                "to_me": direct,
                 "target": what["target"],
                 # Who decided this: the game's autonomy, or somebody (us, or the player). Recorded
                 # so the research record can separate what a model chose from what the engine did
@@ -424,6 +423,7 @@ def _notice(actor_sim, affordance, target, autonomous=False):
                 "autonomous": autonomous,
             },
             sim_info=info,
+            urgent=urgent,
         )
 
 
@@ -460,10 +460,22 @@ def _full_name(sim_info):
     return ("%s %s" % (getattr(sim_info, "first_name", ""), getattr(sim_info, "last_name", ""))).strip() or "someone"
 
 
-def emit_all(etype, payload=None, now=None):
+def _actor(sim_info):
+    """Canonical actor attribution shared by autonomous and directed world acts."""
+    try:
+        sim_id = sim_context.wire_sim_id(sim_info)
+    except (TypeError, ValueError):
+        sim_id = None
+    return {
+        "sim_id": sim_id,
+        "name": _full_name(sim_info),
+    }
+
+
+def emit_all(etype, payload=None, now=None, urgent=False):
     """Emit this event once for EVERY Sim this install may live.
 
-    For events belonging to no particular Sim — the heartbeat, a session starting. Those used to
+    For events belonging to no particular Sim — the heartbeat. Those used to
     call `emit()` with no `sim_info`, which falls back to the SELECTED Sim, so only the Sim the
     researcher happened to be watching got a liveness ping. An unselected Sim alone in a room
     received nothing and simply stood still, which in the record is indistinguishable from a model
@@ -474,7 +486,7 @@ def emit_all(etype, payload=None, now=None):
     sent = 0
     for info in driven():
         try:
-            if emit(etype, payload=payload, sim_info=info, now=now):
+            if emit(etype, payload=payload, sim_info=info, now=now, urgent=urgent):
                 sent += 1
         except Exception as e:
             # One Sim failing must not cost the rest of the household its heartbeat.
@@ -482,16 +494,24 @@ def emit_all(etype, payload=None, now=None):
     return sent
 
 
-def emit_queue_idle(sim_info=None, caused_by=None):
+def emit_queue_idle(sim_info=None, caused_by=None, caused_by_label=None):
     """Called by the finishing-callback on our own pushes (NATURAL finish -> Sim idle).
 
     `sim_info` is the Sim whose queue emptied and is always supplied by that callback. The fallback
     inside `emit()` would otherwise attribute one Sim's idleness to whichever Sim the researcher
-    happened to be watching. `caused_by` (the action id that just finished) makes this idle the
-    CONSEQUENCE of that action, so the agent reads "you finished X — what now?".
+    happened to be watching. `caused_by` is the unique server dispatch id that just finished, so
+    this idle is both the causal CONSEQUENCE of that action and independently deduplicable.
     """
-    payload = {"caused_by": caused_by} if caused_by else None
-    return emit("queue_idle", payload=payload, sim_info=sim_info)
+    if not caused_by:
+        return False
+    payload = {"caused_by": caused_by, "caused_by_label": caused_by_label}
+    return emit(
+        "queue_idle",
+        payload=payload,
+        sim_info=sim_info,
+        urgent=True,
+        dedupe_key="queue_idle:%s" % caused_by,
+    )
 
 
 def reset_for_test():
@@ -499,8 +519,16 @@ def reset_for_test():
     with _LOCK:
         _INSTALLED = False
         _SUPPRESSED = False
-        _last_hook_at[0] = 0.0
         _last_emit_by_type.clear()
         # Must clear EVERY debounce store. Missing one leaks state between tests, and the symptom
         # is a first-call-in-a-test that returns False for no visible reason.
         _last_emit_by_sim.clear()
+        del _INSTALL_ERRORS[:]
+
+
+def clear_runtime_state():
+    """Forget zone-local pacing/health without uninstalling the process-wide method injection."""
+    with _LOCK:
+        _last_emit_by_type.clear()
+        _last_emit_by_sim.clear()
+        del _INSTALL_ERRORS[:]

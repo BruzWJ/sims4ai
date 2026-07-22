@@ -17,6 +17,8 @@ wheels/
 # Sims4AI specific
 .sims4ai/
 *.ts4script
+!apps/control-plane/server-assets/
+!apps/control-plane/server-assets/Sims4AI.ts4script
 
 .env
 .env.*

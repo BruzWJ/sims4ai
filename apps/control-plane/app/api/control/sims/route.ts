@@ -13,36 +13,13 @@ import { getSessionUser } from '../../../../lib/better-auth'
 import { listSims } from '../../../../lib/control'
 import { db } from '../../../../../../packages/db/index'
 
-/**
- * Who is asking, or `null` for "reject this request".
- *
- * DUPLICATED, not shared: this also lives in app/api/control/sims/[playerId]/[simId]/route.ts and
- * app/(control)/sims/page.tsx. A `route.ts` may only export request handlers — Next rejects any
- * other export — so there is nowhere in this file's module to hang it. The *policy* is not
- * duplicated: it is one call to `getSessionUser()`. Lift this into lib/ when the
- * same agent owns both.
- *
- * The nested null matters and is not an oversight: `{ userId: null }` is a legitimate, fully
- * authorised caller. A single-user local install has no auth configured at all, every
- * `sim.config` row has `user_id = NULL`, and `listSims(db, null)` returns all of them — the same
- * looks like the mod is broken.
- *
- * FAILS CLOSED the moment auth exists. Once a deployment configures either mechanism (Unkey for
- * the mod, better-auth for the browser), no session means 401 — the unscoped branch must never
- * become "anyone may read every tenant's Sims".
- */
-async function controlUser(req: Request): Promise<{ userId: string } | null> {
-  const userId = await getSessionUser(req)
-  return userId === null ? null : { userId }
-}
-
 export async function GET(req: Request) {
-  const user = await controlUser(req)
-  if (user === null) return Response.json({ error: 'not signed in' }, { status: 401 })
+  const userId = await getSessionUser(req)
+  if (userId === null) return Response.json({ error: 'not signed in' }, { status: 401 })
 
   // Scoped by the SESSION, never by anything the client sent. There is deliberately no `?userId=`
   // parameter — it would be a request-supplied tenancy claim, the exact thing lib/auth.ts exists
   // to prevent, just wearing a different hat.
-  const sims = await listSims(db, user.userId)
+  const sims = await listSims(db, userId)
   return Response.json({ sims })
 }

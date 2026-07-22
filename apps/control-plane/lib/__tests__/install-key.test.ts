@@ -12,6 +12,8 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { installKey, InstallFailed } from '../install-key'
+import { installPackagedMod, packagedModArtifact } from '../mod-package'
+import { uninstall } from '../uninstall-mod'
 
 const KEY = 'sims4ai_abcdef0123456789'
 
@@ -95,82 +97,28 @@ describe('installKey', () => {
     expect(readFileSync(join(home, 'api_key'), 'utf8')).toBe(KEY)
   })
 
-  it('removes a pre-rename SimAI.ts4script so the game does not load both', async () => {
-    writeFileSync(join(mods, 'SimAI.ts4script'), 'old')
-    const r = await installKey(deps())
-    if (r.mod.installed) {
-      // Both present means every hook attaches twice and each in-game event fires twice.
-      expect(existsSync(join(mods, 'SimAI.ts4script'))).toBe(false)
-      expect(existsSync(join(mods, 'Sims4AI.ts4script'))).toBe(true)
-    } else {
-      // The artifact is only present after `make build-mod`; skip rather than assert a stale build.
-      expect(r.mod.reason).toContain('make build-mod')
-    }
-  })
-
-  it('REBUILDS a stale artifact rather than shipping it', async () => {
-    // Install used to copy whatever `make build-mod` last produced, so editing the mod and pressing
-    // Install reported success while shipping the previous build. Now a stale artifact is rebuilt.
-    const { modArtifact } = await import('../game-home')
-    const artifact = modArtifact()
-    if (artifact === null) return // no toolchain in this environment
-
-    const { utimesSync, statSync: stat } = await import('node:fs')
-    const original = stat(artifact).mtimeMs
-    utimesSync(artifact, new Date(0), new Date(0)) // older than every source file
-
+  it('copies the one build-packaged mod asset byte-for-byte', async () => {
+    const artifact = packagedModArtifact()
+    expect(artifact).not.toBeNull()
     const r = await installKey(deps())
     expect(r.mod.installed).toBe(true)
-    expect(stat(artifact).mtimeMs).toBeGreaterThan(0) // rebuilt, not left at epoch
-    expect(r.mod.reason).toBeUndefined()
-    expect(original).toBeGreaterThan(0)
-  }, 200_000)
+    expect(readFileSync(join(mods, 'Sims4AI.ts4script')))
+      .toEqual(readFileSync(artifact!))
+  })
 
-  it('installs an EARLIER build loudly when the build fails, rather than silently', async () => {
-    // The dangerous case: an old artifact exists, the rebuild fails, and the copy succeeds. The
-    // install is real but it is NOT the current code, and silence here is how "I pressed Install"
-    // and "the fix is live" stop meaning the same thing.
-    const { modArtifact } = await import('../game-home')
-    const artifact = modArtifact()
-    if (artifact === null) return
-
-    const { utimesSync } = await import('node:fs')
-    const py = process.env.PYTHON37
-    const path = process.env.PATH
-    try {
-      utimesSync(artifact, new Date(0), new Date(0)) // force a build attempt
-      process.env.PYTHON37 = '/nonexistent/python3.7'
-      process.env.PATH = '/nonexistent-bin'          // hide every interpreter
-      const r = await installKey(deps())
-      expect(r.mod.installed).toBe(true)
-      expect(r.mod.reason).toContain('EARLIER build')
-    } finally {
-      if (py === undefined) delete process.env.PYTHON37
-      else process.env.PYTHON37 = py
-      process.env.PATH = path ?? ''
+  it('keeps key delivery successful when the packaged mod asset is missing', async () => {
+    const d = {
+      ...deps(),
+      installMod: () => installPackagedMod(null, mods),
     }
-  }, 200_000)
-
-  it('builds the mod when none exists, rather than telling the user to go and run make', async () => {
-    // `build.py` runs under any Python and subprocesses a 3.7 interpreter itself, so the server can
-    // do this — and the step people forget is exactly how a "fix that did not work" turns out to be
-    // an install of last week's code.
-    const { modArtifact } = await import('../game-home')
-    const artifact = modArtifact()
-    if (artifact === null) return // no toolchain in this environment
-
-    const { renameSync } = await import('node:fs')
-    const stashed = `${artifact}.stashed`
-    renameSync(artifact, stashed)
-    try {
-      const r = await installKey(deps())
-      expect(r.mod.installed).toBe(true)
-      expect(r.mod.reason).toBeUndefined() // a clean build carries no warning
-      expect(existsSync(artifact)).toBe(true)
-    } finally {
-      if (existsSync(stashed)) renameSync(stashed, artifact)
-    }
-  }, 200_000)
+    const r = await installKey(d)
+    expect(r.mod).toMatchObject({
+      installed: false,
+      reason: expect.stringContaining('does not contain its packaged'),
+    })
+    expect(readFileSync(join(home, 'api_key'), 'utf8')).toBe(KEY)
+    expect(revoke).not.toHaveBeenCalledWith('key-1')
+  })
 
   it('survives a listing failure — a stale key is untidy, not a broken install', async () => {
     list = vi.fn(async () => { throw new Error('db down') })
@@ -180,8 +128,7 @@ describe('installKey', () => {
 })
 
 describe('uninstall — filesystem only', () => {
-  it('removes the mod script and the key file, and reports what it removed', async () => {
-    const { uninstall } = await import('../install-key')
+  it('removes the mod script and the key file, and reports what it removed', () => {
     // Plant both artifacts and the key file where the resolvers point.
     writeFileSync(join(mods, 'Sims4AI.ts4script'), 'mod')
     writeFileSync(join(home, 'api_key'), 'sims4ai_key')
@@ -193,14 +140,7 @@ describe('uninstall — filesystem only', () => {
     expect(r.removed).toContain(join(home, 'api_key'))
   })
 
-  it('also removes a pre-rename SimAI.ts4script so nothing is left to load', async () => {
-    const { uninstall } = await import('../install-key')
-    writeFileSync(join(mods, 'SimAI.ts4script'), 'old')
-    expect(uninstall().removed).toContain(join(mods, 'SimAI.ts4script'))
-  })
-
-  it('is idempotent — uninstalling when nothing is installed succeeds with an empty list', async () => {
-    const { uninstall } = await import('../install-key')
+  it('is idempotent — uninstalling when nothing is installed succeeds with an empty list', () => {
     expect(uninstall().removed).toEqual([])
     // And a second call after a real uninstall is also empty, never an error.
     writeFileSync(join(home, 'api_key'), 'k')

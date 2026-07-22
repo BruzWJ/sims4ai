@@ -29,9 +29,9 @@ describe('memoryStageOrdinal', () => {
     expect(memoryStageOrdinal('Age.CHILD')! < memoryStageOrdinal('Age.TEEN')!).toBe(true)
   })
 
-  it('accepts the bare form older code and mocks use', () => {
-    expect(memoryStageOrdinal('Adult')).toBe(5)
-    expect(memoryStageOrdinal('teen')).toBe(3)
+  it('rejects bare legacy age names', () => {
+    expect(memoryStageOrdinal('Adult')).toBeNull()
+    expect(memoryStageOrdinal('teen')).toBeNull()
   })
 
   it('returns null for anything unrecognised, never a guess', () => {

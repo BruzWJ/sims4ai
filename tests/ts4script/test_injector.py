@@ -15,6 +15,8 @@ A WRAPPED STATICMETHOD.
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sims4_ai_mod"))
 
@@ -50,15 +52,14 @@ def test_staticmethod_survives_injection_and_instance_dispatch_still_works():
     assert seen == [("REAL",), ("X",)]
 
 
-def test_classmethod_survives_injection():
+def test_classmethod_is_rejected():
     class C:
         @classmethod
         def make(cls, v):
             return (cls.__name__, v)
 
-    @injector.inject_to(C, "make")
-    def _wrap(original, *a, **kw):
-        return original(*a, **kw)
+    with pytest.raises(TypeError, match="classmethod"):
+        injector.inject_to(C, "make")(lambda original, *a, **kw: original(*a, **kw))
 
     assert type(C.__dict__["make"]) is classmethod
     assert C.make(1) == ("C", 1)
@@ -66,7 +67,6 @@ def test_classmethod_survives_injection():
 
 
 def test_plain_instance_method_is_unchanged():
-    """The existing injections must behave exactly as before — this is a fix, not a rewrite."""
     class Z:
         def spin_up(self, a, b=2):
             return (self, a, b)
@@ -94,3 +94,15 @@ def test_inherited_method_is_found_through_the_mro():
 
     assert Child.go(3) == 6
     assert Child().go(4) == 8
+
+
+def test_missing_raw_attribute_is_rejected_without_getattr_fallback():
+    class DynamicMeta(type):
+        def __getattr__(cls, _name):
+            return lambda: None
+
+    class Dynamic(metaclass=DynamicMeta):
+        pass
+
+    with pytest.raises(AttributeError):
+        injector.inject_to(Dynamic, "missing")(lambda original: original())

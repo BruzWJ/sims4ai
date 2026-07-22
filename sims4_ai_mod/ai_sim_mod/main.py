@@ -1,11 +1,12 @@
 # Python 3.7. Cheat-console commands for Sims4AI.
-# All LLM logic lives in the host-side sidecar; this module only:
+# All LLM logic lives in the host-side control plane; this module only:
 #   - reads live Sim context
-#   - POSTs to the sidecar
+#   - POSTs to the control plane
 #   - renders replies in-game
 
 import logging
 import threading
+import time
 import uuid
 
 import sims4.commands
@@ -13,7 +14,9 @@ import sims4.commands
 from . import (
     available_actions,
     config,
+    driven,
     event_hooks,
+    game_thread,
     http_client,
     lifecycle,
     player_id,
@@ -40,37 +43,23 @@ def get_active_sim_info():
 
 
 def get_driven_sims():
-    """Every Sim this install may live — the whole household, selected or not.
-
-    The mod does not know which Sims are ENABLED; that is database state and lives on the server.
-    So it reports for all of them and the server decides. Caching the enabled set here would be a
-    second copy of the truth that goes stale the moment somebody enables a Sim in the control plane.
-
-    Emitting for a paused Sim costs one request that is refused before any work — the server writes
-    nothing at all for it. The per-Sim floor here and `min_response_interval_s` on the server both
-    bound how often that can happen.
-    """
+    """Every enabled household Sim, never the selected-Sim global."""
     try:
         roster = _sim_context.household_sim_infos()
-        if roster:
-            return roster
+        if roster is None:
+            driven.clear()
+            return []
+        return driven.infos(roster)
     except Exception:
-        pass
-    one = get_active_sim_info()
-    return [one] if one is not None else []
-
-
-def _derive_player_id():
-    return player_id.get_player_id()
+        return []
 
 
 def _scope(sim_info):
     # Identity = (player_id, sim_id). NO lot/save component: sim_id is the stable engine id,
-    # so a Sim keeps ONE continuous life no matter which lot/save it is on. sim_id "0" is the
-    # "no active Sim" fallback; the sidecar rejects it rather than merge id-less Sims.
+    # so a Sim keeps ONE continuous life no matter which lot/save it is on.
     return {
-        "player_id": _derive_player_id(),
-        "sim_id": str(getattr(sim_info, "sim_id", "0")),
+        "player_id": player_id.get_player_id(),
+        "sim_id": _sim_context.wire_sim_id(sim_info),
     }
 
 
@@ -82,14 +71,9 @@ def _async(fn, *args, **kwargs):
 
 
 _FRIENDLY_ERRORS = {
-    "SIDECAR_UNREACHABLE": "[plug] Sims4AI server isn't reachable. Check it's running and that your URL/key are set.",
-    "AUTH_TOKEN_MISMATCH": "[key] Sims4AI key rejected. Check the API key in your Sims4AI config.",
-    "PROVIDER_CHAIN_EXHAUSTED": "*my brain feels foggy, Player - try in a second*",
-    "RATE_LIMITED": "*Ugh, my brain is overloaded... try again in a sec.*",
-    "TIMEOUT": "*...sorry, I spaced out. Ask again?*",
-    "TOOL_BLOCKED": "*I'm not allowed to do that right now.*",
+    "CONTROL_PLANE_UNREACHABLE": "[plug] Sims4AI server isn't reachable. Check it's running and that your URL/key are set.",
+    "AUTH_KEY_MISMATCH": "[key] Sims4AI key rejected. Check the API key in your Sims4AI config.",
     "NOT_YOUR_SIM": "[key] This Sim belongs to another account.",
-    "UNCONFIGURED": "*I don't have a mind yet - pick a model for me in the control plane.*",
 }
 
 
@@ -101,10 +85,84 @@ def render_friendly_error(code, message, hint):
 
 
 def _handle_client_error(err, _connection):
-    text = render_friendly_error(getattr(err, "code", "SIMS4AI_CLIENT_ERROR"), str(err), getattr(err, "hint", None))
+    text = render_friendly_error(
+        getattr(err, "code", "CONTROL_PLANE_CLIENT_ERROR"),
+        str(err),
+        getattr(err, "hint", None),
+    )
     show_cheat_output("[Sims4AI] %s" % text, _connection)
     if getattr(err, "hint", None):
         show_cheat_output("[Sims4AI] hint: %s" % err.hint, _connection)
+
+
+def _queue_client_error(err, connection, zone_generation):
+    game_thread.submit(
+        lambda: _handle_client_error(err, connection), generation=zone_generation
+    )
+
+
+def _invalid_server_response(message):
+    raise http_client.ControlPlaneError(message, code="INVALID_RESPONSE")
+
+
+def _validate_status_response(response):
+    """Validate the sole registered-Sim status success shape before rendering any member."""
+    if not isinstance(response, dict) or set(response) != {"chain", "live", "recording"}:
+        _invalid_server_response("server returned an invalid status envelope")
+    chain = response["chain"]
+    if not isinstance(chain, list):
+        _invalid_server_response("server returned an invalid provider status chain")
+    for entry in chain:
+        if (not isinstance(entry, dict)
+                or set(entry) != {"name", "healthy", "last_error", "observed_at"}
+                or not isinstance(entry["name"], str)
+                or entry["name"] == ""
+                or entry["name"] != entry["name"].strip()
+                or type(entry["healthy"]) is not bool
+                or not (entry["last_error"] is None
+                        or _is_exact_text(entry["last_error"]))
+                or not (entry["observed_at"] is None
+                        or _is_exact_text(entry["observed_at"]))
+                or (entry["healthy"] and entry["last_error"] is not None)
+                or (not entry["healthy"] and not entry["last_error"])):
+            _invalid_server_response("server returned an invalid provider status observation")
+
+    live = response["live"]
+    if (not isinstance(live, dict)
+            or set(live) != {"status", "model", "max_llm_calls_per_hour", "scope"}
+            or live["status"] not in ("unconfigured", "paused", "enabled")
+            or not (live["model"] is None or _is_exact_text(live["model"]))
+            or not (live["max_llm_calls_per_hour"] is None
+                    or _is_nonnegative_int(live["max_llm_calls_per_hour"]))):
+        _invalid_server_response("server returned invalid live Sim status")
+    counters = live["scope"]
+    if (not isinstance(counters, dict)
+            or set(counters) != {"decisions_this_session", "llm_calls_last_hour"}
+            or not _is_nonnegative_int(counters["decisions_this_session"])
+            or not _is_nonnegative_int(counters["llm_calls_last_hour"])):
+        _invalid_server_response("server returned invalid scoped status counters")
+
+    recording = response["recording"]
+    if (not isinstance(recording, dict)
+            or set(recording) != {
+                "queued", "written", "dropped", "failed", "pending", "running", "startError",
+            }
+            or any(not _is_nonnegative_int(recording[key]) for key in (
+                "queued", "written", "dropped", "failed", "pending",
+            ))
+            or type(recording["running"]) is not bool
+            or not (recording["startError"] is None
+                    or _is_exact_text(recording["startError"]))):
+        _invalid_server_response("server returned invalid recording status")
+    return response
+
+
+def _is_nonnegative_int(value):
+    return type(value) is int and value >= 0
+
+
+def _is_exact_text(value):
+    return isinstance(value, str) and value != "" and value == value.strip()
 
 
 @sims4.commands.Command("ai.chat", command_type=sims4.commands.CommandType.Live)
@@ -125,30 +183,51 @@ def cmd_chat(*args, _connection=None):
     show_cheat_output("[Sims4AI] intrusive thought -> %s: %s" % (sim_name, message), _connection)
     show_cheat_output("[Sims4AI] %s is thinking..." % sim_name, _connection)
 
-    body = {
-        "request_id": str(uuid.uuid4()),
-        "scope": _scope(sim_info),
-        "player_message": message,
-        "sim_context": build_context_dict(sim_info),
-    }
-
+    zone_generation = game_thread.generation()
+    if zone_generation is None:
+        show_cheat_output("[Sims4AI] This zone is still loading; try again in a moment.", _connection)
+        return
+    try:
+        scope = _scope(sim_info)
+    except (player_id.PlayerIdentityError, ValueError) as e:
+        show_cheat_output("[Sims4AI] player identity unhealthy: %s" % e, _connection)
+        return
+    captured_at = time.time()
+    try:
+        snapshot = available_actions.snapshot(sim_info)
+        body = {
+            "request_id": str(uuid.uuid4()),
+            "ts": captured_at,
+            "scope": scope,
+            "player_message": message,
+            "sim_context": build_context_dict(sim_info),
+            "available_actions": snapshot["available_actions"],
+            "available_actions_health": snapshot["available_actions_health"],
+            "mod_health": lifecycle.health(zone_generation),
+        }
+    except (KeyError, TypeError) as e:
+        _log.warning("[Sims4AI] exact chat snapshot unavailable: %s", e)
+        show_cheat_output("[Sims4AI] Live Sim state is unavailable; try again.", _connection)
+        return
     def _worker():
         try:
-            # Enumerate off the cheat-command thread (which IS the sim thread) so the snapshot's
-            # sim-thread marshalling never blocks it.
-            body["available_actions"] = available_actions.snapshot(sim_info)
             resp = http_client.post_chat(body)
-            while resp.get("tool_calls"):
-                results = {}
-                for tc in resp["tool_calls"]:
-                    results[tc["id"]] = tool_executor.execute(tc["name"], tc.get("args", {}), sim_info=sim_info)
-                resp = http_client.post_tools_result({"request_id": body["request_id"], "results": results})
-        except http_client.SimAIClientError as e:
-            _handle_client_error(e, _connection)
+            resp = tool_executor.run_response_loop(
+                resp, body["request_id"], sim_info=sim_info, generation=zone_generation,
+            )
+        except http_client.ControlPlaneClientError as e:
+            _queue_client_error(e, _connection, zone_generation)
             return
-        reply = resp.get("reply", "*confused Simlish noises*")
-        show_cheat_output("[Sims4AI] %s: %s" % (sim_name, reply), _connection)
-        show_sim_message(sim_info, reply)
+        except Exception as e:
+            _queue_client_error(
+                http_client.ControlPlaneClientError(str(e)), _connection, zone_generation
+            )
+            return
+        reply = resp["reply"]
+        def _show():
+            show_cheat_output("[Sims4AI] %s: %s" % (sim_name, reply), _connection)
+            show_sim_message(sim_info, reply)
+        game_thread.submit(_show, generation=zone_generation)
 
     _async(_worker)
 
@@ -160,33 +239,82 @@ def cmd_status(_connection=None):
     show_cheat_output("=" * 50, _connection)
     show_cheat_output("[Sims4AI] status", _connection)
     show_cheat_output("=" * 50, _connection)
+    # Capture game state now, on the command's simulation thread. Only the HTTP request runs in
+    # the worker; both success and error output return through this zone's pump generation.
     try:
-        # `get_status_scoped(None)` for the no-Sim case, NOT `get_status()` — that function was
-        # deleted and this branch kept calling it, so `ai.status` raised AttributeError precisely
-        # when a player ran it to find out why nothing was happening.
-        st = http_client.get_status_scoped(_scope(sim_info) if sim_info else None)
-    except http_client.SimAIClientError as e:
-        _handle_client_error(e, _connection)
+        scope = _scope(sim_info) if sim_info else None
+    except (player_id.PlayerIdentityError, ValueError) as e:
+        identity_health = player_id.health()
+        show_cheat_output("  player identity: FAIL", _connection)
+        show_cheat_output("  %s" % e, _connection)
+        show_cheat_output("  path: %s" % identity_health.get("path"), _connection)
+        show_cheat_output("=" * 50, _connection)
         return
-    for entry in st.get("chain", []):
-        flag = "ok" if entry.get("healthy") else ("FAIL: %s" % entry.get("last_error"))
-        show_cheat_output("  %s: %s" % (entry.get("name"), flag), _connection)
-    show_cheat_output("  autonomy: %s" % st.get("autonomy"), _connection)
-    show_cheat_output("  memory:   %s" % st.get("memory_provider"), _connection)
-    live = st.get("live", {}) or {}
-    show_cheat_output("  living:   %s" % ("YES" if live.get("enabled") else "no"), _connection)
-    sc = live.get("scope") or {}
-    if sc:
-        show_cheat_output("  decisions this session: %s" % sc.get("decisions_this_session"), _connection)
-        show_cheat_output("  LLM calls last hour:    %s / %s"
-                          % (sc.get("llm_calls_last_hour"), live.get("max_llm_calls_per_hour")), _connection)
-    if sim_info is not None:
-        ctx = build_context_dict(sim_info)
-        show_cheat_output("-" * 50, _connection)
-        show_cheat_output("[Sims4AI] Sim: %s" % ctx.get("sim_name"), _connection)
-        show_cheat_output("        mood: %s" % ctx.get("mood", {}).get("name"), _connection)
-        show_cheat_output("        needs: %s" % ctx.get("needs"), _connection)
-    show_cheat_output("=" * 50, _connection)
+    identity_health = player_id.health()
+    ctx = build_context_dict(sim_info) if sim_info is not None else None
+    zone_generation = game_thread.generation()
+    if zone_generation is None:
+        show_cheat_output("[Sims4AI] This zone is still loading; try again in a moment.", _connection)
+        return
+    local_health = lifecycle.health(zone_generation)
+    show_cheat_output("  checking server...", _connection)
+
+    def _worker():
+        try:
+            st = _validate_status_response(http_client.get_status_scoped(scope))
+        except http_client.ControlPlaneClientError as e:
+            _queue_client_error(e, _connection, zone_generation)
+            return
+        except Exception as e:
+            _queue_client_error(
+                http_client.ControlPlaneClientError(str(e)), _connection, zone_generation
+            )
+            return
+        lines = []
+        lines.append("  player identity: %s (%s)" % (
+            "ok" if identity_health.get("healthy") else "FAIL",
+            identity_health.get("source") or identity_health.get("error") or "unknown",
+        ))
+        lines.append("  mod hooks: %s" % (
+            "healthy" if local_health.get("healthy") else "UNHEALTHY"
+        ))
+        state_bus = (local_health.get("components") or {}).get("state_bus") or {}
+        lines.append("  state bus: %s (%s/%s events)" % (
+            "ok" if state_bus.get("healthy") else "FAIL",
+            len(state_bus.get("registered_members") or ()),
+            len(state_bus.get("required_members") or ()),
+        ))
+        for entry in st["chain"]:
+            if entry["healthy"]:
+                flag = "ok"
+            else:
+                flag = "FAIL: %s" % entry["last_error"]
+            lines.append("  %s: %s" % (entry["name"], flag))
+        live = st["live"]
+        status = live["status"]
+        lines.append("  state:    %s" % status)
+        lines.append("  living:   %s" % ("YES" if status == "enabled" else "no"))
+        live_scope = live["scope"]
+        lines.append("  decisions this session: %s" % live_scope["decisions_this_session"])
+        lines.append("  LLM calls last hour:    %s / %s" % (
+            live_scope["llm_calls_last_hour"], live["max_llm_calls_per_hour"]
+        ))
+        if ctx is not None:
+            lines.extend((
+                "-" * 50,
+                "[Sims4AI] Sim: %s" % ctx.get("sim_name"),
+                "        mood: %s" % ctx.get("mood", {}).get("name"),
+                "        needs: %s" % ctx.get("needs"),
+            ))
+        lines.append("=" * 50)
+
+        def _show():
+            for line in lines:
+                show_cheat_output(line, _connection)
+
+        game_thread.submit(_show, generation=zone_generation)
+
+    _async(_worker)
 
 
 
@@ -196,7 +324,7 @@ def cmd_help(_connection=None):
         "=" * 40,
         "  Sims4AI - autonomous-life research mod",
         "=" * 40,        "  ai.chat <msg>          - Plant an intrusive thought (the AI may act or ignore)",
-        "  ai.status              - Sidecar/provider health + Sim state (read-only)",
+        "  ai.status              - Control-plane/provider health + Sim state (read-only)",
         "  ai.help                - Show this help",
         "=" * 40,
     ]
@@ -224,11 +352,12 @@ try:
     _log.warning("[Sims4AI] API key file: %s", _key_path)
 
     event_hooks.configure(
-        active_sim=get_active_sim_info,
         driven_sims=get_driven_sims,
         scope_of=_scope,
         context_of=build_context_dict,
+        health_of=lifecycle.health,
     )
-    lifecycle.install()
-except Exception:
-    pass
+    if not lifecycle.install():
+        _log.warning("[Sims4AI] lifecycle hook did not install; autonomy health is unavailable")
+except Exception as e:
+    _log.warning("[Sims4AI] autonomy wiring failed during mod import: %s", e)

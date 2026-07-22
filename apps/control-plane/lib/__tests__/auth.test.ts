@@ -15,7 +15,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 // graph is evaluated — `vi.hoisted` runs above the imports below. The DSN is never dialled:
 // postgres.js connects lazily and no test here issues a query.
 vi.hoisted(() => {
-  process.env.DATABASE_URL ??= 'postgres://test:test@127.0.0.1:1/simai_test'
+  process.env.DATABASE_URL ??= 'postgres://test:test@127.0.0.1:1/sims4ai_test'
 })
 
 import { authTables } from '../../../../packages/db/auth-schema'
@@ -63,7 +63,7 @@ describe('auth schema columns', () => {
     expect(account.accessTokenExpiresAt.name).toBe('access_token_expires_at')
   })
 
-  it('puts identity in the `auth` schema, away from the Arena role (PORTING.md F3)', async () => {
+  it('puts identity in the `auth` schema, away from the Arena role (ARCHITECTURE.md §7/§9)', async () => {
     const { authSchema } = await import('../../../../packages/db/index')
     const { user, account } = authSchema
     // Password hashes live on `account`; if either drifts into `sim`/`research` the Arena role's

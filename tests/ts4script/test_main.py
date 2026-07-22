@@ -1,5 +1,5 @@
 """End-to-end fake-game test. Stubs sims4.commands and the chat_ui side-effects;
-drives cmd_chat against an in-process sidecar."""
+drives cmd_chat against an in-process control plane."""
 from __future__ import annotations
 
 import importlib
@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "sims4_ai_mod"))
 
 @pytest.fixture
 def fake_game(monkeypatch, tmp_path):
-    """Stub the sims4-only modules and start a tiny sidecar."""
+    """Stub the sims4-only modules and start a tiny control plane."""
     received = {"requests": []}
 
     class Handler(BaseHTTPRequestHandler):
@@ -39,6 +39,7 @@ def fake_game(monkeypatch, tmp_path):
                 "reply": "*greets you*",
                 "provider": "ollama",
                 "tool_calls": [],
+                "decision": "noop",
             }).encode())
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
@@ -48,11 +49,9 @@ def fake_game(monkeypatch, tmp_path):
 
     home = tmp_path / ".sims4ai"
     home.mkdir()
-    (home / "api_key").write_text("test-token-abc")
+    (home / "api_key").write_text("test-key-abc")
     monkeypatch.setenv("SIMS4AI_HOME", str(home))
-    # SIMS4AI_SERVER_URL is the ONE override. The `port` file this used to write is gone: it was
-    # written by a Python sidecar that no longer exists, so a stale copy silently pointed the mod
-    # at a dead port while the real server was running fine.
+    # SIMS4AI_SERVER_URL is the one control-plane address override.
     monkeypatch.setenv("SIMS4AI_SERVER_URL", f"http://127.0.0.1:{port}")
 
     # ---- Stub sims4 modules (re-stub even if conftest stubbed them) ----
@@ -163,7 +162,28 @@ def _make_active_sim():
     })()
 
 
-def test_cmd_chat_posts_to_sidecar(fake_game, monkeypatch):
+def _status_response(status="enabled", chain=None):
+    return {
+        "chain": [] if chain is None else chain,
+        "live": {
+            "status": status,
+            "model": None,
+            "max_llm_calls_per_hour": 40,
+            "scope": {"decisions_this_session": 0, "llm_calls_last_hour": 0},
+        },
+        "recording": {
+            "queued": 0,
+            "written": 0,
+            "dropped": 0,
+            "failed": 0,
+            "pending": 0,
+            "running": True,
+            "startError": None,
+        },
+    }
+
+
+def test_cmd_chat_posts_to_control_plane(fake_game, monkeypatch):
     received, cheat_outputs = fake_game
 
     import ai_sim_mod.config as cfg_mod
@@ -175,28 +195,265 @@ def test_cmd_chat_posts_to_sidecar(fake_game, monkeypatch):
     import ai_sim_mod.chat_ui as cu
     importlib.reload(cu)
     assert cu is not None
+    import ai_sim_mod.game_thread as gt
     import ai_sim_mod.main as m
     importlib.reload(m)
+    monkeypatch.setattr(m.time, "time", lambda: 1_726_543_210.25)
+
+    # A cheat command starts on the Sim thread. Establish that identity so the worker's UI job can
+    # be proven to return through the game-thread pump instead of touching UI from the HTTP thread.
+    gt.stop()
+    gt._GENERATION += 1
+    gt._ACTIVE = True
+    gt._drain()
 
     monkeypatch.setattr(sc, "get_active_sim_info", _make_active_sim)
-    # Stub the player_id derivation if it exists
-    if hasattr(m, "_derive_player_id"):
-        monkeypatch.setattr(m, "_derive_player_id", lambda: "player-1")
-    # Stub the live-action enumeration (it marshals to a sim thread we don't have here).
-    monkeypatch.setattr(m.available_actions, "snapshot", lambda si: [])
+    monkeypatch.setattr(m.player_id, "get_player_id", lambda: "player-00000000000000000000000000000001")
+    action = {"id": "a123", "label": "Wave", "target": "Bob"}
+    snapshot_threads = []
 
-    # cmd_chat sends a message synchronously through the real urllib client.
-    m.cmd_chat("hi", "there", _connection=None)
+    def _snapshot(_sim_info):
+        snapshot_threads.append(threading.get_ident())
+        return {
+            "available_actions": [action],
+            "available_actions_health": {"status": "partial", "reasons": ["nearby_action_cap"]},
+        }
 
-    # Wait briefly for any worker thread (cmd_chat may dispatch async)
-    for _ in range(20):
-        if received["requests"]:
-            break
-        time.sleep(0.05)
+    monkeypatch.setattr(m.available_actions, "snapshot", _snapshot)
+    shown = []
+    monkeypatch.setattr(
+        m,
+        "show_sim_message",
+        lambda _sim_info, reply: shown.append((reply, threading.get_ident())),
+    )
 
-    assert received["requests"], "sidecar received no request"
-    req = received["requests"][0]
-    assert req["path"] == "/v1/chat"
-    assert req["body"]["player_message"] == "hi there"
-    assert req["body"]["scope"]["sim_id"] == "1234"
-    assert "*greets you*" in " ".join(cheat_outputs) or any("*greets" in x for x in cheat_outputs)
+    try:
+        m.cmd_chat("hi", "there", _connection=None)
+
+        # The network runs in a worker; the reply UI runs only when the Sim-thread pump drains it.
+        for _ in range(40):
+            gt._drain()
+            if received["requests"] and shown:
+                break
+            time.sleep(0.05)
+
+        assert received["requests"], "control plane received no request"
+        req = received["requests"][0]
+        assert req["path"] == "/v1/chat"
+        assert req["body"]["player_message"] == "hi there"
+        assert req["body"]["ts"] == 1_726_543_210.25
+        assert req["body"]["scope"]["sim_id"] == "1234"
+        assert req["body"]["available_actions"] == [action]
+        assert req["body"]["available_actions_health"] == {
+            "status": "partial", "reasons": ["nearby_action_cap"],
+        }
+        assert "payload" not in req["body"]
+        assert snapshot_threads == [gt.sim_thread_ident()]
+        assert shown == [("*greets you*", gt.sim_thread_ident())]
+        assert "*greets you*" in " ".join(cheat_outputs)
+    finally:
+        gt.stop()
+
+
+def test_cmd_chat_passes_response_tool_call_id_as_dispatch_id(fake_game, monkeypatch):
+    import ai_sim_mod.main as m
+
+    sim_info = _make_active_sim()
+    monkeypatch.setattr(m, "get_active_sim_info", lambda: sim_info)
+    monkeypatch.setattr(m.player_id, "get_player_id", lambda: "player-00000000000000000000000000000001")
+    monkeypatch.setattr(m, "build_context_dict", lambda _info: {})
+    monkeypatch.setattr(m.lifecycle, "health", lambda _generation: {"healthy": True})
+    monkeypatch.setattr(m.game_thread, "generation", lambda: 44)
+    monkeypatch.setattr(m.available_actions, "snapshot", lambda _info: {
+        "available_actions": [{"id": "a1", "label": "Wave"}],
+        "available_actions_health": {"status": "ready", "reasons": []},
+    })
+    workers = []
+    monkeypatch.setattr(m, "_async", lambda worker: workers.append(worker))
+    monkeypatch.setattr(m.game_thread, "submit", lambda _job, generation=None: True)
+    monkeypatch.setattr(m.http_client, "post_chat", lambda _body: {
+        "request_id": _body["request_id"],
+        "reply": "",
+        "provider": "drive",
+        "tool_calls": [{
+            "id": "00000000-0000-4000-8000-000000000301",
+            "name": "act",
+            "args": {"action_id": "a1", "reason": "greet", "preempt": False},
+        }],
+        "decision": "act",
+    })
+    posted_results = []
+    monkeypatch.setattr(m.http_client, "post_tools_result", lambda body: (
+        posted_results.append(body) or {
+            "request_id": body["request_id"],
+            "reply": "done",
+            "provider": "drive",
+            "tool_calls": [],
+            "decision": "noop",
+            "settlement_receipt": {
+                "receipt_id": "10000000-0000-4000-8000-000000000301",
+                "request_id": body["request_id"],
+                "result_fingerprint": m.tool_executor.dispatch_coordinator.result_fingerprint(
+                    body["results"]
+                ),
+                "dispatch_ids": sorted(body["results"]),
+            },
+        }
+    ))
+    executed = []
+
+    def fake_execute(name, args, **kwargs):
+        executed.append((name, args, kwargs))
+        return {"status": "acted"}
+
+    monkeypatch.setattr(m.tool_executor, "execute", fake_execute)
+
+    m.cmd_chat("hello", _connection=None)
+    assert len(workers) == 1
+    workers[0]()
+
+    assert executed == [(
+        "act", {"action_id": "a1", "reason": "greet", "preempt": False}, {
+            "sim_info": sim_info, "generation": 44, "dispatch_id": "00000000-0000-4000-8000-000000000301",
+        },
+    )]
+    assert posted_results[0]["results"] == {"00000000-0000-4000-8000-000000000301": {"status": "acted"}}
+
+
+def test_cmd_chat_identity_failure_is_visible_and_sends_no_request(fake_game, monkeypatch):
+    import ai_sim_mod.main as m
+
+    shown = []
+    workers = []
+    outbound = []
+    monkeypatch.setattr(m, "get_active_sim_info", _make_active_sim)
+    monkeypatch.setattr(m.game_thread, "generation", lambda: 44)
+    monkeypatch.setattr(
+        m.player_id,
+        "get_player_id",
+        lambda: (_ for _ in ()).throw(
+            m.player_id.PlayerIdentityError("identity file is unreadable")
+        ),
+    )
+    monkeypatch.setattr(m, "show_cheat_output", lambda text, _connection: shown.append(text))
+    monkeypatch.setattr(m, "_async", lambda worker: workers.append(worker))
+    monkeypatch.setattr(m.http_client, "post_chat", lambda body: outbound.append(body))
+    monkeypatch.setattr(
+        m.available_actions,
+        "snapshot",
+        lambda _info: pytest.fail("identity must be validated before game/menu work"),
+    )
+
+    m.cmd_chat("hello", _connection=None)
+
+    assert workers == []
+    assert outbound == []
+    assert any("player identity unhealthy" in line for line in shown)
+    assert any("identity file is unreadable" in line for line in shown)
+
+
+def test_status_identity_failure_is_visible_and_sends_no_request(fake_game, monkeypatch):
+    import ai_sim_mod.main as m
+
+    shown = []
+    workers = []
+    outbound = []
+    monkeypatch.setattr(m, "get_active_sim_info", _make_active_sim)
+    monkeypatch.setattr(m.player_id, "health", lambda: {
+        "healthy": False,
+        "source": None,
+        "path": "/unreadable/player_id",
+        "error": "identity file is unreadable",
+    })
+    monkeypatch.setattr(
+        m.player_id,
+        "get_player_id",
+        lambda: (_ for _ in ()).throw(
+            m.player_id.PlayerIdentityError("identity file is unreadable")
+        ),
+    )
+    monkeypatch.setattr(m, "show_cheat_output", lambda text, _connection: shown.append(text))
+    monkeypatch.setattr(m, "_async", lambda worker: workers.append(worker))
+    monkeypatch.setattr(m.http_client, "get_status_scoped", lambda scope: outbound.append(scope))
+
+    m.cmd_status(_connection=None)
+
+    assert workers == []
+    assert outbound == []
+    assert "  player identity: FAIL" in shown
+    assert "  path: /unreadable/player_id" in shown
+
+
+def test_status_http_and_output_are_marshaled_off_and_back_onto_game_thread(fake_game, monkeypatch):
+    import ai_sim_mod.main as m
+
+    sim_info = _make_active_sim()
+    monkeypatch.setattr(m, "get_active_sim_info", lambda: sim_info)
+    monkeypatch.setattr(m, "build_context_dict", lambda _si: {
+        "sim_name": "Bella Goth", "mood": {"name": "Fine"}, "needs": {"Hunger": 50}
+    })
+    monkeypatch.setattr(m.player_id, "get_player_id", lambda: "player-00000000000000000000000000000001")
+    monkeypatch.setattr(m.game_thread, "generation", lambda: 44)
+
+    workers = []
+    queued = []
+    shown = []
+    monkeypatch.setattr(m, "_async", lambda fn, *a, **k: workers.append((fn, a, k)))
+    monkeypatch.setattr(
+        m.game_thread,
+        "submit",
+        lambda job, generation=None: queued.append((job, generation)) or True,
+    )
+    monkeypatch.setattr(m, "show_cheat_output", lambda text, _connection: shown.append(text))
+    monkeypatch.setattr(m.http_client, "get_status_scoped", lambda _scope: _status_response(
+        chain=[{
+            "name": "OpenRouter", "healthy": True,
+            "last_error": None, "observed_at": "2026-07-21T12:00:00.000Z",
+        }],
+    ))
+
+    m.cmd_status(_connection=None)
+    assert workers
+    assert not any("OpenRouter" in line for line in shown)
+
+    workers[0][0](*workers[0][1], **workers[0][2])
+    assert queued[0][1] == 44
+    assert not any("OpenRouter" in line for line in shown)
+
+    queued[0][0]()
+    assert any("OpenRouter: ok" in line for line in shown)
+    assert any("state:    enabled" in line for line in shown)
+    assert any("living:   YES" in line for line in shown)
+
+
+def test_status_prints_unmeasured_provider_as_unknown_or_failure_not_ok(fake_game, monkeypatch):
+    import ai_sim_mod.main as m
+
+    sim_info = _make_active_sim()
+    monkeypatch.setattr(m, "get_active_sim_info", lambda: sim_info)
+    monkeypatch.setattr(m, "build_context_dict", lambda _si: {})
+    monkeypatch.setattr(m.game_thread, "generation", lambda: 44)
+    workers, queued, shown = [], [], []
+    monkeypatch.setattr(m, "_async", lambda fn, *a, **k: workers.append((fn, a, k)))
+    monkeypatch.setattr(
+        m.game_thread, "submit",
+        lambda job, generation=None: queued.append(job) or True,
+    )
+    monkeypatch.setattr(m, "show_cheat_output", lambda text, _connection: shown.append(text))
+    monkeypatch.setattr(m.http_client, "get_status_scoped", lambda _scope: _status_response(
+        status="paused",
+        chain=[{
+            "name": "OpenRouter", "healthy": False,
+            "last_error": "provider has not produced a measured outcome yet",
+            "observed_at": None,
+        }],
+    ))
+
+    m.cmd_status(_connection=None)
+    workers[0][0](*workers[0][1], **workers[0][2])
+    queued[0]()
+
+    assert not any("OpenRouter: ok" in line for line in shown)
+    assert any("provider has not produced" in line for line in shown)
+    assert any("state:    paused" in line for line in shown)
+    assert any("living:   no" in line for line in shown)

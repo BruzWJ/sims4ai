@@ -1,1 +1,0 @@
-ALTER TABLE "sim"."config" ADD COLUMN "heartbeat_interval_s" integer;

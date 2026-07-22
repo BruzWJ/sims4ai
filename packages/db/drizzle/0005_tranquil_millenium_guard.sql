@@ -1,1 +1,0 @@
-ALTER TABLE "sim"."config" DROP COLUMN "routine";

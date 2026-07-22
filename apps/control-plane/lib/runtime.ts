@@ -1,25 +1,14 @@
 /**
  * Process-lifetime singletons shared by the mod-facing routes.
  *
- * These live here rather than in a route module because **both** `/v1/events` and
- * `/v1/tools/result` must see the SAME instances. An `act` is dispatched on one request and
- * reported by the game on a later one (E3); the correlation between them is held in
- * `TraceIndex`, so two routes each owning a private index would mean every action outcome was
- * unattributable — you would know what the Sim tried and never whether it worked.
- *
  * Built lazily, not at module scope: Next evaluates route modules during the build, where there
  * is no database to connect to and no reason to start a background writer.
  */
 import { db } from '../../../packages/db/index'
-import { createRecorder, TraceIndex, type Recorder } from './recording/index'
+import { createRecorder, type Recorder } from './recording/index'
 
 let recorder: Recorder | null = null
 let startFailureLogged: Promise<void> | null = null
-
-/** Correlates a deferred tool result back to the decision that dispatched it (E3). */
-export const traceIndex = new TraceIndex()
-
-/** Store prompt layers and raw responses — the replay inputs (D7). On unless switched off. */
 
 /**
  * The shared recorder.
@@ -39,7 +28,7 @@ export function getRecorder(): Recorder {
       // Logged AND surfaced through stats() -> /v1/status. A recorder that never started is
       // indistinguishable from a healthy one otherwise: decisions keep working, and the
       // research record — the entire point of the system — is silently empty.
-      console.error('[simai] recorder failed to start; decisions continue unrecorded', e)
+      console.error('[sims4ai] recorder failed to start; decisions continue unrecorded', e)
     })
     void startFailureLogged
   }

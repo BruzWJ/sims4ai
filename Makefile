@@ -35,10 +35,7 @@ MOD_FILE      := $(MOD_BUILD_DIR)/$(MOD_NAME).ts4script
 #                                                     Documents (recommended;
 #                                                     disable OneDrive backup
 #                                                     of Documents).
-#   2. C:\Users\<u>\Sims4Local\Mods                 — Steam -userdatapath
-#                                                     (legacy fallback; ignored
-#                                                     by Sims 4 1.123+).
-#   3. C:\Users\<u>\OneDrive\Documents\...\Mods     — OneDrive-redirected
+#   2. C:\Users\<u>\OneDrive\Documents\...\Mods     — OneDrive-redirected
 #                                                     Documents (last resort —
 #                                                     mods may not load).
 WSL_USER     := $(shell ls -t /mnt/c/Users 2>/dev/null | grep -Ev '^(Default|Default User|Public|All Users|WsiAccount|desktop\.ini)$$' | head -1)
@@ -48,7 +45,6 @@ MODS_DIR     ?= $(shell \
   for p in \
     "$(HOME)/Documents/Electronic Arts/The Sims 4/Mods" \
     "/mnt/c/Users/$(WSL_USER)/Documents/Electronic Arts/The Sims 4/Mods" \
-    "/mnt/c/Users/$(WSL_USER)/Sims4Local/Mods" \
     "/mnt/c/Users/$(WSL_USER)/OneDrive/Documents/Electronic Arts/The Sims 4/Mods"; \
   do [ -d "$$p" ] && echo "$$p" && break; done; \
   true)
@@ -108,7 +104,6 @@ install-mod: build-mod  ## Build + copy Sims4AI.ts4script into the Sims 4 Mods f
 	    echo "  $(HOME)/Documents/Electronic Arts/The Sims 4/Mods"; \
 	    if [ -d /mnt/c/Users ]; then \
 	      echo "  /mnt/c/Users/$(WSL_USER)/Documents/Electronic Arts/The Sims 4/Mods"; \
-	      echo "  /mnt/c/Users/$(WSL_USER)/Sims4Local/Mods"; \
 	      echo "  /mnt/c/Users/$(WSL_USER)/OneDrive/Documents/Electronic Arts/The Sims 4/Mods"; \
 	    fi; \
 	    echo ""; \
@@ -121,13 +116,6 @@ install-mod: build-mod  ## Build + copy Sims4AI.ts4script into the Sims 4 Mods f
 	  echo ""; \
 	  echo "Otherwise: make install-mod MODS_DIR=/path/to/Mods"; \
 	  exit 1; \
-	fi
-	@# The mod was called SimAI before the rename. Both files load if both are present, so two
-	@# copies of every hook attach and each in-game event fires twice. Removing it is part of
-	@# installing, not a note in the docs someone has to read.
-	@if [ -f "$(MODS_DIR)/SimAI.ts4script" ]; then \
-	  rm -f "$(MODS_DIR)/SimAI.ts4script"; \
-	  echo "Removed superseded SimAI.ts4script (pre-rename build)"; \
 	fi
 	cp $(MOD_FILE) "$(MODS_DIR)/"
 	@echo "Installed to: $(MODS_DIR)/$(MOD_NAME).ts4script"
@@ -170,4 +158,3 @@ clean:  ## Remove build artefacts (mod zip, __pycache__, .pytest_cache, .ruff_ca
 # NOTE: the database is NOT under SIMS4AI_HOME. It is the PostgreSQL instance pointed at by
 # DATABASE_URL (start one with `docker compose up -d` in apps/control-plane), so
 # nothing below can touch your recorded runs.
-

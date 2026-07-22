@@ -87,6 +87,7 @@ for _name in ("sims4", "sims4.commands", "sims4.localization", "sims4.resources"
               "ui", "ui.ui_dialog_notification",
               "alarms", "clock", "date_and_time",
               "interactions", "interactions.context", "interactions.priority",
+              "interactions.interaction_finisher",
               "objects", "objects.object_manager", "careers"):
     if _name not in sys.modules:
         mod = types.ModuleType(_name)
@@ -106,3 +107,6 @@ sys.modules["sims4"].localization = sys.modules["sims4.localization"]
 sys.modules["sims4"].resources = sys.modules["sims4.resources"]
 sys.modules["ui.ui_dialog_notification"].UiDialogNotification = type("UiDialogNotification", (), {})
 sys.modules["ui"].ui_dialog_notification = sys.modules["ui.ui_dialog_notification"]
+sys.modules["interactions.interaction_finisher"].FinishingType = type(
+    "FinishingType", (), {"NATURAL": object(), "CANCELED": object()}
+)

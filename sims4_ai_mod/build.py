@@ -9,7 +9,7 @@ load skip. So this script:
   1. Locates a Python 3.7 interpreter (Windows-side install, WSL-side, etc.).
   2. Compiles each .py module under sims4_ai_mod/ai_sim_mod/ to a Python-3.7
      .pyc using py_compile.
-  3. Packages those .pyc files into Sims4AI.ts4script with the legacy layout
+  3. Packages those .pyc files into Sims4AI.ts4script with the flat loader layout
      (module.pyc next to where module.py would have been, NOT in __pycache__).
 
 Run from WSL or Windows:
@@ -101,7 +101,7 @@ def verify_py37(python_path: str) -> None:
 
 
 def compile_to_pyc(python_path: str, source_dir: Path, work_dir: Path) -> list[tuple[Path, str]]:
-    """Compile every .py under source_dir to a legacy-layout .pyc in work_dir.
+    """Compile every .py under source_dir to a flat-loader-layout .pyc in work_dir.
 
     Returns a list of (compiled_pyc_path, archive_path) pairs.
 
@@ -115,7 +115,7 @@ def compile_to_pyc(python_path: str, source_dir: Path, work_dir: Path) -> list[t
         rel = py.relative_to(src_root)
         out_pyc = work_dir / rel.with_suffix(".pyc")
         out_pyc.parent.mkdir(parents=True, exist_ok=True)
-        # py_compile.compile(file, cfile, doraise=True)  -- legacy layout (no __pycache__)
+        # The Sims 4 loader requires module.pyc beside the source path, not under __pycache__.
         cmd = [
             python_path,
             "-c",
@@ -158,7 +158,7 @@ def main() -> int:
     verify_py37(py37)
 
     print(f"\nCompiling {SOURCE_DIR.name}/ to .pyc...")
-    with tempfile.TemporaryDirectory(prefix="simai-build-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="sims4ai-build-") as tmp:
         pairs = compile_to_pyc(py37, SOURCE_DIR, Path(tmp))
         if not pairs:
             print("[err] no .py files found under", SOURCE_DIR)

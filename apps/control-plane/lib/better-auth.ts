@@ -8,7 +8,7 @@
  *   the mod  →  API key header   →  `resolveTenant(req)`   (lib/auth.ts)
  *
  * The mod runs inside The Sims 4 on the player's machine, in a stdlib-only Python 3.7 sandbox
- * (PORTING.md G). It cannot hold a cookie, cannot run an OAuth flow, and is always the client.
+ * (ARCHITECTURE.md §1/§9). It cannot hold a cookie, cannot run an OAuth flow, and is always the client.
  * So it presents a long-lived API key instead, issued by the `@better-auth/api-key` plugin below.
  *
  * ─── THE JOIN THAT MAKES TENANCY COHERENT ───────────────────────────────────
@@ -27,9 +27,8 @@
  * `claimOwnership()` either refused the Sim as another tenant's or registered a second copy of it.
  * The human's model choice, budget and start button then applied to a Sim that was not running.
  *
- * There is deliberately no FK from `sim.config.user_id` to `auth.user.id`: that column is
- * nullable for single-user local installs where there is no auth at all and every Sim is unowned
- * (see lib/auth.ts).
+ * There is deliberately no FK from `sim.config.user_id` to `auth.user.id`: API-key ownership is
+ * established before roster registration, and auth-account retirement is a separate policy.
  */
 import { apiKey } from '@better-auth/api-key'
 import { betterAuth } from 'better-auth'
@@ -43,15 +42,18 @@ import { db } from '../../../packages/db/index'
 
 /**
  * REQUIRED, like DATABASE_URL. better-auth falls back to a well-known development default
- * when this is unset, which would mean a deployment coming up with a guessable signing key — and
- * since local mode is gone, an unset secret would leave the whole control plane unreachable with
- * no explanation. Fail at startup, naming the fix.
+ * when this is unset, which would mean a deployment coming up with a guessable signing key.
+ * Fail at startup, naming the fix.
  */
 if (!process.env.BETTER_AUTH_SECRET) {
   throw new Error(
     'BETTER_AUTH_SECRET is not set. Generate one with `openssl rand -base64 32` and put it in ' +
     '.env at the repo root, then create an account at /sign-in.',
   )
+}
+const authBaseUrl = process.env.NEXT_PUBLIC_APP_URL
+if (!authBaseUrl) {
+  throw new Error('NEXT_PUBLIC_APP_URL is not set. Put the control-plane origin in .env.')
 }
 
 export const auth = betterAuth({
@@ -66,7 +68,7 @@ export const auth = betterAuth({
   // is unset and THROWS in production — which is the behaviour we want: a hosted deployment must
   // not come up with a guessable signing key.
   secret: process.env.BETTER_AUTH_SECRET,
-  baseURL: process.env.BETTER_AUTH_URL ?? process.env.NEXT_PUBLIC_APP_URL,
+  baseURL: authBaseUrl,
 
   // Email + password only. No social providers: the control plane is operated by the same person
   // who installs the mod, and every extra provider is another set of secrets to hold.

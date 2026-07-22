@@ -7,9 +7,8 @@
 #         return original(self, affordance, target, context, **kwargs)
 # py3.7-safe (avoids the inspect.getargspec variant removed in 3.11).
 #
-# The pattern was verified against `Sim.push_super_affordance`, an ordinary instance method.
-# It was NOT verified for staticmethod/classmethod targets, and the naive version below broke
-# every one of them — see `_raw_attr`.
+# Production injects ordinary instance methods and one staticmethod. Other descriptor kinds are
+# rejected instead of changing their call conventions implicitly.
 
 from functools import wraps
 
@@ -36,11 +35,11 @@ def _raw_attr(target_object, name):
     the interaction never ran. The symptom was a Sim that could not be controlled at all, with the
     mod otherwise appearing to work.
     """
-    for klass in getattr(target_object, "__mro__", None) or (target_object,):
-        raw = getattr(klass, "__dict__", {}).get(name)
-        if raw is not None:
-            return raw
-    return getattr(target_object, name)
+    for klass in target_object.__mro__:
+        namespace = klass.__dict__
+        if name in namespace:
+            return namespace[name]
+    raise AttributeError("%s has no raw attribute %s" % (target_object, name))
 
 
 def inject_to(target_object, target_function_name):
@@ -51,11 +50,10 @@ def inject_to(target_object, target_function_name):
         if isinstance(raw, staticmethod):
             wrapped = staticmethod(inject(raw.__func__, new_function))
         elif isinstance(raw, classmethod):
-            wrapped = classmethod(inject(raw.__func__, new_function))
+            raise TypeError("classmethod injection is not supported")
         else:
-            # Unchanged from the original implementation: in Python 3 a plain method read from the
-            # class dict IS the underlying function, so instance-method targets behave exactly as
-            # before.
+            if not callable(raw):
+                raise TypeError("target is not a plain instance method")
             wrapped = inject(raw, new_function)
         setattr(target_object, target_function_name, wrapped)
         return new_function

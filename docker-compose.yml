@@ -1,9 +1,7 @@
 # Local Postgres for development.
 #
-# The Python sidecar could start an EMBEDDED Postgres (pg0) with no setup at all, but that is a
-# Python package and dies with that server. For a Next.js app targeting a hosted deployment, the
-# database is a managed service in production and a container locally — so this is the one
-# command that gets you a working dev database.
+# The database is a managed service in production and a container locally, so this is the one
+# command that gets you a working development database.
 services:
   db:
     image: postgres:18-alpine
@@ -23,7 +21,7 @@ services:
       # volume mounts at /var/lib/postgresql — NOT the /var/lib/postgresql/data that every
       # pre-18 example uses. Mounting the old path makes the container refuse to start.
       # See https://github.com/docker-library/postgres/pull/1259
-      - simai-pgdata:/var/lib/postgresql
+      - sims4ai-pgdata:/var/lib/postgresql
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U sims4ai -d sims4ai']
       interval: 2s
@@ -31,4 +29,4 @@ services:
       retries: 20
 
 volumes:
-  simai-pgdata:
+  sims4ai-pgdata:

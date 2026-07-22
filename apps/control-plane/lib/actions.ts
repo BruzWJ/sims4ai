@@ -5,28 +5,35 @@
  * do RIGHT NOW and ships it as `available_actions`. We filter for safety, rank to a
  * token-bounded menu, and expose a single `act(action_id)` tool whose enum IS that menu.
  *
- * SAFETY — read docs/PORTING.md §F before touching this. Enumeration surfaces *everything* the
+ * SAFETY — read docs/ARCHITECTURE.md §3/§9 before touching this. Enumeration surfaces *everything* the
  * game affords, including death, debug, cheat and mod-admin interactions, so this denylist is
  * the canonical gate. Two layers, and the second is not optional:
  *   1. `isBlocked`    — withhold from the menu.
- *   2. `safeActCalls` — drop any id the model returns that was not on the menu it was given.
+ *   2. `safeActCalls` — accept at most one offered id.
  * Shaping the menu alone is insufficient: models name ids they were never offered.
  */
 import { z } from 'zod'
 
+/** Exact health contract shipped beside every native action-menu snapshot. */
+export const availableActionsHealthSchema = z.object({
+  status: z.enum(['ready', 'partial', 'unavailable']),
+  reasons: z.array(z.string()),
+}).strict()
+export type AvailableActionsHealth = z.infer<typeof availableActionsHealthSchema>
+
 export const availableActionSchema = z.object({
   /** Stable within this menu snapshot; the AI picks by id. */
-  id: z.string(),
+  id: z.string().min(1),
   /** Human-readable game display name, e.g. "Make Espresso". */
-  label: z.string().default(''),
+  label: z.string(),
   /** Object or Sim the action is on. */
-  target: z.string().default(''),
+  target: z.string(),
   /** Interaction category, used for grouping and safety. */
-  category: z.string().default(''),
+  category: z.string(),
   /** Needs it serves, lowercase (hunger/energy/social/…) — drives scoring. */
-  commodities: z.array(z.string()).default([]),
-  social: z.boolean().default(false),
-})
+  commodities: z.array(z.string()),
+  social: z.boolean(),
+}).strict()
 export type AvailableAction = z.infer<typeof availableActionSchema>
 
 /**
@@ -49,8 +56,8 @@ const BLOCKED_BRAND_STEMS = [
 const BLOCKED_CATEGORY_SUBSTR = ['debug', 'cheat', 'admin', 'developer'] as const
 
 export function isBlocked(action: AvailableAction, extraPatterns: readonly string[] = []): boolean {
-  const label = action.label ?? ''
-  const category = action.category ?? ''
+  const label = action.label
+  const category = action.category
   const text = `${label} ${category}`.toLowerCase()
   if (BLOCKED_LABEL_RE.test(text)) return true
   const compact = text.replace(/[^a-z0-9]/g, '')
@@ -71,9 +78,8 @@ export function countBlocked(
 /**
  * Lowercased need% map from sim_context.
  *
- * Tolerates a malformed payload: the GAME supplies this shape, and a pack update that made
- * `needs` anything but an object used to throw straight out of the request, ending an
- * unattended run. Treat bad input as "no needs known" and carry on.
+ * Only the current producer's finite numeric values enter scoring. An unreadable snapshot means
+ * no visible motives; numeric strings and other alternate shapes are not interpreted.
  */
 export function needsPct(simContext: unknown): Record<string, number> {
   const out: Record<string, number> = {}
@@ -81,10 +87,13 @@ export function needsPct(simContext: unknown): Record<string, number> {
   const raw = (simContext as Record<string, unknown>).needs
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return out
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    const n = typeof v === 'number' ? v : Number(v)
-    if (Number.isFinite(n)) out[k.toLowerCase()] = n
+    if (typeof v === 'number' && Number.isFinite(v)) out[k.toLowerCase()] = v
   }
   return out
+}
+
+export function hasCriticalNeed(simContext: unknown, critical: number): boolean {
+  return Object.values(needsPct(simContext)).some((value) => value < critical)
 }
 
 export interface ScoreOptions {
@@ -102,7 +111,7 @@ export function scoreAction(
 ): number {
   const { comfort = 55, critical = 20, recentIds = [] } = opts
   let score = 1
-  for (const commodity of action.commodities ?? []) {
+  for (const commodity of action.commodities) {
     const level = needs[commodity.toLowerCase()]
     if (level === undefined) continue
     if (level < critical) score += 100 + (critical - level)
@@ -123,7 +132,7 @@ export interface RankOptions extends ScoreOptions {
 export function rankActions(
   actions: readonly AvailableAction[], simContext: unknown, opts: RankOptions = {},
 ): AvailableAction[] {
-  const { limit = 12, extraBlocked = [], ...scoreOpts } = opts
+  const { limit = Number.POSITIVE_INFINITY, extraBlocked = [], ...scoreOpts } = opts
   const needs = needsPct(simContext)
   return actions
     .filter((a) => !isBlocked(a, extraBlocked))
@@ -133,27 +142,38 @@ export function rankActions(
     .map((x) => x.a)
 }
 
-/** The drive layer's pick: highest utility, or null when nothing clears `threshold`. */
+/**
+ * The drive layer serves the single lowest visible motive first. Utility and novelty may choose
+ * between safe actions for that motive, but can never redirect survival toward a less-critical
+ * need.
+ */
 export function bestAction(
   actions: readonly AvailableAction[], simContext: unknown,
   opts: RankOptions & { threshold: number },
 ): AvailableAction | null {
-  const ranked = rankActions(actions, simContext, { ...opts, limit: 1 })
-  const top = ranked[0]
-  if (top === undefined) return null
   const needs = needsPct(simContext)
-  return scoreAction(top, needs, opts) >= opts.threshold ? top : null
-}
+  const lowest = Object.entries(needs).reduce<[string, number] | null>(
+    (selected, current) => {
+      if (selected === null) return current
+      if (current[1] < selected[1]) return current
+      if (current[1] > selected[1]) return selected
+      return current[0] < selected[0] ? current : selected
+    },
+    null,
+  )
+  if (lowest === null) return null
 
-/** Coerce the mod's payload into models, dropping malformed entries rather than throwing. */
-export function parseActions(raw: unknown): AvailableAction[] {
-  if (!Array.isArray(raw)) return []
-  const out: AvailableAction[] = []
-  for (const item of raw) {
-    const parsed = availableActionSchema.safeParse(item)
-    if (parsed.success) out.push(parsed.data)
-  }
-  return out
+  const [motive] = lowest
+  const { extraBlocked = [] } = opts
+  const candidates = actions.filter((action) =>
+    !isBlocked(action, extraBlocked)
+    && action.commodities.some((commodity) => commodity.toLowerCase() === motive),
+  )
+  const top = candidates
+    .map((action, index) => ({ action, index, score: scoreAction(action, needs, opts) }))
+    .sort((left, right) => (right.score - left.score) || (left.index - right.index))[0]
+  if (top === undefined) return null
+  return top.score >= opts.threshold ? top.action : null
 }
 
 /* ─── Prompt menu + the single dynamic tool ────────────────────────────────── */
@@ -183,10 +203,10 @@ export function buildActTool(actions: readonly AvailableAction[]) {
           type: 'string',
           description:
             'One sentence, present tense, in your own voice — what you want and why, e.g. ' +
-            '"want to watch tv because I\'m bored". No menu labels, no clock or game words.',
+            '"want to watch tv because I\'m bored". No menu labels, clocks, or technical jargon.',
         },
       },
-      required: ['action_id'],
+      required: ['action_id', 'reason'],
     },
   } as const
 }
@@ -223,8 +243,86 @@ export function safeActCalls(
   toolCalls: readonly ToolCall[] | null | undefined, actions: readonly AvailableAction[],
 ): ToolCall[] {
   const valid = new Set(actions.map((a) => a.id))
-  const acts = (toolCalls ?? []).filter(
-    (tc) => tc.name === 'act' && valid.has(String(tc.args?.action_id ?? '')),
-  )
-  return acts.slice(0, 1)
+  return (toolCalls ?? [])
+    .filter((candidate) =>
+      candidate.name === 'act'
+      && typeof candidate.args?.action_id === 'string'
+      && valid.has(candidate.args.action_id))
+    .slice(0, 1)
+}
+
+export type AutonomousOutput =
+  | { kind: 'act'; call: ToolCall; sentence: string }
+  | { kind: 'noop'; sentence: string }
+  | { kind: 'rejected_action'; sentence: string }
+  | { kind: 'malformed'; error: string }
+
+/** Interpret authored model output after the safety boundary, identically on initial and resume. */
+export function interpretAutonomousOutput(
+  text: string | null | undefined,
+  toolCalls: readonly ToolCall[] | null | undefined,
+  actions: readonly AvailableAction[],
+): AutonomousOutput {
+  const safe = safeActCalls(toolCalls, actions)
+  const selected = safe[0]
+  if (selected !== undefined) {
+    const reason = typeof selected.args?.reason === 'string' ? selected.args.reason.trim() : ''
+    return reason === ''
+      ? { kind: 'malformed', error: 'act call missing authored reason' }
+      : { kind: 'act', call: selected, sentence: reason }
+  }
+
+  const authoredAct = (toolCalls ?? []).find((candidate) => candidate.name === 'act')
+  if (authoredAct !== undefined) {
+    const actionId = typeof authoredAct.args?.action_id === 'string'
+      ? authoredAct.args.action_id.trim()
+      : ''
+    if (actionId === '') {
+      return { kind: 'malformed', error: 'act call missing action id' }
+    }
+    const reason = typeof authoredAct.args?.reason === 'string'
+      ? authoredAct.args.reason.trim()
+      : ''
+    return reason === ''
+      ? { kind: 'malformed', error: 'unoffered act call missing authored reason' }
+      : { kind: 'rejected_action', sentence: reason }
+  }
+
+  if ((toolCalls ?? []).length > 0) {
+    return { kind: 'malformed', error: 'unexpected tool call' }
+  }
+
+  const sentence = text?.trim() ?? ''
+  return sentence === ''
+    ? { kind: 'malformed', error: 'noop missing authored sentence' }
+    : { kind: 'noop', sentence }
+}
+
+export type SurvivalFallbackCause =
+  | 'budget'
+  | 'rate_cap'
+  | 'provider_error'
+  | 'model_unavailable'
+  | 'critical_noop'
+
+export type SurvivalFallbackOutcome = 'drive' | 'budget'
+
+/** Research outcome when the deterministic survival layer does find an executable action. */
+export function survivalFallbackOutcome(cause: SurvivalFallbackCause): SurvivalFallbackOutcome {
+  switch (cause) {
+    case 'budget':
+    case 'rate_cap':
+      return 'budget'
+    case 'provider_error':
+    case 'model_unavailable':
+    case 'critical_noop':
+      return 'drive'
+  }
+}
+
+export function survivalFallbackDetail(
+  cause: SurvivalFallbackCause,
+  detail?: string | null,
+): string {
+  return detail ? `fallback:${cause}: ${detail}` : `fallback:${cause}`
 }

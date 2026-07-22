@@ -10,7 +10,9 @@
 import os
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8765"
-TIMEOUT_S = 25  # ts4script waits up to 25s; the server enforces provider timeouts internally
+# Fixed current-contract transport limit. The server stops all generative work at 20s so fallback,
+# durable settlement, and the response can finish before this connection closes.
+TIMEOUT_S = 25
 USER_AGENT = "ts4script/1.0"
 
 
@@ -41,7 +43,7 @@ def ensure_home():
     opens the file that appeared and pastes.
 
     NEVER overwrites an existing file: an empty write here would destroy a working key. The empty
-    file is also not a false positive for "configured" — `_read_token()` checks the CONTENTS, not
+    file is also not a false positive for "configured" — `_read_api_key()` checks the CONTENTS, not
     existence, so an empty file still raises the same "no key" error naming this path.
     """
     home = sims4ai_home()

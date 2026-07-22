@@ -6,8 +6,7 @@
  * produces an empty Sim list and no error anywhere. Rendering the email turns that into something
  * a person can notice.
  *
- * Renders nothing at all when auth is not configured — a single-user local install has no account
- * to display, and a dangling "Sign out" that does nothing is worse than no control.
+ * Renders nothing until a signed-in account is available.
  */
 'use client'
 

@@ -21,7 +21,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 
 /** True when this process is a Linux process inside WSL with the Windows drive mounted. */
 function underWsl(): boolean {
@@ -60,7 +60,7 @@ function windowsHomeFromWsl(): string | null {
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim()
 
-    if (path === '' || !existsSync(path)) return null
+    if (path === '' || !existsSync(/* turbopackIgnore: true */ path)) return null
     return path
   } catch {
     return null
@@ -128,57 +128,6 @@ export function gameHome(): GameHome {
 
 /* ─── The Mods folder ──────────────────────────────────────────────────────── */
 
-/**
- * The repo root, found by walking up from this process's cwd looking for the mod source.
- *
- * Next runs with cwd = `apps/control-plane`, so nothing here can assume the repo root is cwd. A
- * hardcoded `../..` would be correct today and silently wrong the first time the app moves.
- */
-export function repoRoot(): string | null {
-  let dir = process.cwd()
-  for (let i = 0; i < 6; i += 1) {
-    if (existsSync(join(dir, 'sims4_ai_mod', 'ai_sim_mod'))) return dir
-    const parent = dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  return null
-}
-
-/** The built `.ts4script`, or null if `make build-mod` has not been run. */
-export function modArtifact(): string | null {
-  const root = repoRoot()
-  if (root === null) return null
-  const file = join(root, 'sims4_ai_mod', 'Sims4AI.ts4script')
-  return existsSync(file) ? file : null
-}
-
-/**
- * True when mod source has changed since the artifact was built.
- *
- * The server CANNOT build the mod — that needs Python 3.7, which is the whole reason
- * `make python37` exists. So Install copies whatever `make build-mod` last produced. Without this
- * check, editing the mod and pressing Install reports success while silently shipping the previous
- * build, and the symptom is a fix that "did not work" for reasons nothing explains.
- *
- * Conservative: unreadable timestamps mean NOT stale, so this can only ever add a warning, never
- * block an install that would have worked.
- */
-export function modArtifactIsStale(): boolean {
-  const root = repoRoot()
-  const artifact = modArtifact()
-  if (root === null || artifact === null) return false
-  try {
-    const builtAt = statSync(artifact).mtimeMs
-    const src = join(root, 'sims4_ai_mod', 'ai_sim_mod')
-    return readdirSync(src)
-      .filter((f) => f.endsWith('.py'))
-      .some((f) => statSync(join(src, f)).mtimeMs > builtAt)
-  } catch {
-    return false
-  }
-}
-
 export interface ModsProbe {
   platform: NodeJS.Platform
   /** Home of the OS running the SERVER. */
@@ -226,7 +175,6 @@ export function modsCandidates(probe: ModsProbe, listDir: (d: string) => string[
   if (probe.winHome !== null) {
     out.push(
       join(probe.winHome, TAIL),
-      join(probe.winHome, 'Sims4Local', 'Mods'),
       join(probe.winHome, 'OneDrive', TAIL),
     )
   }
@@ -236,7 +184,9 @@ export function modsCandidates(probe: ModsProbe, listDir: (d: string) => string[
 
 function safeList(dir: string): string[] {
   try {
-    return readdirSync(dir)
+    // These are player-machine paths discovered only at request time. They are not application
+    // dependencies and must not become output-file-tracing roots.
+    return readdirSync(/* turbopackIgnore: true */ dir)
   } catch {
     return []
   }
@@ -247,7 +197,7 @@ export function modsDir(): string | null {
   const override = process.env.SIMS4AI_MODS_DIR
   if (override !== undefined && override.trim() !== '') {
     const dir = override.trim()
-    return existsSync(dir) ? dir : null
+    return existsSync(/* turbopackIgnore: true */ dir) ? dir : null
   }
 
   const candidates = modsCandidates(
@@ -262,7 +212,7 @@ export function modsDir(): string | null {
 
   for (const dir of candidates) {
     try {
-      if (statSync(dir).isDirectory()) return dir
+      if (statSync(/* turbopackIgnore: true */ dir).isDirectory()) return dir
     } catch {
       // Not there, or not readable. Next candidate.
     }

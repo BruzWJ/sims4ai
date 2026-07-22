@@ -12,8 +12,8 @@
  * ─── THE AGE STRING ─────────────────────────────────────────────────────────
  * The mod sends `str(sim_info.age)`, which is the enum repr — `"Age.TEEN"`, `"Age.YOUNGADULT"`
  * (one word, no underscore), `"Age.ADULT"`. The server has never parsed this before, so any stage
- * logic built on a bare `"Teen"` would have silently never fired. `memoryStageOrdinal` strips an
- * optional `Age.` prefix and uppercases, so it also accepts the bare forms older code/tests use.
+ * logic built on a bare `"Teen"` would have silently never fired. `memoryStageOrdinal` therefore
+ * requires the exact enum representation instead of maintaining a second legacy wire contract.
  *
  * ─── ORDER IS NOT THE ENUM VALUE ────────────────────────────────────────────
  * The raw `Age` enum ints are NOT monotonic with life order (`INFANT = 128` is greater than
@@ -42,7 +42,9 @@ const AGE_TO_ORDINAL: Record<string, number> = {
  */
 export function memoryStageOrdinal(ageStr: unknown): number | null {
   if (typeof ageStr !== 'string') return null
-  const key = ageStr.replace(/^Age\./, '').toUpperCase()
+  const match = /^Age\.([A-Z]+)$/.exec(ageStr)
+  if (match === null) return null
+  const key = match[1]!
   const o = AGE_TO_ORDINAL[key]
   return o === undefined ? null : o
 }

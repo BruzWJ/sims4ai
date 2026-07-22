@@ -21,6 +21,8 @@
  * already-owned Sim adopts nothing.
  */
 import { db } from '../../../../../../packages/db/index'
+import { z } from 'zod'
+
 import { claimOwnership, resolveTenant } from '../../../../lib/auth'
 import { registerSim } from '../../../../lib/control'
 
@@ -36,97 +38,83 @@ const json = (body: unknown, status: number): Response =>
 /** Guards a household big enough to be a mistake or an attack rather than a family. */
 const MAX_SIMS = 64
 
-interface HouseholdBody {
-  player_id?: unknown
-  household_id?: unknown
-  household_name?: unknown
-  sims?: unknown
-}
+const playerIdSchema = z.string().regex(/^player-[0-9a-f]{32}$/)
+const simIdSchema = z.string().regex(/^[1-9]\d*$/)
+const householdIdSchema = z.string().regex(/^[1-9]\d*$/).nullable()
 
-interface RosterEntry {
-  simId: string
-  simName: string | null
-}
+const rosterEntrySchema = z.strictObject({
+  sim_id: simIdSchema,
+  sim_name: z.string().min(1).nullable(),
+})
 
-/** Tolerant of the mod's shape, like every other reader of game-supplied data. */
-function parseRoster(raw: unknown): RosterEntry[] {
-  if (!Array.isArray(raw)) return []
-  const out: RosterEntry[] = []
-  const seen = new Set<string>()
-  for (const item of raw) {
-    if (typeof item !== 'object' || item === null) continue
-    const rec = item as Record<string, unknown>
-    const simId = typeof rec['sim_id'] === 'string' ? rec['sim_id'] : String(rec['sim_id'] ?? '')
-    // "0" is the mod's "no Sim" sentinel — registering it would create one shared life that every
-    // id-less Sim in every household writes into.
-    if (simId === '' || simId === '0' || seen.has(simId)) continue
-    seen.add(simId)
-    const name = rec['sim_name']
-    out.push({ simId, simName: typeof name === 'string' && name !== '' ? name : null })
-    if (out.length >= MAX_SIMS) break
-  }
-  return out
-}
+const householdBodySchema = z.strictObject({
+  player_id: playerIdSchema,
+  household_id: householdIdSchema,
+  household_name: z.string().min(1).max(120).nullable(),
+  sims: z.array(rosterEntrySchema).min(1).max(MAX_SIMS).superRefine((sims, ctx) => {
+    const seen = new Set<string>()
+    for (const [index, sim] of sims.entries()) {
+      if (seen.has(sim.sim_id)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [index, 'sim_id'],
+          message: 'sim_id must be unique within a household roster',
+        })
+      }
+      seen.add(sim.sim_id)
+    }
+  }),
+})
 
 export async function POST(req: Request): Promise<Response> {
   const tenant = await resolveTenant(req)
   if (tenant === null) {
-    return json({ error: { code: 'AUTH_TOKEN_MISMATCH', message: 'invalid or missing API key' } }, 401)
+    return json({ error: { code: 'AUTH_KEY_MISMATCH', message: 'invalid or missing API key' } }, 401)
   }
 
-  let raw: HouseholdBody
+  let raw: unknown
   try {
-    raw = (await req.json()) as HouseholdBody
+    raw = await req.json()
   } catch {
     return json({ error: { code: 'INVALID_JSON', message: 'body is not JSON' } }, 400)
   }
 
-  const playerId = typeof raw.player_id === 'string' ? raw.player_id : ''
-  if (playerId === '') {
-    return json({ error: { code: 'INVALID_REQUEST', message: 'player_id is required' } }, 400)
+  const parsed = householdBodySchema.safeParse(raw)
+  if (!parsed.success) {
+    return json({
+      error: { code: 'INVALID_REQUEST', message: 'invalid household roster' },
+    }, 400)
   }
 
-  // Grouping only. Identity stays (player_id, sim_id), so a Sim that moves house keeps its life.
-  const householdId = typeof raw.household_id === 'string' ? raw.household_id : ''
-  const householdName = typeof raw.household_name === 'string' ? raw.household_name.slice(0, 120) : ''
+  const { player_id: playerId, household_id: householdId, household_name: householdName } = parsed.data
 
-  const roster = parseRoster(raw.sims)
+  const owned = await claimOwnership(db, tenant, playerId)
+  if (!owned.ok) {
+    return json({ error: { code: 'NOT_YOUR_SIM', message: 'this game install belongs to another account' } }, 403)
+  }
 
-  // One upsert per Sim rather than one statement: `registerSim` already carries the ownership and
-  // name-preservation rules, and a second bulk path would be a second place for them to drift.
-  // Households are small; this is a handful of indexed upserts on a primary key.
-  const sims: { sim_id: string; status: string; configured: boolean }[] = []
-  for (const entry of roster) {
-    try {
-      // OWNERSHIP FIRST. `registerSim`'s upsert protects the `user_id` column — it COALESCEs, so a
-      // second tenant cannot take a Sim — but it still writes `sim_name`. Without this gate a
-      // valid key could rename another tenant's Sims by naming their ids, which is exactly what
-      // the first cross-tenant test of this endpoint did: HTTP 200, and the victim's Sim came back
-      // called "Stolen". The events path has always claimed before registering; this endpoint was
-      // written without it.
-      const owned = await claimOwnership(db, tenant, playerId, entry.simId)
-      if (!owned.ok) continue
-
+  // The roster is one fact, so register it in one transaction. A malformed or failed row must not
+  // leave a partial household in which some members can be configured and others do not exist.
+  const sims = await db.transaction(async (tx) => {
+    const registered: { sim_id: string; status: string }[] = []
+    for (const entry of parsed.data.sims) {
       const config = await registerSim(
-        db,
-        { playerId, simId: entry.simId },
+        tx,
+        tenant.userId,
+        { playerId, simId: entry.sim_id },
         {
-          simName: entry.simName,
-          userId: tenant.userId,
-          householdId: householdId === '' ? null : householdId,
-          householdName: householdName === '' ? null : householdName,
+          simName: entry.sim_name,
+          householdId,
+          householdName,
         },
       )
-      sims.push({
-        sim_id: entry.simId,
+      registered.push({
+        sim_id: entry.sim_id,
         status: config.status,
-        configured: config.model !== null,
       })
-    } catch (e) {
-      // One malformed Sim must not cost the rest of the household its registration.
-      console.error('[household] failed to register', entry.simId, e)
     }
-  }
+    return registered
+  })
 
   // The roster comes back so the mod can see what the server made of it — a Sim that registered
   // but is `unconfigured` is waiting on a human in the control plane, which is exactly the state

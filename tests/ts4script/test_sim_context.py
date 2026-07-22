@@ -81,13 +81,56 @@ def test_build_context_dict_has_required_keys(fake_sims4):
 
     ctx = sc.build_context_dict(sim_info)
     assert ctx["sim_name"] == "Bella Goth"
-    assert ctx["sim_id"] == 1234
+    assert ctx["sim_id"] == "1234"
     assert ctx["age"] == "Adult"
     assert ctx["mood"]["name"] == "Neutral"
     assert isinstance(ctx["needs"], dict)
     assert isinstance(ctx["traits"], list)
     assert isinstance(ctx["queued_actions"], list)
     assert "current_action" in ctx
+
+
+def test_world_clock_uses_one_numeric_current_shape_without_weekday_capping(
+        fake_sims4, monkeypatch):
+    import ai_sim_mod.sim_context as sc
+    importlib.reload(sc)
+
+    now = type("Now", (), {
+        "day": lambda self: 13,
+        "hour": lambda self: 7,
+        "minute": lambda self: 5,
+        "absolute_ticks": lambda self: 987654,
+    })()
+    clock = type("Clock", (), {
+        "clock_speed": type("Speed", (), {"value": 3})(),
+        "now": lambda self: now,
+    })()
+    manager = type("Manager", (), {"get_first_client": lambda self: None})()
+    monkeypatch.setattr(sc, "services", types.SimpleNamespace(
+        game_clock_service=lambda: clock,
+        client_manager=lambda: manager,
+    ))
+
+    world = sc._get_world_state()
+
+    assert world["day"] == 13
+    assert world["sim_time"] == "07:05"
+    assert world["abs_ticks"] == 987654
+    assert world["game_speed"] == 3
+
+
+def test_world_clock_uses_explicit_nulls_when_the_clock_is_unavailable(
+        fake_sims4, monkeypatch):
+    import ai_sim_mod.sim_context as sc
+    importlib.reload(sc)
+    monkeypatch.setattr(sc, "services", None)
+
+    assert sc._get_world_state() == {
+        "day": None,
+        "sim_time": None,
+        "abs_ticks": None,
+        "game_speed": 1,
+    }
 
 
 # ── household roster: every Sim, spawned or not ──────────────────────────────
@@ -127,8 +170,8 @@ def test_roster_includes_a_sim_that_is_not_spawned(fake_sims4, monkeypatch):
     import ai_sim_mod.sim_context as sc
     importlib.reload(sc)
     _stub_household(monkeypatch, sc, [
-        _Info("1001", "Bella", "Goth", instanced=True),
-        _Info("1002", "Mortimer", "Goth", instanced=False),   # at work, no Sim instance
+        _Info(1001, "Bella", "Goth", instanced=True),
+        _Info(1002, "Mortimer", "Goth", instanced=False),   # at work, no Sim instance
     ])
 
     roster = sc.household_roster()
@@ -137,25 +180,53 @@ def test_roster_includes_a_sim_that_is_not_spawned(fake_sims4, monkeypatch):
     assert roster[1]["sim_name"] == "Mortimer Goth"
 
 
-def test_roster_drops_the_no_sim_sentinel(fake_sims4, monkeypatch):
-    # "0" is the mod's "no active Sim" marker. Registering it would create one shared life that
-    # every id-less Sim in every household writes into.
+def test_roster_fails_closed_for_a_non_native_sim_id(fake_sims4, monkeypatch):
     import ai_sim_mod.sim_context as sc
     importlib.reload(sc)
-    _stub_household(monkeypatch, sc, [_Info("0", "", ""), _Info("1003", "Cassandra", "Goth")])
+    _stub_household(monkeypatch, sc, [_Info("1003", "Cassandra", "Goth")])
 
-    assert [r["sim_id"] for r in sc.household_roster()] == ["1003"]
+    assert sc.household_roster() is None
+    assert sc.contract_healthy("household_roster") is False
 
 
-def test_roster_is_empty_rather_than_wrong_when_the_game_is_unreadable(fake_sims4, monkeypatch):
-    # An unreadable household must leave the server's record alone. `lifecycle._sync_household`
-    # skips the POST on an empty roster, so returning [] is what prevents a transient read failure
-    # from wiping a known household.
+def test_roster_failure_is_distinct_from_a_successfully_empty_household(fake_sims4, monkeypatch):
     import ai_sim_mod.sim_context as sc
     importlib.reload(sc)
     monkeypatch.setattr(sc, "services", None)
 
+    assert sc.household_roster() is None
+    assert sc.contract_healthy("household_roster") is False
+
+    household = type("HH", (), {"sim_info_gen": lambda self: iter(())})()
+    monkeypatch.setattr(sc, "services", type("S", (), {
+        "active_household": lambda self: household,
+    })())
     assert sc.household_roster() == []
+    assert sc.contract_healthy("household_roster") is True
+
+
+def test_roster_uses_only_sim_info_gen_and_never_reads_compatibility_attributes(
+        fake_sims4, monkeypatch):
+    import ai_sim_mod.sim_context as sc
+    importlib.reload(sc)
+
+    class Household:
+        @property
+        def sim_infos(self):
+            raise AssertionError("compatibility attribute must not be read")
+
+        @property
+        def _sim_infos(self):
+            raise AssertionError("private compatibility attribute must not be read")
+
+        def sim_info_gen(self):
+            return iter([_Info(1004, "Alex", "Goth")])
+
+    household = Household()
+    monkeypatch.setattr(sc, "services", type("S", (), {
+        "active_household": lambda self: household,
+    })())
+    assert [row["sim_id"] for row in sc.household_roster()] == ["1004"]
 
 
 def test_household_identity_is_read_for_grouping(fake_sims4, monkeypatch):

@@ -3,9 +3,8 @@
  * cheats, so it is the only thing standing between "a Sim appeared in a household" and "a Sim is
  * spending the operator's money".
  *
- *   PATCH { model?, budgetUsd?, provider?, maxLlmCallsPerHour?, minResponseIntervalS?, heartbeatIntervalS?,
- *           profile?, goals?, routine? }                                  configure
- *   POST  { ...same }                                                     configure
+ *   PATCH { model?, budgetUsd?, provider?, maxLlmCallsPerHour?, minResponseIntervalS?,
+ *           memoryFlushIntervalDays?, soulReflectionIntervalDays? }        configure
  *   POST  { action: 'start' | 'stop' }                                    run control
  *
  * Human path: better-auth session only. See the header of ../../route.ts for why `resolveTenant`
@@ -13,13 +12,14 @@
  */
 import { z } from 'zod'
 
-import { claimOwnership } from '../../../../../../lib/auth'
+import { verifyOwnership } from '../../../../../../lib/auth'
 import { getSessionUser } from '../../../../../../lib/better-auth'
 import {
   configureSim,
-  listSims,
+  getSim,
   setSimStatus,
   type SimConfig,
+  type SimConfigChanges,
   type SimScope,
 } from '../../../../../../lib/control'
 import { db } from '../../../../../../../../packages/db/index'
@@ -31,19 +31,6 @@ interface RouteContext {
   params: Promise<{ playerId: string; simId: string }>
 }
 
-/* ─── who is asking ────────────────────────────────────────────────────────── */
-
-/**
- * DUPLICATED from app/api/control/sims/route.ts (and app/(control)/sims/page.tsx) because a
- * `route.ts` may not export anything but request handlers. The policy itself is a single call to
- * `getSessionUser()`; only the plumbing is copied. There is no anonymous caller: every Sim is
- * scoped to an account, so no session means 401.
- */
-async function controlUser(req: Request): Promise<{ userId: string } | null> {
-  const userId = await getSessionUser(req)
-  return userId === null ? null : { userId }
-}
-
 /**
  * Confirm this human may touch this Sim, and hand back its current row.
  *
@@ -51,33 +38,25 @@ async function controlUser(req: Request): Promise<{ userId: string } | null> {
  * storage layer and do not know about tenants. Without this gate any signed-in user could
  * configure, start and bill any other user's Sim just by naming its ids, which are not secret.
  *
- * `claimOwnership` first, because it is the same first-come rule the mod's path applies: it
- * adopts a row whose `user_id` is still NULL (a Sim the mod registered before auth was
- * configured) and refuses one that belongs to somebody else. It returns ok for a row that does
- * not exist at all, so existence is established separately below — a Sim the game has never sent
- * an event for is a 404 here, not an invitation to conjure one. That keeps the UI honest about
- * the actual flow: the mod registers Sims, the human configures them.
+ * Ownership is established only by the authenticated household roster sync. This route verifies
+ * that binding without creating one, so a signed-in user cannot reserve an arbitrary player id by
+ * visiting a guessed URL before the real game install synchronizes.
  *
  * Runs BEFORE the body is validated, deliberately: authorization should not depend on the shape
- * of a payload we may be about to reject. That is safe because the only write `claimOwnership`
- * performs is the idempotent adoption of a row this caller is already entitled to adopt.
+ * of a payload we may be about to reject.
  */
 type Authorized = { ok: true; sim: SimConfig } | { ok: false; status: 403 | 404; error: string }
 
 async function authorize(user: { userId: string }, scope: SimScope): Promise<Authorized> {
-  const claim = await claimOwnership(db, { userId: user.userId }, scope.playerId, scope.simId)
-  if (!claim.ok) return { ok: false, status: 403, error: 'that Sim belongs to another account' }
+  const owned = await verifyOwnership(db, { userId: user.userId }, scope.playerId)
+  if (!owned.ok) return { ok: false, status: 403, error: 'that Sim belongs to another account' }
 
-  // Re-read through `listSims` rather than querying `sim.config` directly, so the scoping rule
-  // that decides what this user may SEE is the same one that decides what they may CHANGE.
-  const sim = (await listSims(db, user.userId)).find(
-    (s) => s.playerId === scope.playerId && s.simId === scope.simId,
-  )
-  if (sim === undefined) {
+  const sim = await getSim(db, user.userId, scope)
+  if (sim === null) {
     return {
       ok: false,
       status: 404,
-      error: 'no such Sim — it registers itself the first time the game sends an event for it',
+      error: 'no such Sim — load its household in the game so the roster can synchronize',
     }
   }
   return { ok: true, sim }
@@ -86,40 +65,31 @@ async function authorize(user: { userId: string }, scope: SimScope): Promise<Aut
 /* ─── request body ─────────────────────────────────────────────────────────── */
 
 /**
- * `budgetUsd` is a STRING here and stays one all the way to `numeric(12,4)` — PORTING.md A1.
- * `z.number()` would have been the natural choice and is precisely the bug: it drags money
- * through a float, and the error compounds across thousands of calls. A client that sends a JSON
- * number is still accepted (A1 also says be tolerant on input), but it is converted with
- * `String()` and never with arithmetic.
+ * `budgetUsd` is a STRING here and stays one all the way to `numeric(12,4)` — ARCHITECTURE.md §7.
+ * A JSON number is a different contract and is rejected before money can pass through a float.
  */
 
+/** Plain decimal only, within numeric(12,4). No exponents, signs, or whitespace. */
+const DECIMAL = /^\d{1,8}(\.\d{1,4})?$/
+
+const canonicalText = (max: number) => z.string().min(1).max(max).refine(
+  (value) => value === value.trim(),
+  'must not have surrounding whitespace',
+)
+
 const configureBody = z.strictObject({
-  model: z.string().max(200).nullable().optional(),
-  provider: z.string().max(100).nullable().optional(),
+  model: canonicalText(200).nullable().optional(),
+  provider: canonicalText(100).nullable().optional(),
   maxLlmCallsPerHour: z.number().int().min(1).max(100_000).nullable().optional(),
   // 0 is not a valid pace — it means "no gate", which is what `null` says unambiguously.
   minResponseIntervalS: z.number().int().min(1).max(86_400).nullable().optional(),
-  heartbeatIntervalS: z.number().int().min(1).max(86_400).nullable().optional(),
-  budgetUsd: z.union([z.string(), z.number()]).nullable().optional(),
+  memoryFlushIntervalDays: z.number().int().min(1).max(10_000).optional(),
+  soulReflectionIntervalDays: z.number().int().min(1).max(10_000).optional(),
+  budgetUsd: z.string().regex(DECIMAL).nullable().optional(),
   // NO profile/goals/routine. The soul is the AGENT's, not the operator's: a human editing it
   // would be authoring the personality the experiment exists to observe. Humans can read it in
-  // /sims; only the Sim may change it. Rejected here rather than ignored, so a stale client that
-  // still sends them fails loudly instead of appearing to save.
-})
-
-/** Plain decimal only, within numeric(12,4). No exponents, no signs, no `Infinity`. */
-const DECIMAL = /^\d{1,8}(\.\d{1,4})?$/
-const INVALID = Symbol('invalid budget')
-
-function normalizeBudget(value: string | number | null): string | null | typeof INVALID {
-  if (value === null) return null
-  // String(5.5) === '5.5' — no arithmetic, so nothing is rounded that was not already rounded by
-  // the client's own JSON encoder. `1e21` stringifies to '1e+21' and is rejected below rather
-  // than being silently stored as something Postgres reads differently.
-  const text = (typeof value === 'number' ? String(value) : value).trim()
-  if (text === '') return null
-  return DECIMAL.test(text) ? text : INVALID
-}
+  // /sims; only the Sim may change it. Rejected here rather than ignored.
+}).refine((body) => Object.keys(body).length > 0, 'at least one setting is required')
 
 /**
  * Build the patch from the keys that were ACTUALLY PRESENT.
@@ -128,24 +98,27 @@ function normalizeBudget(value: string | number | null): string | null | typeof 
  * `'model' in fields`, and `in` is true for a key explicitly set to `undefined`. So the obvious
  * spread —
  *
- *     configureSim(db, scope, { model: body.model, budgetUsd: body.budgetUsd })
+ *     configureSim(db, userId, scope, { model: body.model, budgetUsd: body.budgetUsd })
  *
  * — turns a PATCH of `{ budgetUsd: '5' }` into `model = NULL`, because `body.model` is undefined,
  * the key exists, and `undefined ?? null` is null. That wipes the model off a Sim while leaving
  * its status alone: `status = CASE WHEN status = 'unconfigured' AND … END` does not demote a
- * `running` row, so the result is a Sim the UI shows as running that can never call a model
+ * `enabled` row, so the result is a Sim the UI shows as enabled that can never call a model
  * again. Assign only what was sent.
  */
-function toFields(body: z.infer<typeof configureBody>, budget: string | null): Partial<SimConfig> {
-  const fields: Partial<SimConfig> = {}
-  if (body.model !== undefined) fields.model = body.model === null ? null : body.model.trim() || null
-  if (body.provider !== undefined) {
-    fields.provider = body.provider === null ? null : body.provider.trim() || null
-  }
+function toFields(body: z.infer<typeof configureBody>): SimConfigChanges {
+  const fields: SimConfigChanges = {}
+  if (body.model !== undefined) fields.model = body.model
+  if (body.provider !== undefined) fields.provider = body.provider
   if (body.maxLlmCallsPerHour !== undefined) fields.maxLlmCallsPerHour = body.maxLlmCallsPerHour
   if (body.minResponseIntervalS !== undefined) fields.minResponseIntervalS = body.minResponseIntervalS
-  if (body.heartbeatIntervalS !== undefined) fields.heartbeatIntervalS = body.heartbeatIntervalS
-  if (body.budgetUsd !== undefined) fields.budgetUsd = budget
+  if (body.memoryFlushIntervalDays !== undefined) {
+    fields.memoryFlushIntervalDays = body.memoryFlushIntervalDays
+  }
+  if (body.soulReflectionIntervalDays !== undefined) {
+    fields.soulReflectionIntervalDays = body.soulReflectionIntervalDays
+  }
+  if (body.budgetUsd !== undefined) fields.budgetUsd = body.budgetUsd
 
   return fields
 }
@@ -153,18 +126,18 @@ function toFields(body: z.infer<typeof configureBody>, budget: string | null): P
 /* ─── handlers ─────────────────────────────────────────────────────────────── */
 
 export async function PATCH(req: Request, ctx: RouteContext) {
-  return handle(req, ctx, 'configure-only')
+  return handle(req, ctx, 'configure')
 }
 
 export async function POST(req: Request, ctx: RouteContext) {
-  return handle(req, ctx, 'configure-or-act')
+  return handle(req, ctx, 'run-control')
 }
 
 const actionBody = z.strictObject({ action: z.enum(['start', 'stop']) })
 
-async function handle(req: Request, ctx: RouteContext, kind: 'configure-only' | 'configure-or-act') {
-  const user = await controlUser(req)
-  if (user === null) return Response.json({ error: 'not signed in' }, { status: 401 })
+async function handle(req: Request, ctx: RouteContext, kind: 'configure' | 'run-control') {
+  const userId = await getSessionUser(req)
+  if (userId === null) return Response.json({ error: 'not signed in' }, { status: 401 })
 
   const { playerId, simId } = await ctx.params
   const scope: SimScope = { playerId, simId }
@@ -174,15 +147,15 @@ async function handle(req: Request, ctx: RouteContext, kind: 'configure-only' | 
     return Response.json({ error: 'expected a JSON object body' }, { status: 400 })
   }
 
-  const auth = await authorize(user, scope)
+  const auth = await authorize({ userId }, scope)
   if (!auth.ok) return Response.json({ error: auth.error }, { status: auth.status })
 
-  if (kind === 'configure-or-act' && 'action' in raw) {
+  if (kind === 'run-control') {
     const parsed = actionBody.safeParse(raw)
     if (!parsed.success) {
       return Response.json({ error: "action must be 'start' or 'stop'" }, { status: 400 })
     }
-    return runControl(scope, parsed.data.action)
+    return runControl(scope, parsed.data.action, userId)
   }
 
   return configure(scope, auth.sim, raw)
@@ -197,19 +170,11 @@ async function configure(scope: SimScope, current: SimConfig, raw: unknown) {
     )
   }
 
-  const budget = normalizeBudget(parsed.data.budgetUsd ?? null)
-  if (budget === INVALID) {
-    return Response.json(
-      { error: 'budgetUsd must be a plain decimal like "5" or "12.5000" (max 4 decimal places)' },
-      { status: 400 },
-    )
-  }
+  const fields = toFields(parsed.data)
 
-  const fields = toFields(parsed.data, budget)
-
-  // Clearing the model of a RUNNING Sim would leave it running with nothing to call.
-  // `configureSim` promotes unconfigured → ready but never demotes, so it cannot catch this
-  // itself. Refuse loudly instead of creating a row whose status lies (PORTING.md F2).
+  // Clearing the model of an enabled Sim would leave it enabled with nothing to call.
+  // `configureSim` promotes unconfigured → paused but never demotes, so it cannot catch this
+  // itself. Refuse loudly instead of creating a row whose status lies (ARCHITECTURE.md §9).
   if (fields.model === null && current.status === 'enabled') {
     return Response.json(
       { error: 'stop the Sim before removing its model' },
@@ -217,12 +182,14 @@ async function configure(scope: SimScope, current: SimConfig, raw: unknown) {
     )
   }
 
-  const updated = await configureSim(db, scope, fields)
+  const updated = await configureSim(db, current.userId, scope, fields)
   return Response.json({ sim: updated })
 }
 
-async function runControl(scope: SimScope, action: 'start' | 'stop') {
-  const updated = await setSimStatus(db, scope, action === 'start' ? 'enabled' : 'paused')
+async function runControl(scope: SimScope, action: 'start' | 'stop', userId: string) {
+  const updated = await setSimStatus(
+    db, userId, scope, action === 'start' ? 'enabled' : 'paused',
+  )
 
   // `setSimStatus` refuses to start a Sim with no model in its WHERE clause and reports that as
   // null. Existence was already established by `authorize`, so on the start path null can only

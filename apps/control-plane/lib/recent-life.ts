@@ -1,5 +1,5 @@
 /**
- * RECENT LIFE — the Sim's own account of its current week, as a chain of first-person decisions.
+ * RECENT LIFE — the Sim's own account of its current unflushed memory period.
  *
  * Read straight from `sim.decision_log`, the DURABLE per-turn record (not `research.decision`, which
  * is batched and may drop a row under load — a hole here would read as amnesia the platform can't
@@ -22,14 +22,6 @@ import { sql } from 'drizzle-orm'
 import type { Db } from '../../../packages/db/index'
 import { scopeKey } from '../../../packages/db/index'
 
-/**
- * Safety valve, NOT a window. Recent life is bounded by the CURRENT SIM-WEEK (a lower
- * `sinceAbsTicks` at the week's start) and shows the WHOLE week — there is no "last N events" cap.
- * This only stops a pathological week (a Sim left at speed) from pulling an unbounded number of rows
- * into one prompt. A normal week is far under it.
- */
-export const WEEK_SAFETY_CAP = 500
-
 export interface LifeEntry {
   /** The agent's own first-person line; `null` for an autopilot act (renders as the bare `action`). */
   reason: string | null
@@ -48,17 +40,24 @@ export interface LifeEntry {
  *
  * Nothing extra is stored for this: it is the durable operational record, rebuilt into the prompt on
  * every turn. Kept: any turn the SIM lived through — it acted (deliberately or on autopilot), or it
- * thought and chose to sit with it. Dropped: turns the SERVER refused before anything happened
- * (fast-forward, off-lot, throttle, no-actions), which never reach `sim.decision_log` at all.
+ * thought and chose to sit with it. Dropped: operational-only rows with neither authored prose nor
+ * an action label, including recorded world gates and `fallback_no_actions`; pre-admission throttle
+ * and busy-heartbeat requests never write a row in the first place.
  */
 export async function loadRecentLife(
   db: Db,
   scope: { playerId: string; simId: string },
-  opts: { limit?: number; upToAbsTicks?: number | null; sinceAbsTicks?: number | null } = {},
+  opts: {
+    upToAbsTicks?: number | null
+    sinceAbsTicks?: number | null
+    afterDecisionId?: number | null
+    throughDecisionId?: number | null
+  } = {},
 ): Promise<LifeEntry[]> {
-  const limit = opts.limit ?? WEEK_SAFETY_CAP
   const upTo = opts.upToAbsTicks ?? null
   const since = opts.sinceAbsTicks ?? null
+  const afterId = opts.afterDecisionId ?? null
+  const throughId = opts.throughDecisionId ?? null
   const key = scopeKey([scope.playerId, scope.simId])
 
   const rows = await db.execute(sql`
@@ -68,11 +67,11 @@ export async function loadRecentLife(
       -- an act or a thought; a row is always one of the two, this just future-proofs the read
       AND (description IS NOT NULL OR action_label IS NOT NULL)
       AND (${upTo}::bigint IS NULL OR abs_ticks IS NULL OR abs_ticks <= ${upTo}::bigint)
-      -- Lower bound for the weekly reflection: everything SINCE the Sim last reflected. Same query,
-      -- two windows — the ordinary turn passes the week start, the reflection the same.
+      -- Ticks reject discarded-future rows after a rewind; ids partition equal-tick rows exactly.
       AND (${since}::bigint IS NULL OR abs_ticks IS NULL OR abs_ticks >= ${since}::bigint)
-    ORDER BY id DESC
-    LIMIT ${limit}`)
+      AND (${afterId}::bigint IS NULL OR id > ${afterId}::bigint)
+      AND (${throughId}::bigint IS NULL OR id <= ${throughId}::bigint)
+    ORDER BY id ASC`)
 
   return (rows as unknown as {
     description: string | null
@@ -90,7 +89,6 @@ export async function loadRecentLife(
       simDay: r.sim_day,
       simHour: r.sim_hour,
     }))
-    .reverse()
 }
 
 /**
@@ -109,19 +107,18 @@ export function formatRecentLife(entries: readonly LifeEntry[]): string {
       const desc = e.reason === null ? '' : e.reason.trim()
       const isAct = e.action !== null && e.action !== ''
 
-      // `dispatched` is NOT a failure — it means the game has not reported back yet, the normal state
-      // of the most recent act. `unknown` is an empty result map. Only a real adverse outcome marks.
-      const settled =
-        e.status === null || e.status === '' || e.status === 'acted' ||
-        e.status === 'dispatched' || e.status === 'unknown'
+      // A current decision is either still awaiting its result (`null`) or has one exact executor
+      // status. Only a real adverse outcome earns a marker.
+      const settled = e.status === null || e.status === 'acted'
       const outcome = isAct && !settled ? ` [${e.status}]` : ''
 
       // Deliberated act OR a thought: the model's own sentence is the whole line.
       if (desc !== '') return `${when}${desc}${outcome}`
       // Autopilot act: the bare label, no invented reason.
       if (isAct) return `${when}${e.action}${outcome}`
-      // A thought with no words — the Sim let the moment pass.
-      return `${when}let it pass`
+      // A malformed/non-narrative operational row is not part of remembered life.
+      return null
     })
+    .filter((line): line is string => line !== null)
     .join('\n')
 }

@@ -1,206 +1,565 @@
-/**
- * The agent loop — the second half of an LLM-driven action.
- *
- * Ported from the Python agent graph (deleted; see docs/PORTING.md). That version used LangGraph
- * (`recall → plan → tools → consolidate`), but the graph had four nodes, one conditional edge and
- * no cycles that a plain `await` cannot express, so the topology is inlined here. What is ported is
- * the BEHAVIOUR, not the framework.
- *
- * ─── WHY THIS EXISTS ─────────────────────────────────────────────────────────
- * The mod cannot be pushed to (PORTING.md §G). An `act` rides back on the response to the mod's
- * own request, the game runs it, and the outcome arrives on a LATER request carrying only a
- * `request_id`. So a turn that acts is necessarily split in two, and everything the agent was in
- * the middle of has to survive the gap — including across a server restart, which is why the parked
- * state is a row in `sim.pending` and not a map in memory.
- *
- * Without the resume the turn simply stops after one step: the model never sees whether the thing
- * it chose actually happened, so it can neither narrate it nor react to it, and a Sim whose action
- * came back `gone` (the world changed under it) behaves exactly like one whose action succeeded.
- *
- * ─── THE INVARIANT THAT IS EASIEST TO LOSE HERE (A4) ─────────────────────────
- * The resume is a REAL model call. An LLM-driven action therefore costs **two** — the decision and
- * the resume. The Python counted only the first, which under-reported spend by roughly half on the
- * act path and let the per-hour cap be exceeded silently, because the cap counted one call per
- * decision while the decision actually made two. Here the resume is:
- *   - counted with `noteLlmCall` BEFORE the provider is invoked, so a call that times out still
- *     costs budget (matching lib/decide.ts), and counted exactly once per resume; and
- *   - recorded with `recordLlmCallFor` against the SAME `decisionUid` that dispatched the action,
- *     resolved through the shared `TraceIndex` — the originating `DecisionTrace` is long gone by
- *     now, only the request id survived.
- *
- * ─── AND THE ONE THAT IS EASIEST TO ASSUME AWAY (F1) ─────────────────────────
- * `safeActCalls` gates the resumed reply exactly as it gates the first one. A resumed model
- * hallucinates action ids just as readily as a fresh one, and enumeration surfaces everything the
- * game affords — debug, cheat and death interactions included. The menu the model was GIVEN is
- * parked alongside the turn precisely so this gate has something authoritative to check against.
- */
+import { createHash, randomUUID } from 'node:crypto'
+
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 
-// Type-only, so this module stays importable without a database connection — db/client.ts throws
-// at import time when DATABASE_URL is unset, and the whole loop is unit-tested with fakes.
 import type { Db } from '../../../packages/db/index'
-
-import { nowSeconds, releaseLease, renewLease, type Scope } from '../../../packages/db/index'
-import { availableActionSchema, buildActTool, safeActCalls } from './actions'
-import type { Tenant } from './auth'
-import type { WireToolCall } from './decide'
-import { generate, type ProviderConfig } from './llm'
-import { toolCallRecord } from './recording/models'
 import {
-  recordLlmCallFor,
-  resultStatus,
-  type DecisionTrace,
-  type TraceIndex,
-} from './recording/trace'
+  commitSoulWorkInTransaction,
+  completeIngress,
+  nowSeconds,
+  releaseLease,
+  renewLease,
+  scopeKey,
+  type DecisionRecord as OperationalDecision,
+  type IngressSettlement,
+  type SoulWorkCommit,
+  type Scope,
+} from '../../../packages/db/index'
+import {
+  availableActionSchema,
+  availableActionsHealthSchema,
+  bestAction,
+  buildActTool,
+  countBlocked,
+  formatActionMenu,
+  hasCriticalNeed,
+  interpretAutonomousOutput,
+  rankActions,
+  survivalFallbackDetail,
+  survivalFallbackOutcome,
+  type AvailableAction,
+  type SurvivalFallbackCause,
+} from './actions'
+import type { Tenant } from './auth'
+import {
+  createActDispatch,
+  wireToolCallSchema,
+  type ActDispatch,
+} from './dispatch'
+import {
+  generate,
+  LlmCapacityExhaustedError,
+  type GenerateResult,
+  type ProviderAttemptIdentity,
+  type ProviderAttemptOutcome,
+  type ProviderConfig,
+} from './llm'
+import { buildGeneration, type ModelActionStatus } from './prompts'
+import { formatRecentLife, loadRecentLife, type LifeEntry } from './recent-life'
+import {
+  toolCallRecord,
+  type SimClock,
+} from './recording/models'
+import { BufferedRecorder } from './recording/buffered'
+import { DecisionTrace, type TraceBody, type TraceSimContext } from './recording/trace'
 import type { Recorder } from './recording/writer'
+import type { RequestDeadline } from './request-deadline'
+import { admitGeneration } from './generation-admission'
+import {
+  nullableAbsTicksSchema,
+  nullableSimTimeSchema,
+  nullableWeekdaySchema,
+  simClockSchema,
+} from './sim-clock'
 
-/* ─── the parked turn ──────────────────────────────────────────────────────── */
+const parkedToolCallSchema = z.discriminatedUnion('name', [
+  z.object({
+    id: z.string().uuid(),
+    name: z.literal('act'),
+    args: z.object({
+      action_id: z.string().min(1),
+      reason: z.string(),
+      preempt: z.boolean(),
+    }).strict(),
+    label: z.string(),
+    decisionUid: z.string(),
+  }).strict(),
+  z.object({
+    id: z.string().uuid(),
+    name: z.literal('set_aspiration'),
+    args: z.object({ aspiration: z.string().min(1) }).strict(),
+    label: z.string(),
+    decisionUid: z.string(),
+  }).strict(),
+])
+const resultWorldClockSchema = z.object({
+  day: nullableWeekdaySchema,
+  sim_time: nullableSimTimeSchema,
+  abs_ticks: nullableAbsTicksSchema,
+  game_speed: z.number().finite(),
+}).passthrough()
+const resultRecordSchema = z.record(z.string(), z.unknown())
+const resultSimContextSchema = z.object({
+  sim_name: z.string(),
+  age: z.string(),
+  mood: z.object({ name: z.string(), intensity: z.number().int() }).strict(),
+  needs: z.record(z.string(), z.number().finite()),
+  traits: z.array(z.string()),
+  skills: z.record(z.string(), z.number().finite()),
+  relationships: z.array(resultRecordSchema),
+  career: resultRecordSchema.nullable(),
+  location: z.object({ current: z.string().nullable() }).passthrough(),
+  on_lot: z.boolean(),
+  is_idle: z.literal(true),
+  world: resultWorldClockSchema.extend({
+    household_funds: z.number().finite().optional(),
+  }),
+}).passthrough()
 
-const messageSchema = z.object({
-  role: z.enum(['user', 'assistant']),
-  content: z.string(),
-})
+const freshResultShape = {
+  available_actions: z.array(availableActionSchema),
+  available_actions_health: availableActionsHealthSchema,
+  sim_context: resultSimContextSchema,
+}
 
-const parkedToolCallSchema = z.object({
-  /** The PROVIDER's tool-call id. The mod keys its `results` map by it, so it is the join key. */
-  id: z.string().default(''),
-  name: z.string().default('act'),
-  args: z.record(z.string(), z.unknown()).default({}),
-})
+const withOptionalFreshState = <Shape extends z.ZodRawShape>(shape: Shape) => [
+  z.strictObject(shape),
+  z.strictObject({ ...shape, ...freshResultShape }),
+] as const
 
-/**
- * Everything the resume needs to call the model again, and nothing else.
- *
- * Two things are deliberately NOT in here:
- *   - the API key. It is re-resolved from `sim.user_setting` on every hop, so a rotated or revoked
- *     credential takes effect immediately and no secret is ever written to `sim.pending` (F3).
- *   - the raw `available_actions`. What is parked is the RANKED MENU — the exact list the model
- *     was shown. The Python re-ranked the raw list on every resume, which meant the safety gate
- *     checked against a menu subtly different from the one the model was given; ranking is a pure
- *     function of a `sim_context` that is already stale by the time the result comes back, so
- *     re-deriving it buys nothing and costs F1 its authority.
- */
+/** Every exact result shape the current `act` executor can produce. */
+const actResultSchema = z.union([
+  ...withOptionalFreshState({
+    status: z.literal('acted'),
+    action_id: z.string().min(1),
+    label: z.string(),
+  }),
+  ...withOptionalFreshState({
+    status: z.literal('acted'),
+    action_id: z.string().min(1),
+    label: z.string(),
+    scheduled_situation_id: z.number().int(),
+    calendar_entry_id: z.number().int(),
+    scheduled_time: z.number().int(),
+  }),
+  ...withOptionalFreshState({ status: z.literal('failed'), error: z.string() }),
+  ...withOptionalFreshState({
+    status: z.literal('failed'),
+    action_id: z.string().min(1),
+    error: z.string(),
+  }),
+  ...withOptionalFreshState({
+    status: z.literal('failed'),
+    action_id: z.string().min(1),
+    label: z.string(),
+  }),
+  ...withOptionalFreshState({
+    status: z.literal('failed'),
+    action_id: z.string().min(1),
+    label: z.string(),
+    error: z.string(),
+  }),
+  ...withOptionalFreshState({
+    status: z.literal('gone'),
+    action_id: z.string().min(1),
+    label: z.string(),
+  }),
+  ...withOptionalFreshState({
+    status: z.literal('unavailable'),
+    action_id: z.string().min(1),
+  }),
+  ...withOptionalFreshState({
+    status: z.literal('unavailable'),
+    action_id: z.string().min(1),
+    warning: z.literal('action no longer in menu'),
+  }),
+])
+
+/** Every exact result shape the current aspiration executor can produce. */
+const setAspirationResultSchema = z.union([
+  ...withOptionalFreshState({
+    status: z.literal('acted'),
+    aspiration: z.string().min(1),
+  }),
+  ...withOptionalFreshState({ status: z.literal('failed'), error: z.string() }),
+])
+
+type CurrentToolResult = z.infer<typeof actResultSchema> | z.infer<typeof setAspirationResultSchema>
+export type CurrentToolResults = Record<string, CurrentToolResult>
+type CurrentToolStatus = CurrentToolResult['status']
+
+interface InvalidToolResult {
+  dispatchId: string
+  toolName: AgentState['pendingToolCalls'][number]['name']
+}
+
+type ValidatedToolResults =
+  | { ok: true; results: CurrentToolResults }
+  | ({ ok: false } & InvalidToolResult)
+
+/** Everything needed to authorize, record, and resume a dispatch after a process restart. */
 export const agentStateSchema = z.object({
-  /** The originating `event_id`. The mod echoes it back as `request_id` (E3). */
   requestId: z.string(),
-  scope: z.object({ playerId: z.string(), simId: z.string() }),
-  /**
-   * The game-event type that started the turn. Carried so the resumed turn stays attributable to
-   * the trigger that caused it rather than looking like a chat turn.
-   */
-  trigger: z.string().default(''),
-  provider: z.string().default('openrouter'),
-  model: z.string().default(''),
-  /** Which `sim.user_setting` key holds this provider's credential — see `credentialKeyFor`. */
-  credentialKey: z.string().default('OPENROUTER_API_KEY'),
-  baseUrl: z.string().nullable().default(null),
-  maxTokens: z.number().default(512),
-  leaseTtlSeconds: z.number().default(120),
-  /** THE menu the model was given. `safeActCalls` checks the resumed reply against this (F1). */
-  menu: z.array(availableActionSchema).default([]),
-  menuText: z.string().default(''),
-  system: z.string().default(''),
-  messages: z.array(messageSchema).default([]),
-  pendingToolCalls: z.array(parkedToolCallSchema).default([]),
-  /** How many times this turn has already been resumed. Bounds the loop — see `MAX_TOOL_HOPS`. */
-  hop: z.number().int().nonnegative().default(0),
-})
+  userId: z.string(),
+  scope: z.object({ playerId: z.string(), simId: z.string() }).strict(),
+  trigger: z.string(),
+  provider: z.string(),
+  model: z.string(),
+  credentialKey: z.string(),
+  baseUrl: z.string().nullable(),
+  maxTokens: z.number(),
+  leaseTtlSeconds: z.number(),
+  pendingToolCalls: z.array(parkedToolCallSchema).min(1).refine(
+    (calls) => new Set(calls.map((call) => call.id)).size === calls.length,
+    'pending tool call ids must be unique',
+  ),
+  /** Only an `act` result may continue a decision turn. Reflection writes end after confirmation. */
+  resumeAfterResult: z.boolean(),
+  prompt: z.object({
+    soul: z.string(),
+    memories: z.string(),
+    recentJournal: z.string(),
+    sinceAbsTicks: nullableAbsTicksSchema,
+    sinceDecisionId: z.number().nullable(),
+  }).strict(),
+  policy: z.object({
+    actThreshold: z.number(),
+    comfortNeed: z.number(),
+    criticalNeed: z.number(),
+    maxConsecutive: z.number(),
+    maxLlmCallsPerHour: z.number(),
+    budgetUsd: z.string().nullable(),
+    blockedTools: z.array(z.string()),
+  }).strict(),
+  record: z.object({
+    decisionUid: z.string(),
+    sessionId: z.string().nullable(),
+    clock: simClockSchema,
+    runIdentity: z.object({
+      provider: z.string().nullable(),
+      model: z.string(),
+      configDigest: z.string(),
+      params: z.record(z.string(), z.unknown()),
+      codeVersion: z.string().nullable(),
+    }).strict(),
+  }).strict(),
+  hop: z.number().int().nonnegative(),
+}).strict()
 
 export type AgentState = z.infer<typeof agentStateSchema>
-/** What a caller supplies: everything with a default may be omitted. */
 export type NewAgentState = z.input<typeof agentStateSchema>
-export type AgentMessage = z.infer<typeof messageSchema>
-export type ParkedToolCall = z.infer<typeof parkedToolCallSchema>
-
-/**
- * How many model calls one tool loop may make after the first.
- *
- * The Python had NO bound: `plan → tools → park → resume → plan …` could cycle forever, and the
- * per-hour budget gate lives in `lib/decide.ts` on the EVENT path, so a model that chains acts
- * never re-passes it. That is an unmetered loop on a paid API — every hop still calls
- * `noteLlmCall`, so the spend is at least visible to the next event, but nothing stops it inside
- * the turn. This is the stop.
- */
 export const MAX_TOOL_HOPS = 4
-
-/** Parked state older than this is abandoned rubbish; a turn is resumed or lost within minutes. */
 const PENDING_TTL_SECONDS = 3600
+const PENDING_CLAIM_TTL_SECONDS = 600
 
-/* ─── persistence (PORTING.md C1a — hand-written, single statements) ───────── */
+/** Validate each result against the exact tool that owns its dispatch id. */
+export function validateToolResults(
+  state: AgentState,
+  raw: Record<string, unknown>,
+): ValidatedToolResults {
+  const results: CurrentToolResults = {}
+  for (const call of state.pendingToolCalls) {
+    const schema = call.name === 'act' ? actResultSchema : setAspirationResultSchema
+    const parsed = schema.safeParse(raw[call.id])
+    if (!parsed.success) {
+      return { ok: false, dispatchId: call.id, toolName: call.name }
+    }
+    results[call.id] = parsed.data
+  }
+  return { ok: true, results }
+}
+
+const settlementReceiptSchema = z.object({
+  receiptId: z.string().uuid(),
+  requestId: z.string(),
+  resultFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+  dispatchIds: z.array(z.string().uuid()).min(1),
+}).strict()
+
+const resumeBodySchema = z.object({
+  reply: z.string(),
+  provider: z.string(),
+  toolCalls: z.array(wireToolCallSchema),
+  decision: z.string(),
+}).strict()
+const resumeOutcomeSchema = resumeBodySchema.extend({
+  settlementReceipt: settlementReceiptSchema,
+})
+
+type ResumeBody = z.infer<typeof resumeBodySchema>
+export type ResumeOutcome = z.infer<typeof resumeOutcomeSchema>
+
+export interface PendingClaim {
+  requestId: string
+  userId: string
+  token: string
+  version: number
+  resultKey: string
+  state: AgentState
+}
+
+export type PendingClaimResult =
+  | { kind: 'claimed'; claim: PendingClaim; results: CurrentToolResults }
+  | { kind: 'replay'; outcome: ResumeOutcome }
+  | { kind: 'busy' }
+  | { kind: 'absent' }
+  | { kind: 'incomplete'; expected: string[]; received: string[] }
+  | ({ kind: 'invalid' } & InvalidToolResult)
+
+export type ResumeTurnResult =
+  | { kind: 'settled' | 'replay'; outcome: ResumeOutcome }
+  | { kind: 'busy' }
+  | { kind: 'absent' }
+  | { kind: 'incomplete'; expected: string[]; received: string[] }
+  | ({ kind: 'invalid' } & InvalidToolResult)
+
+export async function parkTurn(
+  db: Db,
+  state: NewAgentState,
+  decisions: readonly OperationalDecision[] = [],
+  ingress?: IngressSettlement,
+  soulWork?: SoulWorkCommit,
+): Promise<boolean> {
+  let parsed: AgentState
+  try {
+    parsed = agentStateSchema.parse(state)
+    if (soulWork !== undefined
+        && (soulWork.scope[0] !== parsed.scope.playerId
+          || soulWork.scope[1] !== parsed.scope.simId)) {
+      throw new Error('soul work scope does not match the pending turn')
+    }
+    const parked = await db.transaction(async (tx) => {
+      if (soulWork !== undefined
+          && !await commitSoulWorkInTransaction(
+            tx, soulWork.scope, soulWork.reservation, soulWork.soul,
+          )) {
+        throw new Error('soul work settlement was not acknowledged')
+      }
+      const rows = await tx.execute(sql`
+        INSERT INTO sim.pending (request_id, user_id, player_id, sim_id, state_json, parked_at)
+        VALUES (${parsed.requestId}, ${parsed.userId}, ${parsed.scope.playerId}, ${parsed.scope.simId},
+                ${JSON.stringify(parsed)}, ${nowSeconds()})
+        ON CONFLICT (request_id) DO UPDATE SET
+          state_json = EXCLUDED.state_json,
+          parked_at = EXCLUDED.parked_at,
+          version = sim.pending.version + 1
+        WHERE sim.pending.user_id = EXCLUDED.user_id
+          AND sim.pending.player_id = EXCLUDED.player_id
+          AND sim.pending.sim_id = EXCLUDED.sim_id
+          AND sim.pending.claim_token IS NULL
+          AND sim.pending.completed_at IS NULL
+        RETURNING 1`)
+      if (rows.length === 0) return false
+      for (const decision of decisions) {
+        await tx.execute(sql`
+          INSERT INTO sim.decision_log
+            (scope, event_id, dispatch_id, source, idempotency_key, trigger, action_hash,
+             action_label, description, used_llm, caused_by, abs_ticks, sim_day, sim_hour, ts)
+          VALUES (${scopeKey([parsed.scope.playerId, parsed.scope.simId])},
+                  ${decision.eventId ?? null}, ${decision.dispatchId ?? null},
+                  ${decision.source ?? null}, ${decision.idempotencyKey ?? null},
+                  ${decision.trigger ?? null}, ${decision.actionHash ?? null},
+                  ${decision.actionLabel ?? null}, ${decision.description ?? null},
+                  ${decision.usedLlm ?? null}, ${decision.causedBy ?? null},
+                  ${decision.absTicks ?? null}, ${decision.simDay ?? null},
+                  ${decision.simHour ?? null}, ${nowSeconds()})
+          ON CONFLICT (scope, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`)
+      }
+      if (ingress !== undefined
+          && !await completeIngress(tx, ingress.claim, ingress.response)) {
+        throw new Error('ingress receipt settlement was not acknowledged')
+      }
+      return true
+    })
+    // request_id comes from the mod and is globally unique only by convention. A collision with a
+    // different tenant/scope must fail closed instead of replacing their durable continuation.
+    if (!parked) return false
+  } catch (error) {
+    console.error('[agent] failed to park turn', error)
+    return false
+  }
+
+  // Collection is maintenance, not part of the durability transaction for this dispatch.
+  try {
+    const cutoff = nowSeconds() - PENDING_TTL_SECONDS
+    await db.execute(sql`
+      DELETE FROM sim.pending
+      WHERE completed_at IS NULL AND parked_at < ${cutoff}
+        AND (claim_token IS NULL OR claimed_at < ${nowSeconds() - PENDING_CLAIM_TTL_SECONDS})`)
+  } catch (error) {
+    console.warn('[agent] failed to collect expired turns', error)
+  }
+  return true
+}
+
+export async function parkedOwner(db: Db, requestId: string): Promise<string | null> {
+  const rows = await db.execute(sql`
+    SELECT user_id FROM sim.pending WHERE request_id = ${requestId} LIMIT 1`)
+  return (rows[0] as { user_id?: string } | undefined)?.user_id ?? null
+}
 
 /**
- * Park a turn so `/v1/tools/result` can resume it. Never throws.
+ * Claim one complete result envelope without consuming the durable state.
  *
- * Best-effort ON PURPOSE. This is called from the act-dispatch path, and an exception there would
- * escape into the decision's error handler and turn a successful `act` into a recorded `error`
- * (B1, the same shape as the worst defect the porting doc describes). If parking fails the action
- * is still dispatched and still recorded — the turn just ends after one step, which is exactly the
- * behaviour that existed before this module. Returns whether the state was actually parked.
+ * The result-key receipt check happens before expected-id validation so a retry for an older hop
+ * can still replay after the row has advanced to a new set of pending calls.
  */
-export async function parkTurn(db: Db, state: NewAgentState): Promise<boolean> {
+export async function claimParkedTurn(
+  db: Db,
+  requestId: string,
+  userId: string,
+  results: Record<string, unknown>,
+): Promise<PendingClaimResult> {
+  let resultKey: string
   try {
-    const parsed = agentStateSchema.parse(state)
-    await db.execute(sql`
-      INSERT INTO sim.pending (request_id, state_json, parked_at)
-      VALUES (${parsed.requestId}, ${JSON.stringify(parsed)}, ${nowSeconds()})
-      ON CONFLICT (request_id) DO UPDATE
-        SET state_json = EXCLUDED.state_json, parked_at = EXCLUDED.parked_at`)
-    // Opportunistic GC. Nothing else deletes from this table, and a turn whose result never
-    // arrives (the player quit the game mid-action) parks a row forever. Runs only on the act
-    // path, which is infrequent, and a failure here is irrelevant to the turn.
-    try {
-      await db.execute(sql`
-        DELETE FROM sim.pending WHERE parked_at < ${nowSeconds() - PENDING_TTL_SECONDS}`)
-    } catch {
-      /* the table grows; the turn is fine */
+    resultKey = resultFingerprint(results)
+  } catch {
+    return { kind: 'incomplete', expected: [], received: Object.keys(results).sort() }
+  }
+
+  const rows = await db.execute(sql`
+    SELECT state_json, receipts_json, version
+    FROM sim.pending
+    WHERE request_id = ${requestId} AND user_id = ${userId}
+    LIMIT 1`) as { state_json: string | null; receipts_json: string; version: number }[]
+  const row = rows[0]
+  if (row === undefined) return { kind: 'absent' }
+
+  const replay = receiptFor(row.receipts_json, resultKey)
+  if (replay !== null) return { kind: 'replay', outcome: replay }
+
+  const state = parseAgentState(row.state_json)
+  if (state === null) return { kind: 'absent' }
+  const expected = state.pendingToolCalls.map((call) => call.id).sort()
+  const received = Object.keys(results).sort()
+  if (expected.length !== received.length
+      || expected.some((id, index) => id !== received[index])) {
+    return { kind: 'incomplete', expected, received }
+  }
+  const validated = validateToolResults(state, results)
+  if (!validated.ok) {
+    return {
+      kind: 'invalid',
+      dispatchId: validated.dispatchId,
+      toolName: validated.toolName,
     }
-    return true
-  } catch (e) {
-    console.error('[agent] failed to park turn; it will end after one step', e)
-    return false
+  }
+
+  const token = randomUUID()
+  const now = nowSeconds()
+  const claimTtl = Math.max(PENDING_CLAIM_TTL_SECONDS, state.leaseTtlSeconds + 30)
+  const claimed = await db.execute(sql`
+    UPDATE sim.pending SET claim_token = ${token}, claimed_at = ${now}
+    WHERE request_id = ${requestId}
+      AND user_id = ${userId}
+      AND version = ${Number(row.version)}
+      AND state_json IS NOT NULL
+      AND (claim_token IS NULL OR claimed_at <= ${now - claimTtl})
+    RETURNING 1`)
+  if (claimed.length === 0) {
+    const latest = await db.execute(sql`
+      SELECT receipts_json FROM sim.pending
+      WHERE request_id = ${requestId} AND user_id = ${userId}
+      LIMIT 1`) as { receipts_json: string }[]
+    const racedReplay = receiptFor(latest[0]?.receipts_json, resultKey)
+    return racedReplay === null
+      ? { kind: 'busy' }
+      : { kind: 'replay', outcome: racedReplay }
+  }
+  return {
+    kind: 'claimed',
+    claim: { requestId, userId, token, version: Number(row.version), resultKey, state },
+    results: validated.results,
   }
 }
 
-/**
- * Take the parked turn and remove it, atomically.
- *
- * `DELETE … RETURNING`, never read-then-delete (C1a). The mod retries, and two results for the
- * same request arriving together would otherwise both resume the same parked turn — and both act.
- * One statement makes the database decide which one wins.
- */
-export async function takeParkedTurn(
+/** Atomically persist the next hop (or completion) and the exact response replay receipt. */
+export async function settleParkedTurn(
   db: Db,
-  requestId: string,
-  owner?: { playerId: string; simId: string } | undefined,
-): Promise<AgentState | null> {
-  // Scoped to the owner when the caller knows it. Keying on request_id ALONE meant anyone who
-  // learned another tenant's request id could consume their parked turn — the resume would then
-  // bill the victim's scope while using the caller's own credential. The rest of this route
-  // resolves scope from the trace index precisely to avoid that hole; this was the one door
-  // left open.
-  const rows = (await db.execute(
-    owner === undefined
-      ? sql`DELETE FROM sim.pending WHERE request_id = ${requestId} RETURNING state_json`
-      : sql`DELETE FROM sim.pending
-            WHERE request_id = ${requestId}
-              AND state_json::jsonb #>> '{scope,playerId}' = ${owner.playerId}
-              AND state_json::jsonb #>> '{scope,simId}' = ${owner.simId}
-            RETURNING state_json`,
-  )) as { state_json: string }[]
-  return parseAgentState(rows[0]?.state_json)
+  claim: PendingClaim,
+  nextState: AgentState | null,
+  outcome: ResumeOutcome,
+  decision: OperationalDecision | null,
+): Promise<boolean> {
+  const parsedOutcome = resumeOutcomeSchema.parse(outcome)
+  const receipt = parsedOutcome.settlementReceipt
+  const expectedDispatchIds = claim.state.pendingToolCalls.map((call) => call.id).sort()
+  if (receipt.requestId !== claim.requestId
+      || receipt.resultFingerprint !== claim.resultKey
+      || receipt.dispatchIds.length !== expectedDispatchIds.length
+      || receipt.dispatchIds.some((id, index) => id !== expectedDispatchIds[index])) {
+    throw new Error('settlement receipt does not match the claimed result envelope')
+  }
+  const parsedNext = nextState === null ? null : agentStateSchema.parse(nextState)
+  if (parsedNext !== null
+      && (parsedNext.requestId !== claim.requestId
+        || parsedNext.userId !== claim.userId
+        || parsedNext.scope.playerId !== claim.state.scope.playerId
+        || parsedNext.scope.simId !== claim.state.scope.simId)) {
+    throw new Error('settled turn changed durable ownership or scope')
+  }
+  const now = nowSeconds()
+  const nextJson = parsedNext === null ? null : JSON.stringify(parsedNext)
+  const outcomeJson = JSON.stringify(parsedOutcome)
+  const journal = decision === null ? null : {
+    ...decision,
+    idempotencyKey: `resume:${claim.requestId}:${claim.resultKey}`,
+  }
+  const rows = await db.execute(sql`
+    WITH settled AS (
+      UPDATE sim.pending SET
+        state_json = ${nextJson},
+        receipts_json = (
+          receipts_json::jsonb
+          || jsonb_build_object(${claim.resultKey}::text, ${outcomeJson}::jsonb)
+        )::text,
+        version = version + 1,
+        claim_token = NULL,
+        claimed_at = NULL,
+        parked_at = ${now},
+        completed_at = ${parsedNext === null ? now : null}
+      WHERE request_id = ${claim.requestId}
+        AND user_id = ${claim.userId}
+        AND player_id = ${claim.state.scope.playerId}
+        AND sim_id = ${claim.state.scope.simId}
+        AND version = ${claim.version}
+        AND claim_token = ${claim.token}::uuid
+      RETURNING 1
+    ), journaled AS (
+      INSERT INTO sim.decision_log
+        (scope, event_id, dispatch_id, source, idempotency_key, trigger, action_hash,
+         action_label, description, used_llm, caused_by, abs_ticks, sim_day, sim_hour, ts)
+      SELECT ${scopeKey([claim.state.scope.playerId, claim.state.scope.simId])},
+             ${journal?.eventId ?? null}, ${journal?.dispatchId ?? null},
+             ${journal?.source ?? null}, ${journal?.idempotencyKey ?? null},
+             ${journal?.trigger ?? null}, ${journal?.actionHash ?? null},
+             ${journal?.actionLabel ?? null}, ${journal?.description ?? null},
+             ${journal?.usedLlm ?? null}, ${journal?.causedBy ?? null},
+             ${journal?.absTicks ?? null}, ${journal?.simDay ?? null},
+             ${journal?.simHour ?? null}, ${now}
+      FROM settled WHERE ${journal !== null}
+      ON CONFLICT (scope, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+      RETURNING 1
+    )
+    SELECT 1 FROM settled
+    LEFT JOIN (SELECT count(*) AS n FROM journaled) AS journal_count ON true`)
+  return rows.length > 0
 }
 
-/**
- * Rehydrate a parked turn, tolerating a row this build did not write.
- *
- * A deploy can land while a turn is in flight, so the JSON in the table may be an older shape.
- * Every field but `requestId` and `scope` has a default, and a row too broken to parse yields
- * `null` — which degrades to "acknowledge and end the turn", not to a failed request. The mod
- * raises inside the game tick on any non-2xx.
- */
+export async function releaseParkedClaim(db: Db, claim: PendingClaim): Promise<void> {
+  await db.execute(sql`
+    UPDATE sim.pending SET claim_token = NULL, claimed_at = NULL
+    WHERE request_id = ${claim.requestId}
+      AND user_id = ${claim.userId}
+      AND version = ${claim.version}
+      AND claim_token = ${claim.token}::uuid`)
+}
+
+/** Read the exact result receipt after an ambiguous settlement attempt. */
+export async function parkedReceipt(
+  db: Db,
+  claim: PendingClaim,
+): Promise<ResumeOutcome | null> {
+  const rows = await db.execute(sql`
+    SELECT receipts_json FROM sim.pending
+    WHERE request_id = ${claim.requestId} AND user_id = ${claim.userId}
+    LIMIT 1`) as { receipts_json: string }[]
+  return receiptFor(rows[0]?.receipts_json, claim.resultKey)
+}
+
 export function parseAgentState(json: string | null | undefined): AgentState | null {
-  if (json === null || json === undefined || json === '') return null
+  if (!json) return null
   try {
     const parsed = agentStateSchema.safeParse(JSON.parse(json))
     return parsed.success ? parsed.data : null
@@ -209,49 +568,105 @@ export function parseAgentState(json: string | null | undefined): AgentState | n
   }
 }
 
-/* ─── infrastructure seam ──────────────────────────────────────────────────── */
-
-/**
- * Everything the loop touches outside itself, injected — so the whole of it is reachable from a
- * test with no Postgres and no provider account. That is not only convenience: "the resume was
- * counted exactly once" and "an off-menu id from the RESUMED model was dropped" are impossible to
- * provoke on demand against a live game.
- */
 export interface ResumePorts {
-  takeParked(
+  claimParked(
     requestId: string,
-    owner?: { playerId: string; simId: string } | undefined,
-  ): Promise<AgentState | null>
-  park(state: AgentState): Promise<boolean>
+    userId: string,
+    results: Record<string, unknown>,
+  ): Promise<PendingClaimResult>
+  settleParked(
+    claim: PendingClaim,
+    nextState: AgentState | null,
+    outcome: ResumeOutcome,
+    decision: OperationalDecision | null,
+  ): Promise<boolean>
+  releaseParkedClaim(claim: PendingClaim): Promise<void>
+  parkedReceipt(claim: PendingClaim): Promise<ResumeOutcome | null>
   providerCredential(key: string): Promise<string | null>
-  noteLlmCall(scope: Scope, opts: { requestId: string; trigger: string }): Promise<void>
-  renewLease(scope: Scope, requestId: string, ttlSeconds: number): Promise<void>
+  simStatus(scope: Scope): Promise<string | null>
+  recentLife(
+    scope: Scope,
+    opts: {
+      upToAbsTicks: number | null
+      sinceAbsTicks: number | null
+      afterDecisionId: number | null
+    },
+  ): Promise<LifeEntry[]>
+  tryBeginLlmAttempt(
+    scope: Scope,
+    limit: number,
+    attempt: ProviderAttemptIdentity,
+  ): Promise<string | null>
+  finishLlmAttempt(
+    scope: Scope,
+    attemptId: string,
+    outcome: ProviderAttemptOutcome,
+    error: string | null,
+  ): Promise<void>
+  spendSince(scope: Scope, since: number): Promise<string>
+  recentActionIds(scope: Scope): Promise<string[]>
+  consecutiveSameAction(scope: Scope, actionId: string): Promise<number>
+  recordDecisionOutcome(scope: Scope, dispatchId: string, status: CurrentToolStatus): Promise<void>
+  markAspirationSet(scope: Scope): Promise<void>
+  renewLease(scope: Scope, requestId: string, ttlSeconds: number): Promise<boolean>
   releaseLease(scope: Scope, requestId: string): Promise<void>
-  recordDecisionOutcome(scope: Scope, eventId: string, status: string): Promise<void>
   generate: typeof generate
 }
 
 export function defaultResumePorts(db: Db, tenant: Tenant): ResumePorts {
   return {
-    takeParked: (requestId, owner) => takeParkedTurn(db, requestId, owner),
-    park: (state) => parkTurn(db, state),
+    claimParked: (requestId, userId, results) => claimParkedTurn(db, requestId, userId, results),
+    settleParked: (claim, nextState, outcome, decision) =>
+      settleParkedTurn(db, claim, nextState, outcome, decision),
+    releaseParkedClaim: (claim) => releaseParkedClaim(db, claim),
+    parkedReceipt: (claim) => parkedReceipt(db, claim),
     async providerCredential(key) {
-      // Lazy, like lib/decide.ts: `lib/auth.ts` reaches the Drizzle schema through the `@/` alias,
-      // which only the bundler resolves, and a static import would make this module — and every
-      // unit test of the loop — require one.
       const { providerCredential } = await import('./auth')
       return providerCredential(db, tenant, key)
     },
-    async noteLlmCall(scope, opts) {
-      const { noteLlmCall } = await import('../../../packages/db/index')
-      await noteLlmCall(db, scope, opts)
+    async simStatus(scope) {
+      const { getSim } = await import('./control')
+      return (await getSim(
+        db,
+        tenant.userId,
+        { playerId: scope[0], simId: scope[1] },
+      ))?.status ?? null
+    },
+    recentLife: (scope, opts) => loadRecentLife(
+      db,
+      { playerId: scope[0], simId: scope[1] },
+      opts,
+    ),
+    async tryBeginLlmAttempt(scope, limit, attempt) {
+      const { tryBeginLlmAttempt } = await import('../../../packages/db/index')
+      return tryBeginLlmAttempt(db, scope, limit, attempt)
+    },
+    async finishLlmAttempt(scope, attemptId, outcome, error) {
+      const { finishLlmAttempt } = await import('../../../packages/db/index')
+      await finishLlmAttempt(db, scope, attemptId, outcome, error)
+    },
+    async spendSince(scope, since) {
+      const { spendSince } = await import('../../../packages/db/index')
+      return spendSince(db, scope, since)
+    },
+    async recentActionIds(scope) {
+      const { recentActionIds } = await import('../../../packages/db/index')
+      return recentActionIds(db, scope)
+    },
+    async consecutiveSameAction(scope, actionId) {
+      const { consecutiveSameAction } = await import('../../../packages/db/index')
+      return consecutiveSameAction(db, scope, actionId)
+    },
+    async recordDecisionOutcome(scope, dispatchId, status) {
+      const { recordDecisionOutcome } = await import('../../../packages/db/index')
+      return recordDecisionOutcome(db, scope, dispatchId, status)
+    },
+    async markAspirationSet(scope) {
+      const { markAspirationSet } = await import('../../../packages/db/index')
+      return markAspirationSet(db, scope)
     },
     renewLease: (scope, requestId, ttl) => renewLease(db, scope, requestId, ttl),
     releaseLease: (scope, requestId) => releaseLease(db, scope, requestId),
-    async recordDecisionOutcome(scope, eventId, status) {
-      const { recordDecisionOutcome } = await import('../../../packages/db/index')
-      await recordDecisionOutcome(db, scope, eventId, status)
-    },
     generate,
   }
 }
@@ -259,353 +674,631 @@ export function defaultResumePorts(db: Db, tenant: Tenant): ResumePorts {
 export interface ResumeDeps {
   ports: ResumePorts
   recorder: Recorder
-  /** The SHARED index from lib/runtime.ts. A private one orphans every resumed call (A4/E3). */
-  traceIndex: TraceIndex
-  maxHops?: number | undefined
+  tenant: Tenant
+  deadline: RequestDeadline
+  maxHops?: number
 }
 
-/**
- * What the tool-result endpoint should answer with.
- *
- * `resumed: false` means nothing was parked — a deterministic drive-layer `act`, a turn whose park
- * failed, or a duplicate result whose turn another request already took. The caller acknowledges
- * exactly as it did before this module existed; it must NOT be an error, because the mod's tool
- * loop raises inside the game tick on any non-2xx.
- */
-export interface ResumeOutcome {
-  resumed: boolean
-  reply: string
-  provider: string
-  toolCalls: WireToolCall[]
-  /** The wire word. `act` keeps the mod's loop going; anything else ends the turn. */
-  decision: string
-}
-
-const ended = (reply = '', provider = 'drive'): ResumeOutcome => ({
-  resumed: true, reply, provider, toolCalls: [], decision: 'noop',
+const ended = (reply = '', provider = 'drive'): ResumeBody => ({
+  reply,
+  provider,
+  toolCalls: [],
+  decision: 'noop',
 })
 
-/* ─── the loop ─────────────────────────────────────────────────────────────── */
+interface ResumeExecution {
+  outcome: ResumeBody
+  nextState: AgentState | null
+  decision: OperationalDecision | null
+}
 
-/**
- * Resume a parked turn with what the game reported, and let the model react to it.
- *
- * One pass of the Python graph's `plan → (tools | consolidate)`: apply the tool results, call the
- * model, and either hand back more tool calls (the mod loops, the turn parks again and the lease is
- * RENEWED) or a final reply (the turn ends and the lease is RELEASED).
- *
- * Never throws. Every failure below degrades to "end the turn cleanly" for the same reason the
- * decision path answers 200 on a crash: a server-side fault must not become a visible game fault.
- */
+const complete = (
+  outcome: ResumeBody,
+  decision: OperationalDecision | null = null,
+): ResumeExecution => ({ outcome, nextState: null, decision })
+
 export async function resumeTurn(
   requestId: string,
   results: Record<string, unknown>,
   deps: ResumeDeps,
-): Promise<ResumeOutcome> {
-  const notResumed: ResumeOutcome = {
-    resumed: false, reply: '', provider: 'drive', toolCalls: [], decision: 'act',
-  }
-  if (requestId === '') return notResumed
+): Promise<ResumeTurnResult> {
+  if (!requestId) return { kind: 'absent' }
+  const claimed = await deps.ports.claimParked(requestId, deps.tenant.userId, results)
+  if (claimed.kind === 'replay') return { kind: 'replay', outcome: claimed.outcome }
+  if (claimed.kind !== 'claimed') return claimed
 
-  let state: AgentState | null
-  try {
-    state = await deps.ports.takeParked(requestId)
-  } catch (e) {
-    console.error('[agent] could not read parked turn', e)
-    return notResumed
-  }
-  if (state === null) return notResumed
-
+  const { claim, results: validatedResults } = claimed
+  const state = claim.state
   const scope: Scope = [state.scope.playerId, state.scope.simId]
+  const buffered = new BufferedRecorder(deps.recorder)
+  const clock = resumedClock(state, validatedResults)
+  recordResults(state, validatedResults, clock, buffered)
+  let execution: ResumeExecution
   try {
-    return await runResume(state, scope, results, deps)
-  } catch (e) {
-    // The turn is already gone from `sim.pending` (DELETE … RETURNING), so there is nothing to
-    // resume a second time. Hand the lease back rather than wedging this Sim at `no_lease` for a
-    // full TTL, and end the turn.
-    console.error('[agent] resume failed; ending the turn', e)
-    await release(deps, scope, requestId)
-    return ended()
+    execution = await runResume(
+      state, scope, validatedResults, clock, { ...deps, recorder: buffered },
+    )
+  } catch (error) {
+    console.error('[agent] resume failed', error)
+    buffered.clear()
+    await releasePendingClaim(deps, claim)
+    throw error
   }
+
+  const outcome: ResumeOutcome = {
+    ...execution.outcome,
+    settlementReceipt: {
+      receiptId: randomUUID(),
+      requestId: claim.requestId,
+      resultFingerprint: claim.resultKey,
+      dispatchIds: claim.state.pendingToolCalls.map((call) => call.id).sort(),
+    },
+  }
+
+  let settled = false
+  let settlementError: unknown = null
+  try {
+    settled = await deps.ports.settleParked(
+      claim, execution.nextState, outcome, execution.decision,
+    )
+  } catch (error) {
+    settlementError = error
+  }
+  if (!settled) {
+    let replay: ResumeOutcome | null = null
+    try {
+      replay = await deps.ports.parkedReceipt(claim)
+    } catch (error) {
+      settlementError ??= error
+    }
+    if (replay !== null) return { kind: 'replay', outcome: replay }
+    await releasePendingClaim(deps, claim)
+    throw settlementError instanceof Error
+      ? settlementError
+      : new Error('pending result settlement was not acknowledged')
+  }
+  buffered.flush()
+  if (execution.nextState === null) await release(deps, scope, requestId)
+  return { kind: 'settled', outcome }
 }
 
 async function runResume(
   state: AgentState,
   scope: Scope,
-  results: Record<string, unknown>,
+  results: CurrentToolResults,
+  clock: SimClock,
   deps: ResumeDeps,
-): Promise<ResumeOutcome> {
-  const { ports, recorder, traceIndex } = deps
-  const requestId = state.requestId
+): Promise<ResumeExecution> {
+  for (const call of state.pendingToolCalls) {
+    const status = results[call.id]!.status
+    await deps.ports.recordDecisionOutcome(scope, call.id, status)
+    if (call.name === 'set_aspiration' && status === 'acted') {
+      await deps.ports.markAspirationSet(scope)
+    }
+  }
+
+  if (await deps.ports.simStatus(scope) !== 'enabled') {
+    return complete(ended())
+  }
+
+  // A result without a fresh snapshot means the body is still busy. Reflection writes are
+  // confirmations, not an invitation to start a second autonomous turn.
+  const fresh = state.resumeAfterResult ? freshStateForAct(state, results) : null
+  if (fresh === null) {
+    const label = state.pendingToolCalls.find((call) => call.name === 'act')?.label ?? ''
+    return complete(ended(label ? `I start ${label.toLowerCase()}.` : ''))
+  }
+
   const hop = state.hop + 1
-  const maxHops = deps.maxHops ?? MAX_TOOL_HOPS
-
-  // Write the game's outcome back onto the durable decision row this turn came from (keyed by the
-  // originating event_id = requestId), so RECENT LIFE can mark a `[failed]`/`[gone]` action. Done
-  // before anything below can bail — the outcome belongs to the record whether or not the turn goes
-  // on to resume. The ledger is forward-only, so a duplicate/out-of-order report cannot un-mark it.
-  const [outcomeStatus] = resultStatus(results)
-  await ports.recordDecisionOutcome(scope, requestId, outcomeStatus)
-
-  // The bound the Python lacked. Ending the turn is the right refusal: the acts already dispatched
-  // ran in the game and are already recorded, and the alternative is an unmetered loop on a paid
-  // API. No `llm_call` row is written — no call was made (D5).
-  if (hop > maxHops) {
-    console.warn(`[agent] tool loop hit ${maxHops} hops for ${requestId}; ending the turn`)
-    await release(deps, scope, requestId)
-    return ended()
+  if (hop > (deps.maxHops ?? MAX_TOOL_HOPS)) {
+    return complete(ended())
   }
 
-  // Rebuilt from the parked transcript, so a chained loop shows the model its WHOLE trajectory.
-  // The Python rebuilt the message list from scratch on every resume, which meant hop 3 could not
-  // see what happened on hop 1 — the model kept re-choosing the thing that had just failed.
-  const messages: AgentMessage[] = [
-    ...state.messages,
-    { role: 'assistant', content: describeCalls(state.pendingToolCalls) },
-    { role: 'user', content: `[tool results]\n${renderResults(state, results)}` },
-  ]
-
-  // D5: whether the model was ACTUALLY invoked. A missing credential is OUR failure, and recording
-  // it as a `provider_error` would invent a provider failure that never happened and corrupt the
-  // per-model reliability comparison. No `llm_call` row is written for it at all.
-  const apiKey = await ports.providerCredential(state.credentialKey)
-  if (apiKey === null || apiKey === '' || state.model === '') {
-    console.error(`[agent] cannot resume ${requestId}: no credential or no model configured`)
-    await release(deps, scope, requestId)
-    return ended()
+  const rawMenu = fresh.actionsHealth.status === 'unavailable' ? [] : fresh.actions
+  const recentIds = await deps.ports.recentActionIds(scope)
+  const menu = rankActions(rawMenu, fresh.context, {
+    comfort: state.policy.comfortNeed,
+    critical: state.policy.criticalNeed,
+    recentIds,
+    extraBlocked: state.policy.blockedTools,
+  })
+  const trace = resumeTrace(state, fresh, rawMenu, menu, clock, deps.recorder)
+  if (fresh.actionsHealth.status === 'unavailable') {
+    trace.noteError(`action menu unavailable: ${fresh.actionsHealth.reasons.join('; ')}`)
   }
-
+  const recentJournal = formatRecentLife(await deps.ports.recentLife(scope, {
+    upToAbsTicks: clock.absTicks,
+    sinceAbsTicks: state.prompt.sinceAbsTicks,
+    afterDecisionId: state.prompt.sinceDecisionId,
+  }))
+  const generation = buildGeneration({
+    kind: 'autonomous',
+    prompt: {
+      simContext: fresh.context,
+      soul: state.prompt.soul,
+      memories: state.prompt.memories,
+      recentJournal,
+      actionMenu: formatActionMenu(menu),
+      menuTruncated: fresh.actionsHealth.status !== 'ready',
+    },
+    event: {
+      kind: 'action_result',
+      actionLabel: state.pendingToolCalls.find((call) => call.name === 'act')?.label ?? 'that action',
+      status: fresh.actionStatus,
+    },
+  })
+  const apiKey = await deps.ports.providerCredential(state.credentialKey)
+  if (!apiKey || !state.model) {
+    trace.noteError('resume: model or credential unavailable')
+    return driveResume(
+      state, scope, fresh, menu, trace, deps, hop, clock, 'model_unavailable',
+    )
+  }
   const provider: ProviderConfig = {
     provider: state.provider,
     model: state.model,
     apiKey,
-    ...(state.baseUrl === null || state.baseUrl === '' ? {} : { baseUrl: state.baseUrl }),
+    ...(state.baseUrl ? { baseUrl: state.baseUrl } : {}),
+  }
+  const admission = await admitGeneration({
+    scope,
+    requestId: state.requestId,
+    budgetUsd: state.policy.budgetUsd,
+    deadline: deps.deadline,
+    leaseTtlSeconds: state.leaseTtlSeconds,
+    spendSince: deps.ports.spendSince,
+    renewLease: deps.ports.renewLease,
+  })
+  if (admission.kind === 'budget') {
+    return driveResume(
+      state, scope, fresh, menu, trace, deps, hop, clock, 'budget', false, admission.error,
+    )
+  }
+  if (admission.kind === 'deadline') {
+    trace.noteError('request deadline exhausted before resumed generation')
+    return driveResume(
+      state, scope, fresh, menu, trace, deps, hop, clock, 'model_unavailable', false,
+    )
+  }
+  if (admission.kind === 'no_lease') {
+    const decision = resumedDecision(state, hop, clock, {
+      source: 'no_lease',
+      usedLlm: false,
+    })
+    trace.decision('no_lease', { usedLlm: false, error: 'lease expired before generation' })
+    return complete(ended(), decision)
   }
 
-  // A4 — the whole point of this module. Counted BEFORE the call and exactly once, matching
-  // lib/decide.ts: counting after would make a failing provider free and let a retry storm run the
-  // budget to zero without ever incrementing it. `trigger: 'resume'` keeps the second call of an
-  // act round-trip distinguishable from the first in `sim.llm_call`.
+  let reply: GenerateResult
   try {
-    await ports.noteLlmCall(scope, { requestId, trigger: 'resume' })
-  } catch (e) {
-    // Accounting must not break the turn — but it must be loud, because a silent failure here is
-    // exactly how spend goes unmetered again.
-    console.error('[agent] failed to count the resume model call', e)
-  }
-
-  let reply
-  try {
-    reply = await ports.generate(provider, {
-      system: state.system,
-      messages,
+    reply = await deps.ports.generate(provider, {
+      system: generation.system,
+      messages: generation.messages,
       maxTokens: state.maxTokens,
-      ...(state.menu.length > 0 ? { tools: [buildActTool(state.menu)] } : {}),
+      timeoutMs: admission.timeoutMs,
+      runConfigDigest: state.record.runIdentity.configDigest,
+      beginAttempt: (attempt) =>
+        deps.ports.tryBeginLlmAttempt(scope, state.policy.maxLlmCallsPerHour, attempt),
+      finishAttempt: (attemptId, outcome, error) =>
+        deps.ports.finishLlmAttempt(scope, attemptId, outcome, error),
+      ...(menu.length > 0 ? { tools: [buildActTool(menu)] } : {}),
     })
-  } catch (e) {
-    // A genuine provider failure: the model WAS invoked. Per-model error and timeout rates are
-    // first-class data, and this row is what makes them visible on the act path.
-    recordLlmCallFor(recorder, traceIndex, requestId, null, {
-      outcome: 'provider_error',
-      error: brief(e),
-    })
-    await release(deps, scope, requestId)
-    return ended()
+  } catch (error) {
+    if (error instanceof LlmCapacityExhaustedError) {
+      trace.noteError('per-hour model-call cap reached')
+      return driveResume(
+        state, scope, fresh, menu, trace, deps, hop, clock, 'rate_cap',
+        error.attemptsStarted > 0,
+      )
+    }
+    return driveResume(
+      state, scope, fresh, menu, trace, deps, hop, clock, 'provider_error', true,
+    )
   }
-
-  // A4/E3 — attributed to the decision that DISPATCHED the action, not to a new one. The
-  // originating `DecisionTrace` is long gone; the index is what still knows which decision this is.
-  //
-  // Outside the try above, on purpose (B1): nothing that only feeds the record may sit where a
-  // provider-failure handler can catch it and rewrite the turn.
-  recordLlmCallFor(recorder, traceIndex, requestId, { ...reply.meta }, {
-    // D6: a tool-call reply has no `.text`, so recording `.text` alone stores null exactly when
-    // the model chose to act again — the most interesting output there is.
+  const output = interpretAutonomousOutput(reply.text, reply.toolCalls, menu)
+  trace.llmCall({ ...reply.meta }, {
+    ...(output.kind === 'malformed'
+      ? { outcome: 'malformed_generation', error: output.error }
+      : {}),
+    promptLayers: generation.layers,
+    messages: generation.messages,
+    rawResponse: reply.rawResponse,
     responseText: safeJson({ text: reply.text, tool_calls: reply.toolCalls }),
   })
 
-  // F1, layer two, on the resumed reply. A resumed model names ids it was never offered just as
-  // readily as a fresh one, and this is checked against the menu the model was actually given.
-  const actCalls = safeActCalls(reply.toolCalls, state.menu)
-  const text = reply.text ?? ''
-
-  if (actCalls.length === 0) {
-    // The turn is over: either the model narrated what happened, or it named actions that do not
-    // exist and the gate dropped them. Either way nothing more is dispatched, so the lease goes
-    // back — this is the release that closes the round-trip the decision path deliberately left
-    // open.
-    await release(deps, scope, requestId)
-    return { resumed: true, reply: text, provider: reply.meta.provider, toolCalls: [], decision: 'noop' }
+  if (output.kind === 'rejected_action') {
+    const decision = resumedDecision(state, hop, clock, {
+      description: output.sentence,
+      usedLlm: true,
+    })
+    trace.decision('rejected_action', { usedLlm: true, reason: output.sentence })
+    return complete(ended(output.sentence, reply.meta.provider), decision)
   }
-
-  const calls: WireToolCall[] = actCalls.map((tc) => ({
-    id: tc.id ?? '',
-    name: 'act',
-    args: { ...(tc.args ?? {}) },
-  }))
-
-  // E4/E3: every chained act is dispatched to the game, so every one gets a row — and the index
-  // is re-registered so the NEXT result resolves its args and reports per-hop latency instead of
-  // a total that grows with every iteration.
-  recordChainedDispatch(deps, requestId, calls)
-
-  await ports.park({ ...state, messages, pendingToolCalls: calls, hop })
-  // The turn continues, so the lease must outlive this request. Renewing rather than holding is
-  // what keeps a Sim whose game crashed mid-loop from being wedged forever: the TTL still expires.
-  try {
-    await ports.renewLease(scope, requestId, state.leaseTtlSeconds)
-  } catch (e) {
-    console.error('[agent] failed to renew the lease mid-loop', e)
+  if (output.kind === 'malformed') {
+    const decision = resumedDecision(state, hop, clock, {
+      source: 'malformed_generation',
+      usedLlm: true,
+    })
+    trace.decision('error', { usedLlm: true, error: output.error })
+    return complete({ ...ended('', reply.meta.provider), decision: 'error' }, decision)
   }
-
-  return { resumed: true, reply: text, provider: reply.meta.provider, toolCalls: calls, decision: 'act' }
-}
-
-/* ─── recording the chained dispatch ───────────────────────────────────────── */
-
-/**
- * Record a chained dispatch against the ORIGINAL decision, and re-arm the correlation index.
- *
- * `TraceIndex.put` wants a `DecisionTrace`, but by now that object is gone — only the request id
- * survived — and minting a fresh one would mint a fresh `decisionUid`, orphaning the chained acts
- * from the decision that actually caused them. The index reads nothing but the public identity
- * fields, so the stored context is replayed straight back into it. The cast is the price of not
- * widening a signature in `lib/recording/trace.ts`, which this port does not own.
- *
- * Fully guarded (B1): recording may not change what the Sim does, and *building* a record throws
- * as easily as storing one.
- */
-function recordChainedDispatch(
-  deps: ResumeDeps,
-  requestId: string,
-  calls: readonly WireToolCall[],
-): void {
-  const { recorder, traceIndex } = deps
-  try {
-    if (!recorder.enabled) return
-    const ctx = traceIndex.get(requestId)
-    if (ctx === null) return
-
-    for (const call of calls) {
-      recorder.emit(
-        toolCallRecord({
-          decisionUid: ctx.decisionUid,
-          requestId,
-          toolCallId: call.id,
-          name: call.name,
-          args: call.args,
-          status: 'dispatched',
-          ok: null,
-          playerId: ctx.playerId,
-          simId: ctx.simId,
-          runId: ctx.runId,
-          sessionId: ctx.sessionId,
-          clock: ctx.clock,
-        }),
+  if (output.kind === 'noop') {
+    if (hasCriticalNeed(fresh.context, state.policy.criticalNeed)) {
+      return driveResume(
+        state, scope, fresh, menu, trace, deps, hop, clock, 'critical_noop', true,
+        output.sentence,
       )
     }
+    const decision = resumedDecision(state, hop, clock, {
+      description: output.sentence,
+      usedLlm: true,
+    })
+    trace.decision('noop', {
+      usedLlm: true,
+      reason: output.sentence,
+    })
+    return complete(ended(output.sentence, reply.meta.provider), decision)
+  }
 
-    const traceLike = {
-      enabled: true,
-      decisionUid: ctx.decisionUid,
-      playerId: ctx.playerId,
-      simId: ctx.simId,
-      runId: ctx.runId,
-      sessionId: ctx.sessionId,
-      clock: ctx.clock,
-    } as unknown as DecisionTrace
-    traceIndex.put(requestId, traceLike, calls)
-  } catch (e) {
-    console.warn('[recording] failed to record chained dispatch (turn unaffected)', e)
+  const call = toCall(output.call)
+  const label = labelForCall(call, menu)
+  const pending = await dispatch(state, scope, trace, deps, call, label, hop, clock, true, 'act')
+  if (pending.kind === 'no_lease') {
+    return complete(ended(output.sentence, reply.meta.provider), pending.decision)
+  }
+  return {
+    ...pending.plan,
+    outcome: {
+      reply: output.sentence,
+      provider: reply.meta.provider,
+      toolCalls: [call],
+      decision: 'act',
+    },
   }
 }
 
-/* ─── talking to the model about what happened ─────────────────────────────── */
+async function driveResume(
+  state: AgentState,
+  scope: Scope,
+  fresh: FreshState,
+  menu: AvailableAction[],
+  trace: DecisionTrace,
+  deps: ResumeDeps,
+  hop: number,
+  clock: SimClock,
+  cause: SurvivalFallbackCause,
+  usedLlm = false,
+  detail?: string,
+): Promise<ResumeExecution> {
+  const outcome = survivalFallbackOutcome(cause)
+  const causeDetail = survivalFallbackDetail(cause, detail)
+  trace.noteError(causeDetail)
+  const top = bestAction(menu, fresh.context, {
+    threshold: state.policy.actThreshold,
+    comfort: state.policy.comfortNeed,
+    critical: state.policy.criticalNeed,
+    recentIds: await deps.ports.recentActionIds(scope),
+    extraBlocked: state.policy.blockedTools,
+  })
+  if (top === null) {
+    const decision = resumedDecision(state, hop, clock, {
+      source: 'fallback_no_actions',
+      usedLlm,
+    })
+    trace.decision('no_actions', { usedLlm, error: causeDetail })
+    return complete(ended(), decision)
+  }
+  if (await deps.ports.consecutiveSameAction(scope, top.id) >= state.policy.maxConsecutive) {
+    const decision = resumedDecision(state, hop, clock, {
+      actionHash: top.id,
+      actionLabel: top.label,
+      usedLlm,
+    })
+    trace.decision('loop_guard', {
+      usedLlm,
+      actionId: top.id,
+      actionLabel: top.label,
+      error: causeDetail,
+    })
+    return complete(ended(), decision)
+  }
 
-/**
- * What the model asked for, replayed back at it as its own turn.
- *
- * The provider message format here is plain `{role, content}` text — `lib/llm.ts` deliberately
- * declares tools without `execute`, because the SDK would otherwise run them locally and bill a
- * second call to narrate a result that does not exist yet. So the tool call is rendered rather
- * than replayed as a native tool message. Without it the model reads a bare "[tool results]" block
- * with no memory of having asked for anything.
- */
-function describeCalls(calls: readonly ParkedToolCall[]): string {
-  if (calls.length === 0) return 'act(…)'
-  return calls.map((c) => `act(action_id=${String(c.args['action_id'] ?? '?')})`).join(', ')
+  const call = createActDispatch(top.id, '', false)
+  const pending = await dispatch(
+    state, scope, trace, deps, call, top.label, hop, clock, usedLlm, outcome,
+  )
+  if (pending.kind === 'no_lease') return complete(ended(), pending.decision)
+  return {
+    ...pending.plan,
+    outcome: {
+      reply: '',
+      provider: 'drive',
+      toolCalls: [call],
+      decision: 'act',
+    },
+  }
 }
 
-/**
- * Render what the game reported, in the mod's OWN vocabulary.
- *
- * `resultStatus` is reused rather than re-deriving success here, and that is deliberate: the mod
- * emits `acted | failed | gone | unavailable | no_career` and **never an `ok` key** (E1). The
- * Python checked for `ok`, so 100% of actions read as successful — telling the model its action
- * worked when the object had been sold out from under it is the same fabrication, one layer up.
- * `gone` is a different thing to say to a Sim than `failed`, so the raw status is what it is told.
- */
-function renderResults(state: AgentState, results: Record<string, unknown>): string {
-  const byId = new Map(state.menu.map((a) => [a.id, a]))
-  const lines: string[] = []
-  const reported = new Set<string>()
+interface DispatchPlan {
+  nextState: AgentState
+  decision: OperationalDecision
+}
 
+type DispatchResult =
+  | { kind: 'dispatch'; plan: DispatchPlan }
+  | { kind: 'no_lease'; decision: OperationalDecision }
+
+async function dispatch(
+  state: AgentState,
+  scope: Scope,
+  trace: DecisionTrace,
+  deps: ResumeDeps,
+  call: ActDispatch,
+  label: string,
+  hop: number,
+  clock: SimClock,
+  usedLlm: boolean,
+  outcome: 'act' | 'drive' | 'budget',
+): Promise<DispatchResult> {
+  const actionId = String(call.args['action_id'] ?? '')
+  const reason = typeof call.args['reason'] === 'string' ? call.args['reason'].trim() || null : null
+  if (!await deps.ports.renewLease(scope, state.requestId, state.leaseTtlSeconds)) {
+    trace.decision('no_lease', { usedLlm, error: 'lease expired before dispatch' })
+    return {
+      kind: 'no_lease',
+      decision: resumedDecision(state, hop, clock, {
+        source: 'no_lease',
+        usedLlm,
+      }),
+    }
+  }
+  const next = stateForDispatch(state, trace, call, label, hop, clock)
+  trace.toolCall(call.name, call.args, { dispatchId: call.id })
+  trace.decision(outcome, {
+    usedLlm,
+    actionId,
+    actionLabel: label || null,
+    reason,
+  })
+  return {
+    kind: 'dispatch',
+    plan: {
+      nextState: next,
+      decision: resumedDecision(state, hop, clock, {
+        dispatchId: call.id,
+        actionHash: actionId,
+        actionLabel: label || null,
+        description: reason,
+        usedLlm,
+      }),
+    },
+  }
+}
+
+function stateForDispatch(
+  state: AgentState,
+  trace: DecisionTrace,
+  call: ActDispatch,
+  label: string,
+  hop: number,
+  clock: SimClock,
+): AgentState {
+  return {
+    ...state,
+    pendingToolCalls: [{ ...call, label, decisionUid: trace.decisionUid }],
+    resumeAfterResult: true,
+    record: {
+      ...state.record,
+      clock,
+      decisionUid: trace.decisionUid,
+      sessionId: trace.sessionId,
+    },
+    hop,
+  }
+}
+
+interface FreshState {
+  actions: AvailableAction[]
+  context: TraceSimContext
+  actionsHealth: { status: 'ready' | 'partial' | 'unavailable'; reasons: string[] }
+  actionStatus: ModelActionStatus
+}
+
+/** The `act` result decides idleness; an instant reflection write cannot preempt a busy act. */
+function freshStateForAct(
+  state: AgentState,
+  results: CurrentToolResults,
+): FreshState | null {
+  const act = state.pendingToolCalls.find((call) => call.name === 'act')
+  if (act === undefined) return null
+  const result = results[act.id]
+  if (result === undefined || !('available_actions' in result)) return null
+  return {
+    actions: result.available_actions,
+    context: result.sim_context,
+    actionsHealth: result.available_actions_health,
+    actionStatus: result.status,
+  }
+}
+
+function resumeTrace(
+  state: AgentState,
+  fresh: FreshState,
+  raw: AvailableAction[],
+  ranked: AvailableAction[],
+  clock: SimClock,
+  recorder: Recorder,
+): DecisionTrace {
+  const body = {
+    event_id: `${state.requestId}:${state.hop + 1}`,
+    type: 'action_result',
+    scope: { player_id: state.scope.playerId, sim_id: state.scope.simId },
+    game_time: {
+      sim_day: clock.simDay,
+      sim_hour: clock.simHour,
+      abs_ticks: clock.absTicks,
+    },
+    on_lot: fresh.context.on_lot,
+    game_speed: fresh.context.world.game_speed,
+    payload: {},
+    sim_context: fresh.context,
+    available_actions: fresh.actions,
+    available_actions_health: fresh.actionsHealth,
+  } satisfies TraceBody
+  const trace = new DecisionTrace(recorder, body, { sessionId: state.record.sessionId })
+  trace.setRunIdentity(state.record.runIdentity)
+  trace.begin()
+  trace.menu({
+    offered: raw.length,
+    blocked: countBlocked(raw, state.policy.blockedTools),
+    ranked: ranked.length,
+  })
+  return trace
+}
+
+function recordResults(
+  state: AgentState,
+  results: CurrentToolResults,
+  clock: SimClock,
+  recorder: Recorder,
+): void {
+  if (!recorder.enabled) return
   for (const call of state.pendingToolCalls) {
-    reported.add(call.id)
-    const actionId = String(call.args['action_id'] ?? '')
-    const label = byId.get(actionId)?.label ?? ''
-    const payload = results[call.id]
-    const [status] = resultStatus(payload === undefined ? {} : { [call.id]: payload })
-    const error = errorOf(payload)
-    const what = label !== '' ? `${label} (${actionId})` : actionId !== '' ? actionId : call.name
-    lines.push(`${what}: ${status}${error === null ? '' : ` — ${error}`}`)
+    const payload = results[call.id]!
+    try {
+      recorder.emit(toolCallRecord({
+        decisionUid: call.decisionUid,
+        requestId: state.requestId,
+        dispatchId: call.id,
+        phase: 'result',
+        revision: 0,
+        name: call.name,
+        args: call.args,
+        status: payload.status,
+        result: payload,
+        error: null,
+        latencyMs: 0,
+        playerId: state.scope.playerId,
+        simId: state.scope.simId,
+        sessionId: state.record.sessionId,
+        clock,
+        runIdentity: state.record.runIdentity,
+      }))
+    } catch {
+      // Research recording is never allowed to change result settlement or resumed play.
+    }
   }
-
-  // Anything the mod reported that we did not dispatch. Ids can drift across a retry, and dropping
-  // a result silently would leave the model narrating an outcome it was never told about.
-  for (const [id, value] of Object.entries(results)) {
-    if (reported.has(id)) continue
-    lines.push(`${id}: ${safeJson(value) ?? '?'}`)
-  }
-
-  return lines.length > 0 ? lines.join('\n') : '(the game reported nothing)'
 }
 
-function errorOf(payload: unknown): string | null {
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return null
-  const err = (payload as Record<string, unknown>)['error']
-  return typeof err === 'string' && err !== '' ? err.slice(0, 200) : null
+function toCall(
+  call: { id?: string; args?: Record<string, unknown> },
+): ActDispatch {
+  const actionId = String(call.args?.['action_id'] ?? '')
+  const reason = String(call.args?.['reason'] ?? '').trim()
+  return createActDispatch(actionId, reason, false)
 }
 
-/* ─── helpers ──────────────────────────────────────────────────────────────── */
+function labelForCall(call: ActDispatch, menu: AvailableAction[]): string {
+  const actionId = String(call.args['action_id'] ?? '')
+  return menu.find((item) => item.id === actionId)?.label ?? ''
+}
+
+function resumedDecision(
+  state: AgentState,
+  hop: number,
+  clock: SimClock,
+  fields: OperationalDecision,
+): OperationalDecision {
+  return {
+    eventId: `${state.requestId}:${hop}`,
+    trigger: 'action_result',
+    causedBy: state.pendingToolCalls.find((call) => call.name === 'act')?.id ?? null,
+    ...clockFields(clock),
+    ...fields,
+  }
+}
+
+function clockFields(
+  clock: SimClock,
+): Pick<OperationalDecision, 'absTicks' | 'simDay' | 'simHour'> {
+  return {
+    absTicks: clock.absTicks,
+    simDay: clock.simDay,
+    simHour: clock.simHour,
+  }
+}
+
+function resumedClock(state: AgentState, results: CurrentToolResults): SimClock {
+  const act = state.pendingToolCalls.find((call) => call.name === 'act')
+  if (act === undefined) return state.record.clock
+  const result = results[act.id]
+  if (result === undefined || !('sim_context' in result)) return state.record.clock
+  const world = result.sim_context.world
+  const hour = world.sim_time === null ? null : Number.parseInt(world.sim_time.slice(0, 2), 10)
+  return {
+    simDay: world.day ?? state.record.clock.simDay,
+    simHour: hour ?? state.record.clock.simHour,
+    absTicks: world.abs_ticks ?? state.record.clock.absTicks,
+  }
+}
 
 async function release(deps: ResumeDeps, scope: Scope, requestId: string): Promise<void> {
   try {
     await deps.ports.releaseLease(scope, requestId)
-  } catch (e) {
-    // Costs this Sim one lease TTL of latency, not correctness — the lease expires on its own.
-    console.error('[agent] failed to release the lease', e)
+  } catch (error) {
+    console.error('[agent] failed to release lease', error)
   }
 }
 
-/** Bounded, so a provider's multi-kilobyte stack trace does not become the recorded error. */
-const brief = (e: unknown): string =>
-  (e instanceof Error ? `${e.name}: ${e.message}` : String(e)).slice(0, 300)
+async function releasePendingClaim(deps: ResumeDeps, claim: PendingClaim): Promise<void> {
+  try {
+    await deps.ports.releaseParkedClaim(claim)
+  } catch (error) {
+    console.error('[agent] failed to release pending claim', error)
+  }
+}
 
-/**
- * Serialise without ever throwing (B1/B4).
- *
- * This feeds the record, and the record may not break the turn. A circular reference — providers
- * do return objects holding their own response — or a non-finite number, which is valid JS and
- * invalid JSON and rejected by Postgres `jsonb`, would otherwise raise from the recording call.
- */
+function receiptFor(json: string | null | undefined, key: string): ResumeOutcome | null {
+  if (!json) return null
+  try {
+    const value = JSON.parse(json) as unknown
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+    const parsed = resumeOutcomeSchema.safeParse((value as Record<string, unknown>)[key])
+    return parsed.success ? parsed.data : null
+  } catch {
+    return null
+  }
+}
+
+function resultFingerprint(results: Record<string, unknown>): string {
+  const canonical = canonicalJson(results)
+  const body = JSON.stringify(canonical)
+  if (body === undefined) throw new Error('result envelope is not JSON')
+  return createHash('sha256').update(body).digest('hex')
+}
+
+function canonicalJson(value: unknown): unknown {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error('non-finite result number')
+    return value
+  }
+  if (Array.isArray(value)) return value.map(canonicalJson)
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const item = (value as Record<string, unknown>)[key]
+      if (item === undefined) throw new Error('undefined result value')
+      out[key] = canonicalJson(item)
+    }
+    return out
+  }
+  throw new Error('result envelope contains a non-JSON value')
+}
+
 function safeJson(value: unknown): string | null {
   try {
-    return (
-      JSON.stringify(value, (_k, v: unknown) =>
-        typeof v === 'number' && !Number.isFinite(v) ? null : v,
-      ) ?? null
-    )
+    return JSON.stringify(value) ?? null
   } catch {
     return null
   }

@@ -3,7 +3,7 @@
 /**
  * The Sim table and its controls.
  *
- * Two rules shape this file, and both come from PORTING.md F2 — a Sim nobody configured must
+ * Two rules shape this file, both from ARCHITECTURE.md §9 — a Sim nobody configured must
  * never spend a token:
  *
  *  1. `unconfigured` is styled to be unmissable. It is not a neutral "pending" state, it means
@@ -65,13 +65,16 @@ export interface SimRow {
   status: SimStatus
   provider: string | null
   model: string | null
-  /** Decimal STRING — PORTING.md A1. Never parse this into a number to display it. */
+  /** Decimal STRING — ARCHITECTURE.md §7. Never parse this into a number to display it. */
   budgetUsd: string | null
   maxLlmCallsPerHour: number | null
   minResponseIntervalS: number | null
+  memoryFlushIntervalDays: number
+  soulReflectionIntervalDays: number
   /** The agent-written soul. NULL means the Sim has not written about itself yet. */
   soul: string | null
   lastSeenIso: string | null
+  modHealth: { healthy: boolean; updatedAtIso: string; detail: string | null } | null
 }
 
 const rowKey = (s: SimRow) => `${s.playerId} ${s.simId}`
@@ -87,10 +90,8 @@ export function SimList({ sims }: { sims: SimRow[] }) {
   const [busyKey, setBusyKey] = React.useState<string | null>(null)
 
   /**
-   * Sims appear here only when the game sends an event, which happens on its own schedule and
-   * nowhere near this page's render. Without a poll the documented flow ("start the game, load a
-   * household, watch them show up") ends with the operator staring at a stale empty table and
-   * concluding the mod is broken.
+   * Household synchronization happens on zone load, independently of this page's render. Without
+   * a poll, an operator can load a household and keep staring at a stale empty table.
    *
    * Paused while a dialog is open or a mutation is in flight: a refresh mid-edit re-renders the
    * form underneath the person typing in it.
@@ -112,8 +113,8 @@ export function SimList({ sims }: { sims: SimRow[] }) {
    * Grouping only — identity is still (player_id, sim_id), so a Sim that moves house or marries
    * out keeps its continuous life and simply appears under a different heading.
    *
-   * Sims from a mod build that predates household reporting, or whose household the game would
-   * not name, collect under one trailing group rather than vanishing.
+   * Sims whose household the game cannot name collect under one trailing group rather than
+   * vanishing.
    */
   const households = React.useMemo(() => {
     const by = new Map<string, SimRow[]>()
@@ -154,6 +155,7 @@ export function SimList({ sims }: { sims: SimRow[] }) {
               <TableHead>Model</TableHead>
               <TableHead>Budget</TableHead>
               <TableHead>Last seen</TableHead>
+              <TableHead>Mod health</TableHead>
               <TableHead className="text-right">Actions</TableHead>
             </TableRow>
           </TableHeader>
@@ -178,7 +180,7 @@ export function SimList({ sims }: { sims: SimRow[] }) {
                 </TableCell>
                 <TableCell className="font-mono text-xs">
                   {/* Rendered as the exact string Postgres returned. Formatting it through a
-                      Number would round money for no reason at all — PORTING.md A1. */}
+                      Number would round money for no reason at all — ARCHITECTURE.md §7. */}
                   {sim.budgetUsd === null ? (
                     <span className="font-sans text-muted-foreground">none</span>
                   ) : (
@@ -187,6 +189,9 @@ export function SimList({ sims }: { sims: SimRow[] }) {
                 </TableCell>
                 <TableCell>
                   <LastSeen iso={sim.lastSeenIso} />
+                </TableCell>
+                <TableCell>
+                  <ModHealth health={sim.modHealth} />
                 </TableCell>
                 <TableCell>
                   <RowActions
@@ -262,6 +267,23 @@ function StatusBadge({ status }: { status: SimStatus }) {
         </Badge>
       </TooltipTrigger>
       <TooltipContent>{meta.explain}</TooltipContent>
+    </Tooltip>
+  )
+}
+
+function ModHealth({ health }: { health: SimRow['modHealth'] }) {
+  if (health === null) return <span className="text-muted-foreground">not reported</span>
+  const explanation = health.healthy
+    ? `All required hooks healthy · ${health.updatedAtIso}`
+    : `${health.detail ?? 'A required in-game hook is unhealthy'} · ${health.updatedAtIso}`
+  return (
+    <Tooltip>
+      <TooltipTrigger render={<span className="inline-flex" />}>
+        <Badge variant={health.healthy ? 'outline' : 'destructive'}>
+          {health.healthy ? 'healthy' : 'unhealthy'}
+        </Badge>
+      </TooltipTrigger>
+      <TooltipContent>{explanation}</TooltipContent>
     </Tooltip>
   )
 }
@@ -345,12 +367,16 @@ interface Draft {
   model: string
   budget: string
   pace: string
+  memoryDays: string
+  soulDays: string
 }
 
 const draftOf = (sim: SimRow): Draft => ({
   model: sim.model ?? '',
   budget: sim.budgetUsd ?? '',
   pace: sim.minResponseIntervalS === null ? '' : String(sim.minResponseIntervalS),
+  memoryDays: String(sim.memoryFlushIntervalDays),
+  soulDays: String(sim.soulReflectionIntervalDays),
 })
 
 /**
@@ -376,18 +402,25 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
   }
 
   const changed = (key: keyof Draft) => draft[key] !== initial[key]
-  const settingsDirty = changed('model') || changed('budget') || changed('pace')
+  const settingsDirty = Object.keys(draft).some((key) => changed(key as keyof Draft))
   const dirty = settingsDirty
 
   const budget = draft.budget.trim()
   const budgetValid = budget === '' || DECIMAL.test(budget)
   const pace = draft.pace.trim()
   const paceValid = pace === '' || (/^\d{1,5}$/.test(pace) && Number(pace) >= 1)
+  const memoryDays = draft.memoryDays.trim()
+  const soulDays = draft.soulDays.trim()
+  const intervalValid = (value: string) => /^\d{1,5}$/.test(value)
+    && Number(value) >= 1 && Number(value) <= 10_000
+  const memoryDaysValid = intervalValid(memoryDays)
+  const soulDaysValid = intervalValid(soulDays)
   // No model is a legitimate thing to save. Meeting a Sim and writing down who it is, before
   // deciding what it costs to run it, is the normal order — and the row is already `unconfigured`,
   // so nothing is lost. Removing a model from a RUNNING Sim is the dangerous case, and the server
   // refuses that with a 409 the catch below puts on screen.
-  const canSave = dirty && budgetValid && paceValid && !saving
+  const canSave = dirty && budgetValid && paceValid
+    && memoryDaysValid && soulDaysValid && !saving
 
   async function save(event: React.FormEvent) {
     event.preventDefault()
@@ -402,12 +435,13 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
         // OpenRouter slug; sending the default explicitly keeps the row from being left with a
         // model and a null provider, which would fail only later, on the event path.
         provider: sim.provider ?? 'openrouter',
-        // A STRING, always — PORTING.md A1. `Number(budget)` here would be the natural thing to
+        // A STRING, always — ARCHITECTURE.md §7. `Number(budget)` here would be the natural thing to
         // write and would put money through a float before it ever reached the database.
         budgetUsd: orNull(draft.budget),
         minResponseIntervalS: pace === '' ? null : Number(pace),
-        // No soul: it is the Sim's. The form shows it read-only; it cannot send it.
-        // them, and the route would refuse them anyway.
+        memoryFlushIntervalDays: Number(memoryDays),
+        soulReflectionIntervalDays: Number(soulDays),
+        // No soul: it is the Sim's. The form shows it read-only and the route refuses it.
       })
       toast.success(`${label(sim)} saved`)
       router.refresh()
@@ -535,10 +569,47 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
                 )}
               </div>
 
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="flex flex-col gap-2">
+                  <Label htmlFor="memory-days">Memory window (Sim-days)</Label>
+                  <Input
+                    id="memory-days"
+                    value={draft.memoryDays}
+                    onChange={(event) => set('memoryDays', event.target.value)}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    aria-invalid={!memoryDaysValid}
+                    className="font-mono text-xs"
+                  />
+                  <p className={memoryDaysValid ? 'text-xs text-muted-foreground' : 'text-xs text-destructive'}>
+                    {memoryDaysValid
+                      ? 'How often recent life is compressed into a period memory.'
+                      : 'Enter 1–10,000 whole Sim-days.'}
+                  </p>
+                </div>
+                <div className="flex flex-col gap-2">
+                  <Label htmlFor="soul-days">Soul reflection (Sim-days)</Label>
+                  <Input
+                    id="soul-days"
+                    value={draft.soulDays}
+                    onChange={(event) => set('soulDays', event.target.value)}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    aria-invalid={!soulDaysValid}
+                    className="font-mono text-xs"
+                  />
+                  <p className={soulDaysValid ? 'text-xs text-muted-foreground' : 'text-xs text-destructive'}>
+                    {soulDaysValid
+                      ? 'Independent cadence for amending the Sim’s self-understanding.'
+                      : 'Enter 1–10,000 whole Sim-days.'}
+                  </p>
+                </div>
+              </div>
+
 
               {sim.status === 'unconfigured' && (
                 <p className="rounded-lg bg-muted/50 p-3 text-xs text-muted-foreground">
-                  Saving a model moves this Sim to <span className="font-medium">ready</span>. It
+                  Saving a model moves this Sim to <span className="font-medium">paused</span>. It
                   still will not act until you press Start.
                 </p>
               )}
@@ -981,8 +1052,8 @@ function EmptyState() {
     <div className="rounded-xl border border-dashed p-10 text-center">
       <h2 className="font-heading text-base font-medium">No Sims yet</h2>
       <p className="mx-auto mt-2 max-w-md text-sm text-muted-foreground">
-        Start The Sims 4 with the mod installed and load a household — Sims register themselves on
-        their first event.
+        Start The Sims 4 with the mod installed and load a household. The roster sync will add
+        every household member here.
       </p>
       <p className="mx-auto mt-3 max-w-md text-xs text-muted-foreground">
         This page refreshes on its own, so they will appear here as they arrive.

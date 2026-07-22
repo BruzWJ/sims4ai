@@ -1,5 +1,5 @@
 /**
- * Accounting-parity tests for the model-calling layer — docs/PORTING.md §A and §G.
+ * Accounting-contract tests for the model-calling layer — docs/ARCHITECTURE.md §7-§8.
  *
  * These drive the REAL AI SDK through a stubbed `fetch` rather than mocking `generateText`.
  * That is deliberate: every invariant here is lost inside the SDK's own parsing, not in our
@@ -8,7 +8,16 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { buildResult, clearProviderCache, generate, getModel, providerCacheSize, toDecimalString } from '../llm'
+import {
+  buildResult,
+  clearProviderCache,
+  generate,
+  getModel,
+  LlmCapacityExhaustedError,
+  providerConfigDigest,
+  providerCacheSize,
+  toDecimalString,
+} from '../llm'
 
 const CFG = {
   provider: 'openrouter',
@@ -20,6 +29,10 @@ const CFG = {
 const OPTS = {
   system: 'You are a Sim.',
   messages: [{ role: 'user' as const, content: 'You feel hungry.' }],
+  timeoutMs: 5_000,
+  runConfigDigest: 'r'.repeat(64),
+  beginAttempt: async (attempt: { retryOrdinal: number }) => String(attempt.retryOrdinal),
+  finishAttempt: async () => {},
 }
 
 /** A minimal OpenAI-shaped chat completion, with whatever usage the test cares about. */
@@ -237,32 +250,6 @@ describe('G — record what the provider actually served', () => {
     expect(res.meta.generationId).toBe('gen-abc123')
   })
 
-  it('converts Ollama nanosecond durations and top-level counts', () => {
-    // Ollama has no `usage` object: counts sit at the top level and durations are NANOseconds.
-    const res = buildResult(
-      CFG,
-      {
-        text: 'hi',
-        response: {
-          modelId: 'llama3.2',
-          body: {
-            model: 'llama3.2',
-            prompt_eval_count: 26,
-            eval_count: 298,
-            total_duration: 4_883_583_458,
-          },
-        },
-      },
-      12_000,
-      1,
-    )
-    expect(res.meta.usage.promptTokens).toBe(26)
-    expect(res.meta.usage.completionTokens).toBe(298)
-    expect(res.meta.usage.totalTokens).toBe(324)
-    // 4.883s, not 4_883_583_458ms.
-    expect(res.meta.latencyMs).toBeCloseTo(4883.583458, 3)
-    expect(res.meta.costUsd).toBeNull()
-  })
 })
 
 /* ─── A3: no usage.include ─────────────────────────────────────────────────── */
@@ -314,7 +301,7 @@ describe('reply shapes', () => {
     )
     const res = await generate(CFG, {
       ...OPTS,
-      tools: {
+      tools: [{
         name: 'act',
         description: 'Do one thing.',
         parameters: {
@@ -322,7 +309,7 @@ describe('reply shapes', () => {
           properties: { action_id: { type: 'string' }, reason: { type: 'string' } },
           required: ['action_id'],
         },
-      },
+      }],
     })
     expect(res.toolCalls).toEqual([
       { id: 'call_1', name: 'act', args: { action_id: 'a1', reason: 'hungry' } },
@@ -335,7 +322,7 @@ describe('reply shapes', () => {
     const stub = stubFetch(chatResponse())
     await generate(CFG, {
       ...OPTS,
-      tools: { name: 'act', description: 'Do one thing.', parameters: { type: 'object' } },
+      tools: [{ name: 'act', description: 'Do one thing.', parameters: { type: 'object' } }],
     })
     const body = stub.bodies()[0]
     expect(body?.['tools']).toMatchObject([{ type: 'function', function: { name: 'act' } }])
@@ -357,9 +344,154 @@ describe('reply shapes', () => {
   })
 })
 
+describe('physical provider-attempt metering', () => {
+  it('checks capacity immediately before the first physical request', async () => {
+    const stub = stubFetch(chatResponse())
+    const attempts: number[] = []
+
+    await expect(generate(CFG, {
+      ...OPTS,
+      beginAttempt: async (attempt) => {
+        attempts.push(attempt.retryOrdinal)
+        return null
+      },
+    })).rejects.toMatchObject({
+      name: 'LlmCapacityExhaustedError',
+      attemptsStarted: 0,
+    })
+
+    expect(attempts).toEqual([1])
+    expect(stub.bodies()).toEqual([])
+  })
+
+  it('meters every physical request, including a retry', async () => {
+    let fetches = 0
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      fetches += 1
+      if (fetches === 1) {
+        return new Response(JSON.stringify({ error: { message: 'temporary failure' } }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify(chatResponse()), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }))
+    const attempts: number[] = []
+    const outcomes: { id: string; outcome: string; error: string | null }[] = []
+
+    const result = await generate(CFG, {
+      ...OPTS,
+      beginAttempt: async (attempt) => {
+        attempts.push(attempt.retryOrdinal)
+        expect(attempt).toMatchObject({
+          provider: CFG.provider,
+          model: CFG.model,
+          providerConfigDigest: providerConfigDigest(CFG),
+          runConfigDigest: OPTS.runConfigDigest,
+        })
+        return String(attempt.retryOrdinal)
+      },
+      finishAttempt: async (id, outcome, error) => { outcomes.push({ id, outcome, error }) },
+    })
+
+    expect(attempts).toEqual([1, 2])
+    expect(fetches).toBe(2)
+    expect(result.meta.attempt).toBe(2)
+    expect(outcomes).toEqual([
+      { id: '1', outcome: 'error', error: expect.stringContaining('API') },
+      { id: '2', outcome: 'ok', error: null },
+    ])
+  })
+
+  it('does not start a retry when the next physical-attempt gate denies capacity', async () => {
+    let fetches = 0
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      fetches += 1
+      return new Response(JSON.stringify({ error: { message: 'temporary failure' } }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' },
+      })
+    }))
+    const attempts: number[] = []
+
+    const promise = generate(CFG, {
+      ...OPTS,
+      beginAttempt: async (attempt) => {
+        attempts.push(attempt.retryOrdinal)
+        return attempt.retryOrdinal === 1 ? '1' : null
+      },
+    })
+
+    await expect(promise).rejects.toSatisfy((error: unknown) =>
+      error instanceof LlmCapacityExhaustedError
+      && error.attemptsStarted === 1
+      && error.lastProviderError !== undefined)
+    expect(attempts).toEqual([1, 2])
+    expect(fetches).toBe(1)
+  })
+
+  it('does not start or meter a retry after the request deadline expires during backoff', async () => {
+    let fetches = 0
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      fetches += 1
+      return new Response(JSON.stringify({ error: { message: 'temporary failure' } }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' },
+      })
+    }))
+    const attempts: number[] = []
+
+    await expect(generate(CFG, {
+      ...OPTS,
+      timeoutMs: 20,
+      beginAttempt: async (attempt) => {
+        attempts.push(attempt.retryOrdinal)
+        return String(attempt.retryOrdinal)
+      },
+    })).rejects.toBeDefined()
+
+    expect(attempts).toEqual([1])
+    expect(fetches).toBe(1)
+  })
+})
+
+describe('provider deadline', () => {
+  it('aborts one whole generation within the supplied lease-derived timeout', async () => {
+    let calls = 0
+    vi.stubGlobal('fetch', vi.fn((_url: unknown, init?: RequestInit) => {
+      calls += 1
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal
+        if (signal?.aborted === true) {
+          reject(signal.reason)
+          return
+        }
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    }))
+    const started = performance.now()
+
+    await expect(generate(CFG, { ...OPTS, timeoutMs: 20 })).rejects.toBeDefined()
+
+    expect(performance.now() - started).toBeLessThan(500)
+    expect(calls).toBe(1)
+  })
+})
+
 /* ─── provider cache ───────────────────────────────────────────────────────── */
 
 describe('provider cache', () => {
+  it('digests the exact endpoint and credential without exposing either credential', () => {
+    const first = providerConfigDigest(CFG)
+    expect(first).toMatch(/^[0-9a-f]{64}$/)
+    expect(first).not.toContain(CFG.apiKey)
+    expect(providerConfigDigest({ ...CFG, apiKey: 'rotated-secret' })).not.toBe(first)
+    expect(providerConfigDigest({ ...CFG, baseUrl: 'https://other.example/v1' })).not.toBe(first)
+  })
+
   it('reuses one model instance for the same config', () => {
     expect(getModel(CFG)).toBe(getModel(CFG))
     expect(providerCacheSize()).toBe(1)

@@ -1,8 +1,8 @@
 /**
  * Shell for the control plane — the screens a human uses to decide which Sims are alive.
  *
- * `(control)` is a route group, so it adds no URL segment: the pages below are `/sims` and
- * `/settings`.
+ * `(control)` is a route group, so it adds no URL segment: the pages below are `/sims`, `/arena`
+ * and `/settings`.
  *
  * ─── THE AUTH GATE LIVES HERE, NOT ON EACH PAGE ─────────────────────────────
  * Every route under this layout is behind one check. It was previously per-page, and only `/sims`
@@ -49,6 +49,7 @@ export default async function ControlLayout({
             <span className="h-7 font-heading text-lg font-medium">Sims4AI</span>
             <nav className="ml-4 flex items-center gap-3 text-xs">
               <a href="/sims" className="text-muted-foreground hover:text-foreground">Sims</a>
+              <a href="/arena" className="text-muted-foreground hover:text-foreground">Arena</a>
               <a href="/settings" className="text-muted-foreground hover:text-foreground">Settings</a>
             </nav>
             <SessionBar />

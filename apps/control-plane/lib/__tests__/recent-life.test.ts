@@ -58,14 +58,12 @@ describe('formatRecentLife — what the Sim reads back', () => {
 
     expect(failed).toContain('[failed]')
     expect(gone).toContain('[gone]')
-    // `dispatched` is the normal state of the latest act — the game reports back on a later request.
-    expect(formatRecentLife([entry({ action: 'Cook', status: 'dispatched' })])).not.toContain('[')
     expect(ok).not.toContain('[')
   })
 
   it('survives entries with nothing in them', () => {
     expect(() => formatRecentLife([entry({})])).not.toThrow()
-    expect(formatRecentLife([entry({})])).toContain('let it pass')
+    expect(formatRecentLife([entry({})])).toBe('')
     expect(formatRecentLife([])).toBe('')
   })
 })
@@ -130,6 +128,17 @@ describeDb('loadRecentLife (postgres)', () => {
 
     expect(got).toHaveLength(1)
     expect(got[0]?.reason).toBe('I keep thinking about the fire')
+  })
+
+  it('excludes a technical ingress failure that has no authored prose or action', async () => {
+    await db.execute(sql`
+      INSERT INTO sim.decision_log
+        (scope, event_id, source, idempotency_key, trigger, abs_ticks, sim_day, sim_hour, ts)
+      VALUES
+        (${key}, 'technical-error', 'ingress_error', 'ingress-error:technical-error',
+         'heartbeat', 2001, 3, 12, 2001)`)
+
+    expect(await loadRecentLife(db, scope)).toEqual([])
   })
 
   it('reads the outcome status written back onto the decision row', async () => {

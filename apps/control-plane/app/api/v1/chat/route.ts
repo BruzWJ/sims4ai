@@ -11,74 +11,150 @@
  * as the event payload.
  */
 import { db } from '../../../../../../packages/db/index'
+import { z } from 'zod'
 import { resolveTenant } from '../../../../lib/auth'
-import { decideEvent, defaultPorts, type DecidePorts } from '../../../../lib/decide'
-import { getRecorder, traceIndex } from '../../../../lib/runtime'
+import {
+  decideEvent,
+  defaultPorts,
+  wirePlayerIdSchema,
+  wireSimIdSchema,
+  wireUuidSchema,
+  worldClockSchema,
+  type DecidePorts,
+} from '../../../../lib/decide'
+import {
+  claimIngressRequest,
+  failIngress,
+  finishIngress,
+  ingressClaimError,
+  responseFromIngress,
+} from '../../../../lib/ingress'
+import { BufferedRecorder } from '../../../../lib/recording/buffered'
+import { createRequestDeadline } from '../../../../lib/request-deadline'
+import { getRecorder } from '../../../../lib/runtime'
 
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
 
 let ports: DecidePorts | null = null
 
-interface ChatBody {
-  request_id?: unknown
-  scope?: { player_id?: unknown; sim_id?: unknown }
-  player_message?: unknown
-  sim_context?: unknown
-  available_actions?: unknown
-}
+const chatBodySchema = z.object({
+  request_id: wireUuidSchema,
+  ts: z.number().finite(),
+  scope: z.object({
+    player_id: wirePlayerIdSchema,
+    sim_id: wireSimIdSchema,
+  }).strict(),
+  player_message: z.string().min(1),
+  sim_context: z.object({
+    is_idle: z.boolean(),
+    on_lot: z.boolean(),
+    world: worldClockSchema,
+  }).passthrough(),
+  available_actions: z.array(z.unknown()),
+  available_actions_health: z.object({
+    status: z.enum(['ready', 'partial', 'unavailable']),
+    reasons: z.array(z.string()),
+  }).strict(),
+  mod_health: z.record(z.string(), z.unknown()),
+}).strict()
+type ChatBody = z.infer<typeof chatBodySchema>
 
 export async function POST(req: Request): Promise<Response> {
+  const deadline = createRequestDeadline()
   const tenant = await resolveTenant(req)
   if (tenant === null) {
     return Response.json(
-      { error: { code: 'AUTH_TOKEN_MISMATCH', message: 'invalid or missing API key' } },
+      { error: { code: 'AUTH_KEY_MISMATCH', message: 'invalid or missing API key' } },
       { status: 401 },
     )
   }
 
-  let body: ChatBody
+  let rawText: string
+  let parsed: unknown
   try {
-    body = (await req.json()) as ChatBody
+    rawText = await req.text()
+    parsed = JSON.parse(rawText) as unknown
   } catch {
     return Response.json({ error: { code: 'INVALID_JSON', message: 'body is not JSON' } }, { status: 400 })
   }
+  const validated = chatBodySchema.safeParse(parsed)
+  if (!validated.success) {
+    return Response.json(
+      { error: { code: 'INVALID_CHAT', message: 'body does not match the current chat contract' } },
+      { status: 400 },
+    )
+  }
+  const body: ChatBody = validated.data
 
-  const requestId = typeof body.request_id === 'string' ? body.request_id : ''
-  const message = typeof body.player_message === 'string' ? body.player_message : ''
+  const requestId = body.request_id
+  const playerId = body.scope.player_id
+  const simId = body.scope.sim_id
+  const message = body.player_message
+  const simContext = body.sim_context
+  const world = body.sim_context.world
+  const hour = world.sim_time === null ? null : Number.parseInt(world.sim_time.slice(0, 2), 10)
 
   // Reshaped into a game event so it goes through exactly the same path as everything else.
   // `intrusive_thought` is not in the ROUTINE set, so it takes the model path — which is the
   // point: a stray thought deserves a considered response, not a need-utility score.
+  ports ??= defaultPorts(db)
+  let ingress: Awaited<ReturnType<typeof claimIngressRequest>> | null = null
+  try {
+    ingress = await claimIngressRequest(
+      db, 'chat', tenant.userId, requestId, playerId, simId, rawText,
+    )
+  } catch (error) {
+    return responseFromIngress({
+      responseText: JSON.stringify({
+        error: {
+          code: 'INGRESS_UNAVAILABLE',
+          message: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+          request_id: requestId,
+          retryable: true,
+        },
+      }),
+      status: 200,
+      provider: null,
+    })
+  }
+  if (ingress.kind === 'replay') return responseFromIngress(ingress.response)
+  if (ingress.kind !== 'claimed') return ingressClaimError(ingress.kind, requestId)
+
   const event = {
     event_id: requestId,
     type: 'intrusive_thought',
-    // MUST be explicit and unique. The generic dedupe key is
-    // `<type>:<sim>:<day>:<hour>`, and chat carries no game_time — so day/hour are both '?' and
-    // every message from a Sim would derive the SAME key. The player's second message inside
-    // the 90s TTL would be silently deduped and they would get no reply at all.
-    //
-    // Deduping chat is wrong in principle too: a repeated game event is noise to collapse, but
-    // a person typing the same line twice means it twice. The mod already sends a fresh uuid4
-    // per invocation (main.py), so the request id is exactly the right key.
+    // A repeated game event is noise to collapse, but a person typing the same line twice means
+    // it twice. The mod sends a fresh uuid4 per invocation, so the request id is the exact key.
     dedupe_key: `chat:${requestId}`,
-    scope: body.scope ?? {},
-    ts: Date.now() / 1000,
-    game_time: {},
-    on_lot: true,
-    game_speed: 1,
+    scope: body.scope,
+    ts: body.ts,
+    game_time: {
+      sim_day: world.day,
+      sim_hour: hour,
+      abs_ticks: world.abs_ticks,
+    },
+    on_lot: simContext.on_lot,
+    game_speed: world.game_speed,
     payload: { message },
-    sim_context: body.sim_context ?? {},
-    available_actions: body.available_actions ?? [],
+    sim_context: simContext,
+    available_actions: body.available_actions,
+    available_actions_health: body.available_actions_health,
+    mod_health: body.mod_health,
   }
 
-  ports ??= defaultPorts(db)
-  const result = await decideEvent(event, {
-    ports,
-    recorder: getRecorder(),
-    traceIndex,
-    tenant,
-  })
-
-  return Response.json(result.body, { status: result.status ?? 200 })
+  const recorder = new BufferedRecorder(getRecorder())
+  let result
+  try {
+    result = await decideEvent(event, {
+      ports,
+      recorder,
+      tenant,
+      deadline,
+      ingress: ingress.claim,
+    })
+  } catch (error) {
+    return failIngress(db, ingress.claim, recorder, error)
+  }
+  return finishIngress(db, ingress.claim, result, recorder)
 }

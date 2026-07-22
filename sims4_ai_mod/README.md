@@ -1,166 +1,76 @@
-# Sims4AI — Talk to Your Sims (They Talk Back)
+# Sims4AI in-game mod
 
-A Sims 4 script mod that connects your Sim to a real AI (Claude by Anthropic). Your Sim becomes self-aware — it knows it's inside The Sims 4, knows you're the player, and will chat with you about its simulated life using live game data.
+This directory contains the thin Python 3.7 component that runs inside The Sims 4. It perceives
+the live world, sends events and exact action menus to the Sims4AI control plane, and executes the
+one action the control plane selects. It does not call a model, hold credentials for a provider,
+rank actions, or own memory.
 
----
+For complete installation instructions on Linux, macOS, native Windows, and WSL2, use
+[`docs/SETUP.md`](../docs/SETUP.md). The control plane owns accounts, OpenRouter configuration,
+model selection, budgets, research recording, durable memory, and soul reflection.
 
-## What This Mod Does
+## What the mod does
 
-When you open the cheat console and type `ai.chat How are you?`, the mod:
+- Observes nearby interactions and salient game events.
+- Builds live Sim context: visible motives, mood, relationships, career, aspiration, location, and
+  other game-authored state.
+- Enumerates exact actions from the game's `potential_interactions(context)` surfaces, plus the
+  always-available phone, inventory, map navigation, and life-management panels.
+- Sends household rosters and events to the local control plane over HTTP using only the standard
+  library available in the game's Python sandbox.
+- Pushes a selected affordance as a user-intent interaction and reports its result.
 
-1. Grabs your active Sim's **live data** — name, traits, mood, needs, skills, career, relationships, what they're doing, what actions you've queued
-2. Sends it all to Claude's AI with a personality prompt that says *"You are this Sim, you know you're in The Sims 4, the player is a real person watching you"*
-3. The AI responds in-character and the response shows up as an **in-game notification popup**
+Every enabled Sim in the active household is driven independently, whether selected or not.
+Selection only scopes interactive console commands.
 
-Your Sim will reference its actual game state: complain when hungry, comment on what you're making it do, joke about Sims mechanics, and use Simlish.
+## Commands
 
----
+Open the cheat console with Ctrl+Shift+C:
 
-## Setup Guide (Step by Step)
-
-### Step 1: Get a Claude API Key
-
-1. Go to [console.anthropic.com](https://console.anthropic.com)
-2. Create a free account
-3. Go to **API Keys** and create a new key
-4. Copy the key (starts with `sk-ant-...`)
-5. Add a few dollars of credit (each chat message costs less than $0.01)
-
-### Step 2: Edit the Config
-
-1. Open the folder you downloaded
-2. Open `ai_sim_mod/config.py` in any text editor (Notepad works fine)
-3. Find this line:
-   ```
-   API_KEY = "PASTE_YOUR_API_KEY_HERE"
-   ```
-4. Replace it with your real key:
-   ```
-   API_KEY = "sk-ant-your-actual-key-here"
-   ```
-5. Save the file
-
-### Step 3: Build the Mod File
-
-You need Python installed on your computer (not the game's Python — your own).
-
-1. Download Python from [python.org](https://python.org) if you don't have it
-2. Open a terminal/command prompt
-3. Navigate to the mod folder:
-   ```
-   cd path/to/sims4_ai_mod
-   ```
-4. Run the build script:
-   ```
-   python build.py
-   ```
-5. This creates `Sims4AI.ts4script`
-
-### Step 4: Install the Mod
-
-1. Copy `Sims4AI.ts4script` to your Sims 4 Mods folder:
-   - **Windows:** `Documents\Electronic Arts\The Sims 4\Mods\`
-   - **Mac:** `~/Documents/Electronic Arts/The Sims 4/Mods/`
-2. You can put it inside a subfolder if you want (e.g., `Mods/Sims4AI/`)
-
-### Step 5: Enable Script Mods
-
-1. Open The Sims 4
-2. Go to **Game Options → Other**
-3. Check ✅ **Enable Custom Content and Mods**
-4. Check ✅ **Script Mods Allowed**
-5. Restart the game
-
-### Step 6: Use It!
-
-1. Load into a household
-2. Select a Sim
-3. Open the cheat console: **Ctrl + Shift + C** (or all 4 triggers on console)
-4. Type any of these commands:
-
-| Command | What it does |
+| Command | Meaning |
 |---|---|
-| `ai.hey` | Your Sim greets you for the first time |
-| `ai.chat Hello!` | Send a message to your Sim |
-| `ai.chat Why are you sad?` | Ask about their mood |
-| `ai.chat Stop eating, go to work` | Give them orders (they'll have opinions) |
-| `ai.status` | See all the data the AI has about your Sim |
-| `ai.reset` | Clear conversation history |
-| `ai.help` | Show all commands |
+| `ai.chat <thought>` | Give the selected Sim an intrusive thought. It may act on it or let it pass; this is not an order. |
+| `ai.status` | Show server, account, selected-Sim, menu, and mod-health diagnostics. |
+| `ai.help` | Show the command summary. |
 
----
+The agent is framed as a person living its own life. It is not told about a simulation or a player.
 
-## Example Conversations
+## Build and install
 
-**You:** `ai.chat Hey, how's life?`
-**Sim:** "Sul sul! Life's... well, it's a life YOU designed, so I blame you for my tiny kitchen. My hunger bar is at 30% btw. Just saying. 👀"
+The game loads Python 3.7 bytecode, so the archive must be built with an exact Python 3.7
+interpreter:
 
-**You:** `ai.chat Go make some food then`
-**Sim:** "Oh wow, the almighty Player grants me permission to eat! *drags self to the fridge* You know you could've just clicked on the fridge for me, right?"
-
-**You:** `ai.chat I'm thinking of removing the pool ladder`
-**Sim:** "DON'T. YOU. DARE. I know what happens in this game. I've heard the stories. I will haunt your entire bloodline, Player."
-
----
-
-## Customization
-
-### Change the Sim's Personality
-
-Open `ai_sim_mod/config.py` and edit the `BASE_PERSONALITY` string. You can make your Sim:
-- More serious or philosophical
-- Completely unaware (remove the self-awareness parts)
-- Speak in a specific style
-- Have a particular backstory
-
-After editing, run `python build.py` again and replace the old `.ts4script` file.
-
-### Use a Different AI Model
-
-In `config.py`, change the `MODEL` variable. Options:
-- `claude-sonnet-4-20250514` — fast and cheap (recommended)
-- `claude-opus-4-20250514` — smartest but slower and pricier
-
----
-
-## Troubleshooting
-
-| Problem | Fix |
-|---|---|
-| Commands don't work | Make sure Script Mods are enabled in game settings, then restart |
-| "Bad API key" error | Double-check your key in config.py, rebuild with `python build.py` |
-| No notification popup | Check the cheat console — the response still prints there as fallback |
-| Game crashes on load | Check `Documents/Electronic Arts/The Sims 4/lastException.txt` for errors |
-| "Can't reach API" | Make sure your internet is connected and not blocking the game |
-
----
-
-## File Structure
-
-```
-sims4_ai_mod/
-├── build.py              ← Run this to build the .ts4script
-├── README.md             ← This guide
-└── ai_sim_mod/
-    ├── __init__.py       ← Package loader
-    ├── config.py         ← YOUR API KEY + personality prompt
-    ├── main.py           ← Cheat console commands
-    ├── llm_client.py     ← Talks to Claude's API
-    ├── sim_context.py    ← Reads live Sim data from the game
-    └── chat_ui.py        ← Shows notifications in-game
+```bash
+PYTHON37=/absolute/path/to/python3.7 python3 build.py
 ```
 
----
+This creates `Sims4AI.ts4script`. `bun run mod:build` also refreshes the fixed server release asset;
+the control plane only copies that packaged asset at runtime. Manual copy locations and
+platform-specific details are in [`docs/SETUP.md`](../docs/SETUP.md).
 
-## Cost
+After replacing the archive, fully quit and restart The Sims 4. Script mods attach only at game
+launch.
 
-Each message costs roughly $0.002–$0.005 with Claude Sonnet. You could have hundreds of conversations for under $1.
+## State ownership
 
----
+The mod deliberately holds no decision history. Authored recent life is durably rebuilt from the
+server's decision journal, older periods and life stages are compressed into server-owned memory,
+and the Sim periodically revises its agent-only soul. Aspirations remain game-native state: when a
+Sim chooses one, the mod applies it through the game's aspiration system so progress remains real.
 
-## Notes
+Provider credentials and behavior settings never belong in this package. Configure them in the
+control plane described by [`docs/SETUP.md`](../docs/SETUP.md).
 
-- The mod reads game data **read-only** — it never modifies your save
-- Conversation history resets when you quit the game
-- The AI responds based on your Sim's actual live state — mood, needs, and all
-- Works with any Sim in any household — just select them and chat
+## Source layout
+
+| Path | Role |
+|---|---|
+| `build.py` | Compile Python 3.7 bytecode and package `Sims4AI.ts4script`. |
+| `ai_sim_mod/main.py` | The three console commands and selected-Sim helpers. |
+| `ai_sim_mod/event_hooks.py` | Interaction observation, event upload, and causal idle wakeups. |
+| `ai_sim_mod/game_events.py` | Dynamic game-event bus subscriptions. |
+| `ai_sim_mod/available_actions.py` | Exact action enumeration, description, caching, and execution. |
+| `ai_sim_mod/sim_context.py` | Live game-authored perception. |
+| `ai_sim_mod/tool_executor.py` | Tool dispatch on the simulation thread. |
+| `ai_sim_mod/lifecycle.py` | Zone-scoped installation and health. |
+| `ai_sim_mod/http_client.py` | Standard-library HTTP transport to the control plane. |

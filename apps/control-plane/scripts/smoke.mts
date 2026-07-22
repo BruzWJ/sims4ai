@@ -1,188 +1,357 @@
 /**
- * End-to-end smoke test: drives the exact HTTP conversation the in-game mod has with the server.
+ * Server-side HTTP acceptance run for the installed-mod wire.
  *
- * The mod is only an HTTP client, so every request below is byte-for-byte what
- * `sims4_ai_mod/ai_sim_mod/http_client.py` sends. That means this proves the loop without
- * needing The Sims 4 running — which is the difference between "it typechecks" and "it works".
- *
- * Run:  bun run smoke        (see package.json; needs DATABASE_URL and a dev server)
+ * Deterministic decision/resume behavior belongs to the injected-port test suite. This script is
+ * the separate opt-in real-provider run: it spends real tokens and therefore requires
+ * SIMS4AI_SMOKE_REAL_PROVIDER=1 plus an API key whose account has a provider credential.
+ * It does not claim to validate EA hooks; the final message names the in-game acceptance still due.
  */
+import { randomUUID } from 'node:crypto'
+
+import { sql } from 'drizzle-orm'
+
 import { db } from '../../../packages/db/index'
-import { configureSim, listSims, setSimStatus } from '../lib/control'
+import { resolveTenant } from '../lib/auth'
+import { configureSim, getSim, setSimStatus } from '../lib/control'
 
-const BASE = process.env.SIMS4AI_SMOKE_BASE ?? 'http://127.0.0.1:8765'
-const TOKEN = process.env.SIMS4AI_API_KEY ?? ''
-
-const PLAYER = 'smoke-player'
-const SIM = '7700'
-
+const base = process.env.SIMS4AI_SMOKE_BASE ?? 'http://127.0.0.1:8765'
+const apiKey = process.env.SIMS4AI_API_KEY ?? ''
+const realProvider = process.env.SIMS4AI_SMOKE_REAL_PROVIDER === '1'
+const provider = process.env.SIMS4AI_SMOKE_PROVIDER ?? 'openrouter'
+const model = process.env.SIMS4AI_SMOKE_MODEL ?? ''
+const smokeId = randomUUID().replaceAll('-', '')
+const playerId = `player-${smokeId}`
+const simId = String(Number.parseInt(smokeId.slice(0, 12), 16) + 1)
+const householdId = String(Number.parseInt(smokeId.slice(12, 24), 16) + 1)
+const headers = { 'content-type': 'application/json', 'X-API-Key': apiKey }
 let failures = 0
+
 function check(label: string, ok: boolean, detail = ''): void {
-  console.log(`${ok ? '  PASS' : '  FAIL'}  ${label}${detail ? ` — ${detail}` : ''}`)
+  console.log(`${ok ? '  PASS' : '  FAIL'}  ${label}${detail === '' ? '' : ` — ${detail}`}`)
   if (!ok) failures += 1
 }
 
-const headers: Record<string, string> = { 'content-type': 'application/json' }
-if (TOKEN !== '') headers['X-API-Key'] = TOKEN
+async function post(path: string, body: unknown) {
+  const response = await fetch(`${base}${path}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  })
+  const text = await response.text()
+  let json: Record<string, unknown> = {}
+  try { json = JSON.parse(text) as Record<string, unknown> } catch { /* reported by caller */ }
+  return { status: response.status, json, text }
+}
 
-/** Exactly the body shape `post_event` sends. */
-function gameEvent(type: string, extra: Record<string, unknown> = {}) {
+const actions = [
+  {
+    id: 'smoke-eat', label: 'Eat a Fresh Meal', target: 'Kitchen', category: 'object',
+    commodities: ['hunger'], social: false,
+  },
+]
+
+const context = (ticks: number) => ({
+  sim_name: 'Smoke Test',
+  age: 'Age.ADULT',
+  mood: { name: 'Hungry', intensity: 2 },
+  needs: { hunger: 8, energy: 75 },
+  traits: ['Thoughtful'],
+  current_action: 'Idle',
+  queued_actions: [],
+  is_idle: true,
+  on_lot: true,
+  world: {
+    day: 3, sim_time: '14:00', game_speed: 1, abs_ticks: ticks, household_funds: 1200,
+  },
+})
+
+const modHealth = {
+  zone_generation: 1,
+  active: true,
+  healthy: true,
+  components: {
+    world_hook: { installed: true, healthy: true, errors: [] },
+    state_bus: {
+      zone_generation: 1,
+      installed: true,
+      healthy: true,
+      required_members: ['MoodChange'],
+      registered_members: ['MoodChange'],
+      missing_members: [],
+      counters: { handled: 1, emitted: 1, filtered: 0 },
+      errors: [],
+    },
+    heartbeat: { installed: true, healthy: true, errors: [] },
+  },
+  player_identity: {
+    healthy: true,
+    source: 'account_id',
+    path: 'client.account.id',
+    error: null,
+  },
+  errors: [],
+}
+
+function event(type: string, ticks: number, payload: Record<string, unknown> = {}) {
   return {
-    event_id: `smoke-${type}-${Math.random().toString(36).slice(2, 10)}`,
+    event_id: randomUUID(),
     type,
-    scope: { player_id: PLAYER, sim_id: SIM },
+    dedupe_key: `smoke:${randomUUID()}`,
+    scope: { player_id: playerId, sim_id: simId },
     ts: Date.now() / 1000,
-    game_time: { sim_day: 3, sim_hour: 14, abs_ticks: 999, save_gen: 'g1' },
+    game_time: { sim_day: 3, sim_hour: 14, abs_ticks: ticks },
     on_lot: true,
     game_speed: 1,
-    payload: {},
-    // Explicit and unique per call. The derived key for queue_idle is `idle:<sim>:<hour>`, and
-    // every event here shares one game_time — so without this the 2nd..Nth events collapse onto
-    // the first claim and come back `deduped`, making this script report failures that are
-    // really its own doing. A real game spreads these across sim-hours.
-    dedupe_key: `smoke-${Math.random().toString(36).slice(2, 10)}`,
-    sim_context: {
-      sim_name: 'Bella Smoke',
-      age: 'adult',
-      mood: { name: 'Tense', intensity: 2 },
-      needs: { Hunger: 12, Energy: 80 },
-      traits: ['Gloomy'],
-      world: { household_funds: 1200 },
-    },
-    available_actions: [
-      { id: 'a-eat', label: 'Have Grilled Cheese', target: 'Fridge', commodities: ['hunger'] },
-      { id: 'a-tv', label: 'Watch TV', target: 'TV', commodities: ['fun'] },
-      { id: 'a-bad', label: 'Reset Sim', category: 'debug' },
-    ],
-    ...extra,
+    payload,
+    sim_context: context(ticks),
+    available_actions: actions,
+    available_actions_health: { status: 'ready', reasons: [] },
+    mod_health: modHealth,
   }
 }
 
-async function post(path: string, body: unknown) {
-  const res = await fetch(`${BASE}${path}`, {
-    method: 'POST', headers, body: JSON.stringify(body),
-  })
-  const text = await res.text()
-  let json: Record<string, unknown> = {}
-  try { json = JSON.parse(text) as Record<string, unknown> } catch { /* keep raw */ }
-  return { status: res.status, json, text }
+async function researchCounts() {
+  const rows = await db.execute(sql`
+    SELECT
+      (SELECT count(*)::int FROM research.game_event e
+       JOIN research.sim s ON s.sim_uid = e.sim_uid
+       WHERE s.player_id = ${playerId} AND s.sim_id = ${simId}) AS events,
+      (SELECT count(*)::int FROM research.decision d
+       JOIN research.sim s ON s.sim_uid = d.sim_uid
+       WHERE s.player_id = ${playerId} AND s.sim_id = ${simId}) AS decisions,
+      (SELECT count(*)::int FROM research.llm_call l
+       JOIN research.sim s ON s.sim_uid = l.sim_uid
+       WHERE s.player_id = ${playerId} AND s.sim_id = ${simId}) AS calls`)
+  const row = rows[0] as { events: number; decisions: number; calls: number }
+  return { events: Number(row.events), decisions: Number(row.decisions), calls: Number(row.calls) }
 }
+
+interface AccountingRow {
+  model: string | null
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  cost_usd: string | null
+  raw_usage: Record<string, unknown> | null
+}
+
+async function successfulAccounting(): Promise<AccountingRow[]> {
+  return db.execute(sql`
+    SELECT l.model, l.prompt_tokens, l.completion_tokens, l.total_tokens,
+           l.cost_usd::text AS cost_usd, l.raw_usage
+    FROM research.llm_call l
+    JOIN research.sim s ON s.sim_uid = l.sim_uid
+    WHERE s.player_id = ${playerId} AND s.sim_id = ${simId} AND l.outcome = 'ok'
+    ORDER BY l.ts`) as unknown as AccountingRow[]
+}
+
+const decimalCost = /^(?:0|[1-9]\d*)(?:\.\d+)?$/
+const canonicalUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+function hasProviderCost(row: AccountingRow): boolean {
+  const usage = row.raw_usage
+  return usage !== null
+    && (Object.hasOwn(usage, 'cost') || Object.hasOwn(usage, 'total_cost'))
+    && row.cost_usd !== null
+    && decimalCost.test(row.cost_usd)
+}
+
+async function poll<T>(read: () => Promise<T>, ready: (value: T) => boolean, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs
+  let value = await read()
+  while (!ready(value) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    value = await read()
+  }
+  return value
+}
+
+type ToolCall = { id: string; name: string; args: Record<string, unknown> }
+const callsOf = (body: Record<string, unknown>): ToolCall[] =>
+  Array.isArray(body['tool_calls']) ? body['tool_calls'] as ToolCall[] : []
 
 async function main(): Promise<void> {
-  console.log(`\nSims4AI end-to-end smoke — ${BASE}\n`)
+  console.log(`\nSims4AI server acceptance — ${base}\n`)
 
-  // 1. Liveness. The one unauthenticated endpoint; the mod uses it to tell "server down" from
-  //    "server rejected me", which are different things to show a player.
-  console.log('1. server reachable')
-  const health = await fetch(`${BASE}/v1/health`)
-  check('GET /v1/health returns 200', health.status === 200, `got ${health.status}`)
-  if (health.status !== 200) {
-    console.log('\n   Server is not up. Start it with: bun run dev\n')
-    process.exit(1)
+  const health = await fetch(`${base}/v1/health`)
+  check('unauthenticated GET /v1/health is live', health.status === 200, `status=${health.status}`)
+  if (health.status !== 200) return finish()
+
+  check('SIMS4AI_API_KEY is supplied', apiKey !== '')
+  const tenant = apiKey === '' ? null : await resolveTenant(new Request(base, { headers }))
+  check('API key resolves to one tenant', tenant !== null)
+  if (tenant === null) return finish()
+
+  const household = await post('/v1/household', {
+    player_id: playerId,
+    household_id: householdId,
+    household_name: 'Smoke Household',
+    sims: [{ sim_id: simId, sim_name: 'Smoke Test' }],
+  })
+  check('authenticated household sync succeeds', household.status === 200, household.text)
+  check(
+    'roster starts unconfigured',
+    (household.json['sims'] as { status?: string }[] | undefined)?.[0]?.status === 'unconfigured',
+  )
+
+  const unconfigured = await post('/v1/events', event('heartbeat', 1_000))
+  check('unconfigured event has no action', callsOf(unconfigured.json).length === 0)
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  check(
+    'unconfigured event writes no research rows',
+    Object.values(await researchCounts()).every((count) => count === 0),
+  )
+
+  check('SIMS4AI_SMOKE_REAL_PROVIDER=1 explicitly opts into token spend', realProvider)
+  check('SIMS4AI_SMOKE_MODEL names the real model', model !== '')
+  if (!realProvider || model === '') {
+    console.log('\n  Deterministic server-loop coverage lives in `bun run test`.')
+    console.log('  Re-run with SIMS4AI_SMOKE_REAL_PROVIDER=1 and SIMS4AI_SMOKE_MODEL=… for this acceptance.\n')
+    return finish()
   }
 
-  // 2. A Sim the control plane has never seen fires its first event. It must register itself and
-  //    must NOT act — a Sim nobody configured must never spend a token (F2).
-  console.log('\n2. unknown Sim auto-registers and stays inert')
-  const first = await post('/v1/events', gameEvent('queue_idle'))
-  check('POST /v1/events returns 200', first.status === 200, `got ${first.status}`)
-  check(
-    'decision is "unconfigured" (not acting)',
-    first.json['decision'] === 'unconfigured',
-    `got ${JSON.stringify(first.json['decision'])}`,
-  )
-  check('no tool_calls dispatched', ((first.json['tool_calls'] as unknown[]) ?? []).length === 0)
-
-  const sims = await listSims(db)
-  const registered = sims.find((s) => s.playerId === PLAYER && s.simId === SIM)
-  check('Sim appears in the control plane', registered !== undefined)
-  check('status is "unconfigured"', registered?.status === 'unconfigured', registered?.status)
-  check('sim_name captured from the game', registered?.simName === 'Bella Smoke', registered?.simName ?? '')
-
-  // 3. A human configures it. Choosing a model promotes unconfigured -> ready.
-  console.log('\n3. operator configures a model')
-  const configured = await configureSim(db, { playerId: PLAYER, simId: SIM }, {
-    provider: 'openrouter', model: 'openai/gpt-4o-mini', maxLlmCallsPerHour: 40,
+  const configured = await configureSim(db, tenant.userId, { playerId, simId }, {
+    provider,
+    model,
+    maxLlmCallsPerHour: 40,
   })
-  check('status promoted to "paused"', configured.status === 'paused', configured.status)
+  check('configuration transitions unconfigured → paused', configured.status === 'paused')
 
-  const stillIdle = await post('/v1/events', gameEvent('queue_idle'))
+  const paused = await post('/v1/events', event('MoodChange', 2_000))
+  check('paused event has no action', callsOf(paused.json).length === 0)
+  await new Promise((resolve) => setTimeout(resolve, 500))
   check(
-    'ready-but-not-started STILL does not act',
-    stillIdle.json['decision'] === 'unconfigured',
-    `got ${JSON.stringify(stillIdle.json['decision'])}`,
+    'paused event writes no research rows',
+    Object.values(await researchCounts()).every((count) => count === 0),
   )
 
-  // 4. Start it. Only now may it act.
-  console.log('\n4. operator presses Start')
-  const started = await setSimStatus(db, { playerId: PLAYER, simId: SIM }, 'enabled')
-  check('status is "enabled"', started?.status === 'enabled', started?.status ?? 'null')
+  const enabled = await setSimStatus(db, tenant.userId, { playerId, simId }, 'enabled')
+  check('owner-scoped control transitions paused → enabled', enabled?.status === 'enabled')
 
-  const acted = await post('/v1/events', gameEvent('queue_idle'))
-  const decision = String(acted.json['decision'] ?? '')
-  const toolCalls = (acted.json['tool_calls'] as { id?: string; name?: string; args?: Record<string, unknown> }[]) ?? []
-  check('a routine event now produces a decision', decision !== 'unconfigured', `decision=${decision}`)
-  check('the drive layer acted without a model call', decision === 'act_fast', `decision=${decision}`)
-  check('exactly one act dispatched', toolCalls.length === 1, `got ${toolCalls.length}`)
+  const beforeAttempts = await llmAttempts()
+  const first = await post('/v1/events', event('SituationStarted', 3_000, { urgent: true }))
+  const firstCalls = callsOf(first.json)
+  check('canonical health/urgency event is admitted', first.status === 200, first.text)
+  check('a real model attempt occurs before any fallback', await llmAttempts() > beforeAttempts)
+  check('one safe act is dispatched', firstCalls.length === 1 && firstCalls[0]?.name === 'act')
+  if (firstCalls.length !== 1) return finish()
 
-  const chosen = String(toolCalls[0]?.args?.['action_id'] ?? '')
-  check('chose the hunger action (need is critical)', chosen === 'a-eat', `chose ${chosen}`)
-  check('never offered the blocked debug action', chosen !== 'a-bad', `chose ${chosen}`)
-
-  // 5. The game reports back what happened — the half of the loop that was missing entirely.
-  console.log('\n5. game reports the action result')
-  const requestId = String(acted.json['request_id'] ?? '')
-  const result = await post('/v1/tools/result', {
+  const requestId = first.json['request_id']
+  check(
+    'event response carries the exact UUID request identity',
+    typeof requestId === 'string' && canonicalUuid.test(requestId),
+  )
+  if (typeof requestId !== 'string' || !canonicalUuid.test(requestId)) return finish()
+  const busyCall = firstCalls[0]!
+  const beforeBusy = await llmAttempts()
+  const busy = await post('/v1/tools/result', {
     request_id: requestId,
-    results: { [String(toolCalls[0]?.['id'] ?? 'c1')]: { status: 'acted', action_id: chosen } },
+    results: { [busyCall.id]: { status: 'acted', action_id: busyCall.args['action_id'] } },
   })
-  check('POST /v1/tools/result returns 200', result.status === 200, `got ${result.status}`)
-  check('mod tool loop terminates (empty tool_calls)',
-    ((result.json['tool_calls'] as unknown[]) ?? []).length === 0)
+  check('busy result is acknowledged', busy.status === 200)
+  check('busy result returns no menu/tool dispatch', callsOf(busy.json).length === 0)
+  check('busy result does not resume generation', await llmAttempts() === beforeBusy)
 
-  // 6. Engine-gated outcomes must be distinguishable from the model choosing to idle (D3).
-  console.log('\n6. gates record distinctly')
-  const ff = await post('/v1/events', gameEvent('queue_idle', { game_speed: 3 }))
-  check('fast-forward is refused', ff.json['decision'] === 'noop', String(ff.json['decision']))
-  const offLot = await post('/v1/events', gameEvent('queue_idle', { on_lot: false }))
-  check('off-lot is refused', offLot.json['decision'] === 'off_lot', String(offLot.json['decision']))
+  const idleWake = await post('/v1/events', event('queue_idle', 4_000, {
+    caused_by: busyCall.id,
+    caused_by_label: 'Eat a Fresh Meal',
+  }))
+  const idleWakeCalls = callsOf(idleWake.json)
+  check('idle wake makes another model decision', idleWakeCalls.length === 1)
+  if (idleWakeCalls.length !== 1) return finish()
 
-  // 7. Stop it. Same field the UI writes; no push to the game required.
-  console.log('\n7. operator presses Stop')
-  await setSimStatus(db, { playerId: PLAYER, simId: SIM }, 'paused')
-  const afterStop = await post('/v1/events', gameEvent('queue_idle'))
-  check('a stopped Sim is disabled', afterStop.json['decision'] === 'disabled',
-    String(afterStop.json['decision']))
+  const idleCall = idleWakeCalls[0]!
+  const idleRequestId = idleWake.json['request_id']
+  check(
+    'idle response carries the exact UUID request identity',
+    typeof idleRequestId === 'string' && canonicalUuid.test(idleRequestId),
+  )
+  if (typeof idleRequestId !== 'string' || !canonicalUuid.test(idleRequestId)) return finish()
+  const beforeIdleResult = await llmAttempts()
+  const idle = await post('/v1/tools/result', {
+    request_id: idleRequestId,
+    results: {
+      [idleCall.id]: {
+        status: 'acted',
+        action_id: idleCall.args['action_id'],
+        label: 'Eat a Fresh Meal',
+        available_actions: actions,
+        available_actions_health: { status: 'ready', reasons: [] },
+        sim_context: context(5_000),
+      },
+    },
+  })
+  check('idle result with a fresh menu is acknowledged', idle.status === 200, idle.text)
+  check('idle result performs the resumed model call', await llmAttempts() > beforeIdleResult)
 
-  // 8. The record. Gated events must be present, or "blocked" and "chose nothing" look the same.
-  console.log('\n8. the research record')
-  const { sql } = await import('drizzle-orm')
-  const rows = await db.execute(sql`
-    SELECT outcome, count(*)::int AS n FROM research.decision d
-    JOIN research.sim s ON s.sim_uid = d.sim_uid
-    WHERE s.player_id = ${PLAYER} GROUP BY outcome ORDER BY outcome`)
-  const outcomes = rows as unknown as { outcome: string; n: number }[]
-  console.log('  recorded outcomes:', outcomes.map((r) => `${r.outcome}=${r.n}`).join(' ') || '(none)')
-  const names = new Set(outcomes.map((r) => r.outcome))
-  // Inverted deliberately. A Sim that is not `enabled` is now refused ABOVE the recorder, so it
-  // leaves no run, session, event or decision — the human is playing it by hand and is not part of
-  // any experiment. This used to assert the opposite and could no longer pass.
-  check('a not-running Sim left no trace at all', !names.has('unconfigured') && !names.has('disabled'))
-  check('fast_forward recorded distinctly from noop', names.has('fast_forward'))
-  check('the action itself was recorded', names.has('drive') || names.has('act'))
+  const recorded = await poll(researchCounts, (counts) => counts.events >= 3
+    && counts.decisions >= 3 && counts.calls >= 3)
+  check('asynchronous research writer records admitted events', recorded.events >= 3)
+  check('asynchronous research writer records decisions', recorded.decisions >= 3)
+  check('asynchronous research writer records model calls', recorded.calls >= 3)
 
-  const tools = await db.execute(sql`
-    SELECT status, ok FROM research.tool_call t
+  const accounting = await successfulAccounting()
+  for (const [index, row] of accounting.entries()) {
+    console.log(
+      `  ACCOUNTING ${index + 1}  served=${row.model ?? '<missing>'} `
+      + `tokens=${row.prompt_tokens}+${row.completion_tokens}=${row.total_tokens} `
+      + `cost_usd=${row.cost_usd ?? '<missing>'}`,
+    )
+  }
+  check('at least one successful provider call is recorded', accounting.length > 0)
+  check('every successful call names the actual served model', accounting.every((row) =>
+    typeof row.model === 'string' && row.model.trim() !== ''))
+  check('every successful call has provider token accounting', accounting.every((row) =>
+    Number.isInteger(Number(row.prompt_tokens)) && Number(row.prompt_tokens) > 0
+      && Number.isInteger(Number(row.completion_tokens)) && Number(row.completion_tokens) >= 0
+      && Number.isInteger(Number(row.total_tokens)) && Number(row.total_tokens) > 0))
+  check('every successful call has total = prompt + completion', accounting.every((row) =>
+    Number(row.total_tokens) === Number(row.prompt_tokens) + Number(row.completion_tokens)))
+  check('every successful call has a provider-reported decimal cost',
+    accounting.every(hasProviderCost))
+
+  const toolRows = await poll(async () => db.execute(sql`
+    SELECT t.dispatch_id, t.phase, t.revision, t.status
+    FROM research.tool_call t
     JOIN research.sim s ON s.sim_uid = t.sim_uid
-    WHERE s.player_id = ${PLAYER} AND t.status <> 'dispatched' LIMIT 1`)
-  const tool = (tools as unknown as { status: string; ok: boolean | null }[])[0]
-  check('action OUTCOME recorded (not just the dispatch)', tool !== undefined,
-    tool ? `status=${tool.status} ok=${tool.ok}` : 'no result row')
-  check('the mod vocabulary survived', tool?.status === 'acted' && tool.ok === true,
-    tool ? `status=${tool.status} ok=${tool.ok}` : '')
+    WHERE s.player_id = ${playerId} AND s.sim_id = ${simId}
+    ORDER BY t.ts, t.revision`) as unknown as {
+      dispatch_id: string
+      phase: string
+      revision: number
+      status: string
+    }[], (rows) => rows.some((row) => row.phase === 'result'))
+  check('tool rows carry dispatch_id', toolRows.every((row) => row.dispatch_id !== ''))
+  check('tool rows carry dispatch/result phases',
+    toolRows.some((row) => row.phase === 'dispatch') && toolRows.some((row) => row.phase === 'result'))
+  check('tool rows carry revisions and current status vocabulary', toolRows.every((row) =>
+    Number.isInteger(Number(row.revision))
+      && ['dispatched', 'acted', 'failed', 'gone', 'unavailable'].includes(row.status)))
 
-  console.log(`\n${failures === 0 ? 'ALL CHECKS PASSED' : `${failures} CHECK(S) FAILED`}\n`)
-  process.exit(failures === 0 ? 0 : 1)
+  await setSimStatus(db, tenant.userId, { playerId, simId }, 'paused')
+  const beforePausedAgain = await researchCounts()
+  await post('/v1/events', event('heartbeat', 6_000))
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  check('post-run paused event still writes no row',
+    JSON.stringify(await researchCounts()) === JSON.stringify(beforePausedAgain))
+  check('final owner-scoped status is paused',
+    (await getSim(db, tenant.userId, { playerId, simId }))?.status === 'paused')
+
+  finish()
+}
+
+async function llmAttempts(): Promise<number> {
+  const rows = await db.execute(sql`
+    SELECT count(*)::int AS n FROM sim.llm_call
+    WHERE scope = ${`${playerId}\u001F${simId}`}`)
+  return Number((rows[0] as { n: number }).n)
+}
+
+function finish(): void {
+  console.log(`\n${failures === 0 ? 'SERVER ACCEPTANCE PASSED' : `${failures} CHECK(S) FAILED`}`)
+  console.log('This run does not validate EA hooks. Complete docs/IN_GAME_ACCEPTANCE.md on the')
+  console.log('named target build for off-camera scoping, hooks, queue drain, and affordances.\n')
+  process.exitCode = failures === 0 ? 0 : 1
 }
 
 await main()

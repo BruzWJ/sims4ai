@@ -1,28 +1,57 @@
 /**
  * Invariant tests for the recording layer.
  *
- * Each block below corresponds to an entry in docs/PORTING.md and asserts the PROPERTY, not the
- * shape — these are the defects two adversarial review passes found in the Python original, and
+ * Each block below corresponds to docs/ARCHITECTURE.md §7-§8 and asserts the PROPERTY, not the
+ * shape — these are defects earlier review passes found in the Python original, and
  * every one of them is something a competent rewrite reintroduces naturally.
  *
  * No database: the sink is faked in memory. Imports are relative and never reach `./sink`, so
  * nothing here pulls in a Postgres connection at import time.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
-  costString,
   eventRecord,
   jsonSafe,
   llmCallRecord,
   llmCallRecordFromMeta,
   stableStringify,
-  usageOf,
   uuidv7,
+  type EventRecordInit,
+  type LlmCallFromMetaInit,
+  type LlmCallRecordInit,
   type ResearchRecord,
 } from '../models'
-import { DecisionTrace, recordToolResult, resultStatus, TraceIndex } from '../trace'
+import { toDecimalString, type CallMeta } from '../../llm'
+import type { AvailableAction } from '../../actions'
+import {
+  DecisionTrace,
+  type TraceBody,
+  type TraceSimContext,
+  type TraceWorld,
+} from '../trace'
+import { BufferedRecorder } from '../buffered'
 import { QueueRecorder, type Recorder } from '../writer'
+
+const callMeta = (over: Partial<CallMeta> = {}): CallMeta => ({
+  provider: 'openrouter',
+  model: 'served/model',
+  generationId: 'generation-1',
+  finishReason: 'stop',
+  latencyMs: 10,
+  attempt: 1,
+  usage: {
+    promptTokens: 20,
+    completionTokens: 5,
+    totalTokens: 25,
+    reasoningTokens: 0,
+    cachedPromptTokens: 0,
+  },
+  costUsd: '0.0001',
+  reasoningText: null,
+  rawUsage: { cost: '0.0001' },
+  ...over,
+})
 
 /* ─── fakes ────────────────────────────────────────────────────────────────── */
 
@@ -91,17 +120,136 @@ class ThrowingRecorder implements Recorder {
 
 const silent = { onError: () => {} }
 
-const body = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
-  event_id: 'evt-1',
-  type: 'sim.idle',
-  scope: { player_id: 'p1', sim_id: 's1' },
-  game_time: { sim_day: 3, sim_hour: 14, abs_ticks: 999, save_gen: 'gen-a' },
-  on_lot: true,
-  game_speed: 1,
-  available_actions: [{ id: 'a1', label: 'Make Espresso' }],
-  sim_context: { sim_name: 'Bella', needs: { Hunger: 42.5 }, world: { household_funds: 1800 } },
+const action = (over: Partial<AvailableAction> = {}): AvailableAction => ({
+  id: 'a1',
+  label: 'Make Espresso',
+  target: 'Espresso Machine',
+  category: 'Food',
+  commodities: ['hunger'],
+  social: false,
   ...over,
 })
+
+type ContextOverrides = Omit<Partial<TraceSimContext>, 'location' | 'mood' | 'world'> & {
+  location?: Partial<TraceSimContext['location']> | undefined
+  mood?: Partial<TraceSimContext['mood']> | undefined
+  world?: Partial<TraceWorld> | undefined
+}
+type BodyOverrides = Omit<Partial<TraceBody>, 'sim_context'> & {
+  sim_context?: ContextOverrides | undefined
+}
+
+const body = (over: BodyOverrides = {}): TraceBody => {
+  const baseContext: TraceSimContext = {
+    sim_name: 'Bella',
+    age: 'YOUNGADULT',
+    mood: { name: 'Neutral', intensity: 0 },
+    needs: { hunger: 42.5 },
+    traits: [],
+    skills: {},
+    relationships: [],
+    career: null,
+    location: { current: 'Willow Creek Library', map: [] },
+    world: {
+      day: 3,
+      sim_time: '14:00',
+      abs_ticks: 999,
+      game_speed: 1,
+      household_funds: 1800,
+    },
+    on_lot: true,
+    is_idle: true,
+  }
+  const context = over.sim_context
+  const simContext: TraceSimContext = context === undefined
+    ? baseContext
+    : {
+        ...baseContext,
+        ...context,
+        location: { ...baseContext.location, ...context.location },
+        mood: { ...baseContext.mood, ...context.mood },
+        world: { ...baseContext.world, ...context.world },
+      }
+  return {
+    event_id: 'evt-1',
+    type: 'sim.idle',
+    scope: { player_id: 'p1', sim_id: 's1' },
+    game_time: { sim_day: 3, sim_hour: 14, abs_ticks: 999 },
+    on_lot: true,
+    game_speed: 1,
+    payload: {},
+    available_actions: [action()],
+    available_actions_health: { status: 'ready', reasons: [] },
+    ...over,
+    sim_context: simContext,
+  }
+}
+
+const eventFact = (over: Partial<EventRecordInit> = {}) => eventRecord({
+  playerId: 'p1',
+  simId: 's1',
+  sessionId: null,
+  clock: { simDay: 3, simHour: 14, absTicks: 999 },
+  runIdentity: undefined,
+  eventId: 'evt-1',
+  type: 'sim.idle',
+  dedupeKey: null,
+  onLot: true,
+  gameSpeed: 1,
+  payload: {},
+  actions: null,
+  actionsHealth: { status: 'ready', reasons: [] },
+  ...over,
+})
+
+const llmFact = (over: Partial<LlmCallRecordInit> = {}) => llmCallRecord({
+  playerId: 'p1',
+  simId: 's1',
+  sessionId: null,
+  clock: { simDay: 3, simHour: 14, absTicks: 999 },
+  runIdentity: undefined,
+  decisionUid: null,
+  provider: 'openrouter',
+  model: 'served/model',
+  generationId: null,
+  finishReason: null,
+  attempt: 1,
+  latencyMs: 0,
+  promptTokens: 0,
+  completionTokens: 0,
+  totalTokens: 0,
+  reasoningTokens: 0,
+  cachedPromptTokens: 0,
+  costUsd: null,
+  outcome: 'ok',
+  error: null,
+  promptLayers: null,
+  promptLayerBodies: [],
+  messages: null,
+  rawResponse: null,
+  responseText: null,
+  reasoningText: null,
+  rawUsage: null,
+  ...over,
+})
+
+const llmFromMeta = (meta: CallMeta, over: Partial<LlmCallFromMetaInit> = {}) =>
+  llmCallRecordFromMeta(meta, {
+    playerId: 'p1',
+    simId: 's1',
+    sessionId: null,
+    clock: { simDay: 3, simHour: 14, absTicks: 999 },
+    runIdentity: undefined,
+    decisionUid: null,
+    outcome: 'ok',
+    error: null,
+    promptLayers: null,
+    promptLayerBodies: [],
+    messages: null,
+    rawResponse: null,
+    responseText: null,
+    ...over,
+  })
 
 /* ─── C5: uuidv7 ───────────────────────────────────────────────────────────── */
 
@@ -135,92 +283,52 @@ describe('uuidv7 (C5)', () => {
 
 describe('cost (A1)', () => {
   it("round-trips '0.00031415' byte-for-byte", () => {
-    expect(costString('0.00031415')).toBe('0.00031415')
-    expect(llmCallRecord({ costUsd: '0.00031415' }).costUsd).toBe('0.00031415')
+    expect(toDecimalString('0.00031415')).toBe('0.00031415')
+    expect(llmFact({ costUsd: '0.00031415' }).costUsd).toBe('0.00031415')
   })
 
   it('never parses to a float — a lossy value would differ from the string', () => {
     // The canonical demonstration: 0.1 + 0.2 !== 0.3 in binary floating point.
-    const record = llmCallRecord({ costUsd: '0.30000000' })
+    const record = llmFact({ costUsd: '0.30000000' })
     expect(record.costUsd).toBe('0.30000000')
     expect(typeof record.costUsd).toBe('string')
     // A float round-trip would have collapsed the trailing zeros.
     expect(record.costUsd).not.toBe(String(0.3))
   })
 
-  it('tolerates a provider that sends a JSON number rather than dropping the record', () => {
-    expect(costString(0.00031415)).toBe('0.00031415')
-    expect(llmCallRecordFromMeta({ costUsd: 0.5 }).costUsd).toBe('0.5')
-  })
-
   it('expands exponential notation, so recorded costs compare as strings', () => {
-    expect(costString(1e-7)).toBe('0.0000001')
-    expect(costString('1E-7')).toBe('0.0000001')
+    expect(toDecimalString(1e-7)).toBe('0.0000001')
+    expect(toDecimalString('1E-7')).toBe('0.0000001')
   })
 
   it('rejects junk instead of letting it abort a numeric column', () => {
-    expect(costString('free')).toBeNull()
-    expect(costString(Number.NaN)).toBeNull()
-    expect(costString(Number.POSITIVE_INFINITY)).toBeNull()
-    expect(costString({})).toBeNull()
-    expect(costString(null)).toBeNull()
-    expect(costString('')).toBeNull()
+    expect(toDecimalString('free')).toBeNull()
+    expect(toDecimalString(Number.NaN)).toBeNull()
+    expect(toDecimalString(Number.POSITIVE_INFINITY)).toBeNull()
+    expect(toDecimalString({})).toBeNull()
+    expect(toDecimalString(null)).toBeNull()
+    expect(toDecimalString('')).toBeNull()
   })
 })
 
 /* ─── A2: reasoning ⊂ completion ───────────────────────────────────────────── */
 
 describe('token accounting (A2)', () => {
-  it('does NOT add reasoning_tokens to the total', () => {
-    const usage = usageOf({
-      prompt_tokens: 1200,
-      completion_tokens: 80,
-      reasoning_tokens: 50,
-    })
-    expect(usage.totalTokens).toBe(1280) // not 1330
-    expect(usage.reasoningTokens).toBe(50)
-  })
-
-  it('does NOT add cached_prompt_tokens to the total either', () => {
-    const usage = usageOf({
-      prompt_tokens: 1200,
-      cached_prompt_tokens: 900,
-      completion_tokens: 80,
-    })
-    expect(usage.totalTokens).toBe(1280)
-    expect(usage.cachedPromptTokens).toBe(900)
-  })
-
-  it("prefers the provider's own total when it sends one", () => {
-    expect(usageOf({ prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }).totalTokens)
-      .toBe(15)
-  })
-
-  it('reads nested detail blocks and Ollama-style top-level counts', () => {
-    expect(
-      usageOf({
-        prompt_tokens: 1200,
-        completion_tokens: 80,
-        completion_tokens_details: { reasoning_tokens: 50 },
-        prompt_tokens_details: { cached_tokens: 900 },
-      }),
-    ).toMatchObject({ totalTokens: 1280, reasoningTokens: 50, cachedPromptTokens: 900 })
-
-    // Ollama puts counts at the top level, with no `usage` object at all (§G).
-    expect(usageOf({ prompt_eval_count: 30, eval_count: 12 })).toMatchObject({
-      promptTokens: 30,
-      completionTokens: 12,
-      totalTokens: 42,
-    })
-  })
-
-  it('carries the subsets through a record built from provider meta', () => {
-    const record = llmCallRecordFromMeta({
+  it('carries the canonical SDK token subsets without adding them to the total', () => {
+    const record = llmFromMeta(callMeta({
       model: 'served-model',
-      usage: { prompt_tokens: 1200, completion_tokens: 80, reasoning_tokens: 50 },
-    })
+      usage: {
+        promptTokens: 1200,
+        completionTokens: 80,
+        totalTokens: 1280,
+        reasoningTokens: 50,
+        cachedPromptTokens: 900,
+      },
+    }))
     expect(record.totalTokens).toBe(1280)
     expect(record.promptTokens + record.completionTokens).toBe(record.totalTokens)
+    expect(record.reasoningTokens).toBe(50)
+    expect(record.cachedPromptTokens).toBe(900)
     // §G: record the model that came BACK.
     expect(record.model).toBe('served-model')
   })
@@ -238,11 +346,13 @@ describe('recording cannot break a decision (B1)', () => {
     let usedLlm = false
     expect(() => {
       trace.begin()
-      trace.menu({ offered: 12, blocked: 3, ranked: 9, text: '[a1] Make Espresso' })
-      trace.llmCall({ provider: 'openrouter', model: 'm', costUsd: 0.001 })
+      trace.menu({ offered: 12, blocked: 3, ranked: 9 })
+      trace.llmCall(callMeta({ model: 'm', costUsd: '0.001' }))
       chosenAction = 'a1'
       usedLlm = true
-      trace.toolCall('act', { action_id: 'a1' }, { callId: 'call_1' })
+      trace.toolCall('act', { action_id: 'a1' }, {
+        dispatchId: '00000000-0000-4000-8000-000000000001',
+      })
       trace.decision('act', { usedLlm, actionId: chosenAction })
     }).not.toThrow()
 
@@ -260,7 +370,7 @@ describe('recording cannot break a decision (B1)', () => {
 
     let outcome: string
     try {
-      trace.llmCall({ provider: 'openrouter', model: 'm', costUsd: 0.000_314_15 })
+      trace.llmCall(callMeta({ model: 'm', costUsd: '0.00031415' }))
       outcome = 'act'
     } catch {
       outcome = 'error' // must NOT happen
@@ -274,19 +384,15 @@ describe('recording cannot break a decision (B1)', () => {
     expect(call?.costUsd).toBe('0.00031415')
   })
 
-  it('guards record CONSTRUCTION, not just the emit', () => {
+  it('guards invalid internal construction, not just emit', () => {
     const recorder = new MemoryRecorder()
-    const trace = new DecisionTrace(recorder, body(), silent)
-    // A getter that throws mid-build is the generic form of the float-cost bug.
-    const hostile = {
-      get action_id(): string {
-        throw new Error('exploded while building the record')
-      },
-    }
-    expect(() => {
-      trace.toolCall('act', hostile as unknown as Record<string, unknown>, { callId: 'c1' })
-    }).not.toThrow()
-    // …and the decision still records afterwards.
+    const onError = vi.fn()
+    const trace = new DecisionTrace(recorder, body(), { onError })
+    expect(() => trace.llmCall(callMeta(), {
+      promptLayers: [{ name: 'BROKEN', text: '' }],
+    })).not.toThrow()
+    expect(recorder.of('llm_call')).toEqual([])
+    expect(onError).toHaveBeenCalledOnce()
     trace.decision('act', { usedLlm: true })
     expect(recorder.of('decision')).toHaveLength(1)
   })
@@ -299,9 +405,15 @@ describe('recording cannot break a decision (B1)', () => {
       },
     })
     expect(() => {
-      recorder.emit(eventRecord())
+      recorder.emit(eventFact())
     }).not.toThrow()
     expect(recorder.stats().dropped).toBe(1)
+  })
+
+  it('buffered flush cannot raise after operational settlement', () => {
+    const buffered = new BufferedRecorder(new ThrowingRecorder())
+    buffered.emit(eventFact())
+    expect(() => buffered.flush()).not.toThrow()
   })
 })
 
@@ -310,7 +422,7 @@ describe('recording cannot break a decision (B1)', () => {
 describe('bounded queue (B2)', () => {
   it('with the writer stopped, 50 records onto a queue of 5 leaves queued:5 dropped:45', () => {
     const recorder = new QueueRecorder(new FakeSink(), { maxQueue: 5, ...silent })
-    for (let i = 0; i < 50; i += 1) recorder.emit(eventRecord({ eventId: `e${i}` }))
+    for (let i = 0; i < 50; i += 1) recorder.emit(eventFact({ eventId: `e${i}` }))
 
     const stats = recorder.stats()
     expect(stats.queued).toBe(5)
@@ -322,8 +434,8 @@ describe('bounded queue (B2)', () => {
   it('never blocks: emit is synchronous and returns void, not a promise', () => {
     const recorder = new QueueRecorder(new FakeSink(), { maxQueue: 2, ...silent })
     const started = performance.now()
-    for (let i = 0; i < 10_000; i += 1) recorder.emit(eventRecord())
-    expect(recorder.emit(eventRecord())).toBeUndefined()
+    for (let i = 0; i < 10_000; i += 1) recorder.emit(eventFact())
+    expect(recorder.emit(eventFact())).toBeUndefined()
     expect(performance.now() - started).toBeLessThan(1000)
     // Memory is bounded by maxQueue, NOT by how much was offered — the whole point.
     expect(recorder.stats().pending).toBe(2)
@@ -333,7 +445,7 @@ describe('bounded queue (B2)', () => {
     const sink = new FakeSink()
     const recorder = new QueueRecorder(sink, { maxQueue: 4, batchSize: 10, flushIntervalMs: 5, ...silent })
     await recorder.start()
-    for (let i = 0; i < 6; i += 1) recorder.emit(eventRecord({ eventId: `e${i}` }))
+    for (let i = 0; i < 6; i += 1) recorder.emit(eventFact({ eventId: `e${i}` }))
     await recorder.close(2000)
 
     expect(sink.written).toHaveLength(4)
@@ -356,7 +468,7 @@ describe('poison salvage (B3)', () => {
       ...silent,
     })
     await recorder.start()
-    for (const id of ['a', 'b', 'bad', 'c', 'd']) recorder.emit(eventRecord({ eventId: id }))
+    for (const id of ['a', 'b', 'bad', 'c', 'd']) recorder.emit(eventFact({ eventId: id }))
     await recorder.close(2000)
 
     const stats = recorder.stats()
@@ -380,7 +492,7 @@ describe('poison salvage (B3)', () => {
       ...silent,
     })
     await recorder.start()
-    for (const id of ['a', 'b', 'c', 'd']) recorder.emit(eventRecord({ eventId: id }))
+    for (const id of ['a', 'b', 'c', 'd']) recorder.emit(eventFact({ eventId: id }))
     await recorder.close(3000)
 
     expect(recorder.stats().written).toBe(4)
@@ -425,17 +537,17 @@ describe('non-finite numbers (B4)', () => {
     expect(() => JSON.stringify(jsonSafe(cyclic))).not.toThrow()
   })
 
-  it('records the rest of the event when one field is non-finite', () => {
+  it('records the already-validated current need identities without a second adapter', () => {
     const recorder = new MemoryRecorder()
     const trace = new DecisionTrace(
       recorder,
-      body({ sim_context: { sim_name: 'Bella', needs: { Hunger: Number.NaN, Energy: 60 } } }),
+      body({ sim_context: { needs: { hunger: 42, energy: 60 } } }),
       silent,
     )
     trace.begin()
+    trace.decision('noop')
     const [obs] = recorder.of('observation')
-    expect(obs?.simName).toBe('Bella')
-    expect(obs?.needs).toEqual({ energy: 60 }) // the NaN need is dropped, the rest survives
+    expect(obs?.needs).toEqual({ hunger: 42, energy: 60 })
   })
 
   it('stable-stringifies with sorted keys, so identical state hashes identically', () => {
@@ -450,7 +562,7 @@ describe('content addressing', () => {
     const recorder = new MemoryRecorder()
     const response = 'x'.repeat(2500)
     for (let i = 0; i < 3; i += 1) {
-      new DecisionTrace(recorder, body(), silent).llmCall({}, { responseText: response })
+      new DecisionTrace(recorder, body(), silent).llmCall(callMeta(), { responseText: response })
     }
     const digests = recorder.of('llm_call').map((c) => c.responseText?.digest)
     expect(new Set(digests).size).toBe(1)
@@ -459,16 +571,133 @@ describe('content addressing', () => {
   it('key order does not change the digest of the action menu', () => {
     const one = new MemoryRecorder()
     const two = new MemoryRecorder()
-    new DecisionTrace(one, body({ available_actions: [{ id: 'a1', label: 'Nap' }] }), silent).begin()
-    new DecisionTrace(two, body({ available_actions: [{ label: 'Nap', id: 'a1' }] }), silent).begin()
+    const first = new DecisionTrace(one, body({ available_actions: [action({ label: 'Nap' })] }), silent)
+    const second = new DecisionTrace(two, body({
+      available_actions: [{
+        label: 'Nap',
+        id: 'a1',
+        social: false,
+        commodities: ['hunger'],
+        category: 'Food',
+        target: 'Espresso Machine',
+      }],
+    }), silent)
+    first.begin()
+    first.decision('noop')
+    second.begin()
+    second.decision('noop')
     expect(one.of('event')[0]?.actions?.digest).toBe(two.of('event')[0]?.actions?.digest)
+  })
+
+  it('deduplicates stable prompt layers independently from volatile layers', () => {
+    const recorder = new MemoryRecorder()
+    const stable = [
+      { name: 'SELF', text: 'You are Bella.\n\n' },
+      { name: 'CHARACTER SHEET', text: 'Kind, ambitious, young adult.\n\n' },
+    ]
+
+    new DecisionTrace(recorder, body(), silent).llmCall(callMeta(), {
+      promptLayers: [...stable, { name: 'RIGHT NOW', text: 'You feel hungry.\n\n' }],
+    })
+    new DecisionTrace(recorder, body(), silent).llmCall(callMeta(), {
+      promptLayers: [...stable, { name: 'RIGHT NOW', text: 'You feel rested.\n\n' }],
+    })
+
+    const [first, second] = recorder.of('llm_call')
+    expect(first).toBeDefined()
+    expect(second).toBeDefined()
+    const firstByName = new Map(first?.promptLayerBodies.map((layer) => [layer.kind, layer.digest]))
+    const secondByName = new Map(second?.promptLayerBodies.map((layer) => [layer.kind, layer.digest]))
+
+    expect(firstByName.get('prompt_layer:SELF')).toBe(secondByName.get('prompt_layer:SELF'))
+    expect(firstByName.get('prompt_layer:CHARACTER SHEET'))
+      .toBe(secondByName.get('prompt_layer:CHARACTER SHEET'))
+    expect(firstByName.get('prompt_layer:RIGHT NOW'))
+      .not.toBe(secondByName.get('prompt_layer:RIGHT NOW'))
+
+    // Six references collapse to four content identities: two stable, two volatile.
+    const digests = [
+      ...(first?.promptLayerBodies ?? []),
+      ...(second?.promptLayerBodies ?? []),
+    ].map((layer) => layer.digest)
+    expect(new Set(digests).size).toBe(4)
+  })
+
+  it('stores an ordered layer manifest and reconstructs every body byte-for-byte', () => {
+    const recorder = new MemoryRecorder()
+    const layers = [
+      { name: 'SELF', text: '  leading spaces stay\r\nUnicode: café 🐈\n\n' },
+      { name: 'RIGHT NOW', text: 'Line one\nLine two with trailing spaces   \n\n' },
+      { name: 'EVENT', text: '\n\nSomeone waved — what do you do?  ' },
+    ]
+    const messages = [
+      { role: 'user' as const, content: 'Someone waved — what do you do?  ' },
+    ]
+
+    new DecisionTrace(recorder, body(), silent).llmCall(callMeta(), { promptLayers: layers, messages })
+    const [call] = recorder.of('llm_call')
+    expect(call?.promptLayers).not.toBeNull()
+    expect(call?.messages).not.toBeNull()
+
+    const manifest = JSON.parse(call?.promptLayers?.body ?? '[]') as {
+      name: string
+      digest: string
+    }[]
+    expect(manifest.map((entry) => entry.name)).toEqual(['SELF', 'RIGHT NOW', 'EVENT'])
+    expect(manifest).toEqual((call?.promptLayerBodies ?? []).map((body, index) => ({
+      name: layers[index]?.name,
+      digest: body.digest,
+    })))
+
+    const bodies = new Map(
+      (call?.promptLayerBodies ?? []).map((layer) => [layer.digest, layer.body]),
+    )
+    const reconstructed = manifest.map((entry) => ({
+      name: entry.name,
+      text: bodies.get(entry.digest),
+    }))
+    expect(reconstructed).toEqual(layers)
+    expect(reconstructed.slice(0, -1).map((layer) => layer.text).join(''))
+      .toBe(layers.slice(0, -1).map((layer) => layer.text).join(''))
+
+    // This is the exact message array handed to the provider, including order and whitespace.
+    expect(JSON.parse(call?.messages?.body ?? 'null')).toEqual(messages)
+    expect(call?.messages?.body).toBe(stableStringify(messages))
   })
 })
 
 /* ─── D1 / D2: the record must be complete ─────────────────────────────────── */
 
 describe('completeness (D1, D2)', () => {
-  it('D1: the event is recorded BEFORE any gate, so a gated event still leaves a row', () => {
+  it('queues immutable run identity without resolving a database run on the request path', () => {
+    const recorder = new MemoryRecorder()
+    const trace = new DecisionTrace(recorder, body(), silent)
+    const runIdentity = {
+      provider: 'openrouter',
+      model: 'served/model',
+      configDigest: 'config-digest',
+      params: { temperature: 0.7 },
+      codeVersion: null,
+    }
+
+    trace.runtimeHealth({ zone_generation: 7, healthy: false })
+    expect(recorder.records).toEqual([])
+    trace.begin({ dedupeKey: 'queue_idle:dispatch-1' })
+    expect(recorder.records).toEqual([])
+    trace.setRunIdentity(runIdentity)
+    expect(recorder.records).toEqual([])
+    trace.decision('noop')
+
+    expect(recorder.of('event')).toHaveLength(1)
+    expect(recorder.of('observation')).toHaveLength(1)
+    trace.runtimeHealth({ zone_generation: 7, healthy: true })
+    expect(recorder.records.filter((record) => record.kind === 'runtime_health')).toHaveLength(1)
+    for (const record of recorder.records) {
+      expect(record.runIdentity).toEqual(runIdentity)
+    }
+  })
+
+  it('D1: begin records an accepted event before the recorded gates', () => {
     const recorder = new MemoryRecorder()
     const trace = new DecisionTrace(recorder, body(), silent)
 
@@ -525,12 +754,16 @@ describe('completeness (D1, D2)', () => {
     const recorder = new MemoryRecorder()
     const trace = new DecisionTrace(recorder, body(), silent)
     trace.begin()
-    trace.menu({ offered: 12, blocked: 3, ranked: 9, text: '[a1] Make Espresso' })
+    trace.menu({ offered: 12, blocked: 3, ranked: 9 })
     trace.decision('act', { usedLlm: true, actionId: 'a1' })
 
     const [event] = recorder.of('event')
     expect(event?.actions?.body).toContain('Make Espresso')
-    expect(recorder.of('observation')[0]?.context?.kind).toBe('sim_context')
+    expect(event?.actionsHealth).toEqual({ status: 'ready', reasons: [] })
+    expect(recorder.of('observation')[0]).toMatchObject({
+      location: 'Willow Creek Library',
+      context: { kind: 'sim_context' },
+    })
 
     const [decision] = recorder.of('decision')
     expect(decision).toMatchObject({ actionsOffered: 12, actionsBlocked: 3, actionsRanked: 9 })
@@ -558,28 +791,39 @@ describe('completeness (D1, D2)', () => {
     const recorder = new MemoryRecorder()
     const trace = new DecisionTrace(recorder, body(), silent)
     trace.begin()
-    trace.llmCall({ provider: 'p', model: 'm' })
-    trace.toolCall('act', { action_id: 'a1' }, { callId: 'c1' })
+    trace.runtimeHealth({ zone_generation: 1, healthy: true })
+    trace.llmCall(callMeta({ provider: 'p', model: 'm' }))
+    trace.toolCall('act', { action_id: 'a1' }, {
+      dispatchId: '00000000-0000-4000-8000-000000000003',
+    })
     trace.decision('act', { usedLlm: true })
 
-    expect(recorder.records).toHaveLength(5) // event, observation, llm_call, tool_call, decision
+    expect(recorder.records).toHaveLength(6)
     for (const record of recorder.records) {
       expect(record.ts).toBeInstanceOf(Date) // wall clock — the only safe ordering key
-      expect(record.clock).toMatchObject({ simDay: 3, simHour: 14, saveGen: 'gen-a' })
+      expect(record.clock).toEqual({ simDay: 3, simHour: 14, absTicks: 999 })
     }
   })
 
-  it('reads the mod snake_case wire form AND a camelCase parse', () => {
+  it('copies the exact typed event identity and disposition without fallback values', () => {
     const recorder = new MemoryRecorder()
-    new DecisionTrace(
-      recorder,
-      { eventId: 'evt-9', type: 't', scope: { playerId: 'p', simId: 's' }, gameTime: { simDay: 7 } },
-      silent,
-    ).begin()
+    const trace = new DecisionTrace(recorder, body({
+      event_id: 'evt-exact',
+      type: 'action_result',
+      game_time: { sim_day: null, sim_hour: 22, abs_ticks: 44 },
+      on_lot: false,
+      game_speed: 3,
+    }), silent)
+    trace.begin()
+    trace.decision('noop')
     const [event] = recorder.of('event')
-    expect(event?.eventId).toBe('evt-9')
-    expect(event?.playerId).toBe('p')
-    expect(event?.clock.simDay).toBe(7)
+    expect(event).toMatchObject({
+      eventId: 'evt-exact',
+      type: 'action_result',
+      onLot: false,
+      gameSpeed: 3,
+      clock: { simDay: null, simHour: 22, absTicks: 44 },
+    })
   })
 
   it('is inert when the recorder is disabled', () => {
@@ -602,164 +846,34 @@ describe('completeness (D1, D2)', () => {
   })
 })
 
-/* ─── E1: the mod's result vocabulary ──────────────────────────────────────── */
-
-describe("the mod's result vocabulary (E1)", () => {
-  // The literal dicts `available_actions.execute()` and `tool_executor.execute()` return.
-  // There is NO `ok` key anywhere in here — checking for one records 100% success.
-  it.each([
-    ['acted', { call_1: { status: 'acted', action_id: 'a1' } }, 'acted', true],
-    ['failed', { call_1: { status: 'failed', action_id: 'a1' } }, 'failed', false],
-    ['gone', { call_1: { status: 'gone', action_id: 'a1' } }, 'gone', false],
-    ['unavailable', { call_1: { status: 'unavailable' } }, 'unavailable', false],
-    ['no_career', { call_1: { status: 'no_career' } }, 'no_career', false],
-    ['error', { call_1: { error: 'unknown tool: act' } }, 'error', false],
-  ])('%s → status %s, ok %s', (_name, results, status, ok) => {
-    expect(resultStatus(results)).toEqual([status, ok])
-  })
-
-  it('an absent ok key is NEVER read as success', () => {
-    const [, ok] = resultStatus({ call_1: { status: 'failed' } })
-    expect(ok).toBe(false)
-    expect(ok).not.toBeNull()
-  })
-
-  it('preserves gone vs failed — they are different phenomena, not both "failure"', () => {
-    expect(resultStatus({ c: { status: 'gone' } })[0]).toBe('gone')
-    expect(resultStatus({ c: { status: 'failed' } })[0]).toBe('failed')
-  })
-
-  it('reports the WORST outcome when a multi-act reply mixes them', () => {
-    expect(resultStatus({ c1: { status: 'acted' }, c2: { status: 'gone' } })).toEqual(['gone', false])
-  })
-
-  it('says "unknown" rather than guessing when the game reported nothing', () => {
-    expect(resultStatus({})).toEqual(['unknown', null])
-    expect(resultStatus(null)).toEqual(['unknown', null])
-    expect(resultStatus({ c1: {} })).toEqual(['unknown', null])
-  })
-})
-
-/* ─── E3 / E4: correlating deferred results ────────────────────────────────── */
-
-describe('deferred tool results (E3, E4)', () => {
-  let recorder: MemoryRecorder
-  let index: TraceIndex
-
-  beforeEach(() => {
-    recorder = new MemoryRecorder()
-    index = new TraceIndex(4)
-  })
-
-  it('E4: a two-act reply produces TWO rows, each with its own args and status', () => {
-    const trace = new DecisionTrace(recorder, body(), silent)
-    index.put('evt-1', trace, [
-      { id: 'call_1', name: 'act', args: { action_id: 'a1' } },
-      { id: 'call_2', name: 'act', args: { action_id: 'a2' } },
-    ])
-
-    recordToolResult(recorder, index, 'evt-1', {
-      call_1: { status: 'acted' },
-      call_2: { status: 'gone' },
-    }, silent)
-
-    const tools = recorder.of('tool_call')
-    expect(tools).toHaveLength(2)
-    expect(tools[0]).toMatchObject({ toolCallId: 'call_1', status: 'acted', ok: true, args: { action_id: 'a1' } })
-    expect(tools[1]).toMatchObject({ toolCallId: 'call_2', status: 'gone', ok: false, args: { action_id: 'a2' } })
-  })
-
-  it('E3: the result is bound to the decision that dispatched it', () => {
-    const trace = new DecisionTrace(recorder, body(), silent)
-    index.put('evt-1', trace, [{ id: 'call_1', args: { action_id: 'a1' } }])
-    recordToolResult(recorder, index, 'evt-1', { call_1: { status: 'acted' } }, silent)
-
-    expect(recorder.of('tool_call')[0]?.decisionUid).toBe(trace.decisionUid)
-    expect(recorder.of('tool_call')[0]?.clock.saveGen).toBe('gen-a')
-  })
-
-  it('E3: re-registering the same request id refreshes t0, giving PER-HOP latency', async () => {
-    const trace = new DecisionTrace(recorder, body(), silent)
-    index.put('evt-1', trace, [{ id: 'call_1', args: {} }])
-    await new Promise((r) => setTimeout(r, 30))
-
-    // Hop two of a chained loop reuses the request id.
-    index.put('evt-1', trace, [{ id: 'call_2', args: {} }])
-    recordToolResult(recorder, index, 'evt-1', { call_2: { status: 'acted' } }, silent)
-
-    const latency = recorder.of('tool_call')[0]?.latencyMs ?? Number.MAX_SAFE_INTEGER
-    expect(latency).toBeLessThan(25) // per-hop, not 30ms+ accumulated
-  })
-
-  it('lookup does not consume the entry — a chained loop reports more than once', () => {
-    const trace = new DecisionTrace(recorder, body(), silent)
-    index.put('evt-1', trace, [{ id: 'c1', args: {} }])
-    recordToolResult(recorder, index, 'evt-1', { c1: { status: 'acted' } }, silent)
-    recordToolResult(recorder, index, 'evt-1', { c1: { status: 'acted' } }, silent)
-    expect(recorder.of('tool_call')).toHaveLength(2)
-  })
-
-  it('is bounded and LRU-evicting, so a result that never arrives cannot leak', () => {
-    const trace = new DecisionTrace(recorder, body(), silent)
-    for (let i = 0; i < 10; i += 1) index.put(`req-${i}`, trace, [])
-    expect(index.size).toBe(4)
-    expect(index.get('req-0')).toBeNull()
-    expect(index.get('req-9')).not.toBeNull()
-  })
-
-  it('drops silently when the correlation is gone rather than recording a lie', () => {
-    expect(() => {
-      recordToolResult(recorder, index, 'never-registered', { c1: { status: 'acted' } }, silent)
-    }).not.toThrow()
-    expect(recorder.records).toHaveLength(0)
-  })
-
-  it('never throws even on a malformed result payload', () => {
-    const trace = new DecisionTrace(recorder, body(), silent)
-    index.put('evt-1', trace, [])
-    for (const junk of [null, 'a string', 42, [], { c1: 'not an object' }]) {
-      expect(() => {
-        recordToolResult(recorder, index, 'evt-1', junk, silent)
-      }).not.toThrow()
-    }
-  })
-})
-
-/* ─── A4: both calls of an act round trip ──────────────────────────────────── */
-
-describe('model call counting (A4)', () => {
-  it('one act round trip records TWO llm_call rows', async () => {
-    const { recordLlmCallFor } = await import('../trace')
-    const recorder = new MemoryRecorder()
-    const index = new TraceIndex()
-    const trace = new DecisionTrace(recorder, body(), silent)
-
-    // Call one: the decision.
-    trace.llmCall({ provider: 'openrouter', model: 'm', costUsd: '0.001' })
-    trace.decision('act', { usedLlm: true, actionId: 'a1' })
-    index.put('evt-1', trace, [{ id: 'call_1', args: { action_id: 'a1' } }])
-
-    // Call two: the resume that narrates the tool result, on a LATER request.
-    recordLlmCallFor(recorder, index, 'evt-1', { provider: 'openrouter', model: 'm', costUsd: '0.0004' }, silent)
-
-    const calls = recorder.of('llm_call')
-    expect(calls).toHaveLength(2)
-    // Both attributed to the same decision, so per-decision spend is complete.
-    expect(new Set(calls.map((c) => c.decisionUid))).toEqual(new Set([trace.decisionUid]))
-    expect(calls.map((c) => c.costUsd)).toEqual(['0.001', '0.0004'])
-  })
-})
-
 /* ─── writer lifecycle ─────────────────────────────────────────────────────── */
 
 describe('writer lifecycle', () => {
+  it('surfaces a failed sink startup and clears the error after a successful retry', async () => {
+    const sink = new FakeSink()
+    let fail = true
+    sink.connect = async () => {
+      if (fail) throw new Error('database unavailable')
+      sink.connected = true
+    }
+    const recorder = new QueueRecorder(sink, silent)
+
+    await expect(recorder.start()).rejects.toThrow('database unavailable')
+    expect(recorder.stats()).toMatchObject({ running: false, startError: 'database unavailable' })
+
+    fail = false
+    await recorder.start()
+    expect(recorder.stats()).toMatchObject({ running: true, startError: null })
+    await recorder.close(100)
+  })
+
   it('writes what it queued and reports honest stats', async () => {
     const sink = new FakeSink()
     const recorder = new QueueRecorder(sink, { batchSize: 10, flushIntervalMs: 5, ...silent })
     await recorder.start()
     expect(sink.connected).toBe(true)
 
-    for (let i = 0; i < 25; i += 1) recorder.emit(eventRecord({ eventId: `e${i}` }))
+    for (let i = 0; i < 25; i += 1) recorder.emit(eventFact({ eventId: `e${i}` }))
     await recorder.close(2000)
 
     expect(sink.written).toHaveLength(25)

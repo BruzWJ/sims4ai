@@ -5,18 +5,32 @@
  * database and its provider as injected ports; this file owns only what is genuinely HTTP:
  * authenticating the caller, reading the body, and turning a decision into a response.
  *
- * That split is not tidiness. The outcomes this endpoint exists to distinguish — `fast_forward`
- * vs a genuine `noop`, `rejected_action` vs `noop`, `unconfigured` vs `disabled` — cannot be
- * provoked on demand against a live game and a live provider, so the logic has to be reachable
- * from a test that supplies neither.
+ * That split is not tidiness. Outcomes such as `fast_forward` versus a genuine `noop` and
+ * `rejected_action` versus `noop` cannot be provoked on demand against a live game and provider,
+ * so the logic has to be reachable from a test that supplies neither. Configuration state stays
+ * in the control plane; every inert roster outcome is the same coarse wire `noop`.
  *
  * The wire protocol is fixed: the mod runs inside The Sims 4's Python 3.7 sandbox and cannot be
  * redeployed on our schedule. Request and response shapes are in lib/decide.ts.
  */
 import { db } from '../../../../../../packages/db/index'
 import { resolveTenant } from '../../../../lib/auth'
-import { decideEvent, defaultPorts, type DecidePorts } from '../../../../lib/decide'
-import { getRecorder, traceIndex } from '../../../../lib/runtime'
+import {
+  decideEvent,
+  defaultPorts,
+  gameEventSchema,
+  type DecidePorts,
+} from '../../../../lib/decide'
+import {
+  claimIngressRequest,
+  failIngress,
+  finishIngress,
+  ingressClaimError,
+  responseFromIngress,
+} from '../../../../lib/ingress'
+import { BufferedRecorder } from '../../../../lib/recording/buffered'
+import { createRequestDeadline } from '../../../../lib/request-deadline'
+import { getRecorder } from '../../../../lib/runtime'
 
 /** Reads the request body and writes to the database on every call; nothing here is static. */
 export const dynamic = 'force-dynamic'
@@ -25,13 +39,7 @@ export const runtime = 'nodejs'
 /* ─── process-lifetime singletons ──────────────────────────────────────────── */
 
 /**
- * Built once and reused, because both hold state that is worthless if it is rebuilt per request:
- * the recorder owns a background writer task and a bounded queue, and the trace index is what
- * correlates a deferred tool result back to the decision that dispatched it (E3) — an act is
- * dispatched on one request and reported by the game on a LATER one.
- *
- * Lazily, not at module scope: Next evaluates route modules during the build, where there is no
- * database to connect to and no reason to start a writer.
+ * Built once and reused because the ports are stateless adapters over the shared database.
  */
 let ports: DecidePorts | null = null
 
@@ -46,6 +54,7 @@ const json = (body: unknown, status: number, headers: Record<string, string> = {
   })
 
 export async function POST(req: Request): Promise<Response> {
+  const deadline = createRequestDeadline()
   // Tenancy is derived from the VERIFIED KEY and never from the body — see lib/auth.ts. `null`
   // means the key was absent, invalid, or could not be checked, and every one of those is a 401:
   // falling back to an anonymous tenant would turn a verification outage into open access to
@@ -53,19 +62,20 @@ export async function POST(req: Request): Promise<Response> {
   const tenant = await resolveTenant(req)
   if (tenant === null) {
     return json(
-      { error: { code: 'AUTH_TOKEN_MISMATCH', message: 'invalid or missing API key' } },
+      { error: { code: 'AUTH_KEY_MISMATCH', message: 'invalid or missing API key' } },
       401,
     )
   }
 
+  let rawText: string
   let raw: unknown
   try {
-    raw = await req.json()
+    rawText = await req.text()
+    raw = JSON.parse(rawText) as unknown
   } catch {
     return json({ error: { code: 'INVALID_JSON', message: 'body is not JSON' } }, 400)
   }
 
-  const recorderInstance = getRecorder()
   ports ??= defaultPorts(db)
   // Deliberately NOT awaited (B1/B2). `started` is module-scoped and never reset, so awaiting it
   // here awaited on EVERY request, not just the first — routing the whole decision path through
@@ -76,17 +86,60 @@ export async function POST(req: Request): Promise<Response> {
   // exists — they accumulate and then drop, counted. Losing the first few records is the
   // documented degradation; losing every decision is not.
 
-  const result = await decideEvent(raw, {
-    ports,
-    recorder: recorderInstance,
-    traceIndex,
-    tenant,
-  })
+  const parsed = gameEventSchema.safeParse(raw)
+  if (!parsed.success) {
+    const result = await decideEvent(raw, {
+      ports,
+      recorder: getRecorder(),
+      tenant,
+      deadline,
+    })
+    return json(
+      result.body,
+      result.status,
+      result.provider === null ? {} : { 'X-Sims4AI-Provider': result.provider },
+    )
+  }
+  const event = parsed.data
+  const requestId = event.event_id
+  const playerId = event.scope.player_id
+  const simId = event.scope.sim_id
 
-  // The mod reads this header to show which provider answered without parsing the body.
-  return json(
-    result.body,
-    result.status,
-    result.provider === null ? {} : { 'X-Sims4AI-Provider': result.provider },
-  )
+  let ingress: Awaited<ReturnType<typeof claimIngressRequest>>
+  try {
+    ingress = await claimIngressRequest(
+      db, 'event', tenant.userId, requestId, playerId, simId, rawText,
+    )
+  } catch (error) {
+    return responseFromIngress({
+      responseText: JSON.stringify({
+        error: {
+          code: 'INGRESS_UNAVAILABLE',
+          message: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+          request_id: requestId,
+          retryable: true,
+        },
+      }),
+      status: 200,
+      provider: null,
+    })
+  }
+  if (ingress.kind === 'replay') return responseFromIngress(ingress.response)
+  if (ingress.kind !== 'claimed') return ingressClaimError(ingress.kind, requestId)
+
+  const recorder = new BufferedRecorder(getRecorder())
+  let result
+  try {
+    result = await decideEvent(event, {
+      ports,
+      recorder,
+      tenant,
+      deadline,
+      ingress: ingress.claim,
+    })
+  } catch (error) {
+    return failIngress(db, ingress.claim, recorder, error)
+  }
+
+  return finishIngress(db, ingress.claim, result, recorder)
 }
