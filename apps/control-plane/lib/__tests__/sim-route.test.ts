@@ -47,7 +47,7 @@ beforeEach(() => {
 })
 
 describe('/api/control/sims/[playerId]/[simId] exact method contracts', () => {
-  it('PATCH accepts the canonical string budget without normalizing any field', async () => {
+  it('PATCH preserves canonical fields and surfaces storage conflicts', async () => {
     const response = await PATCH(request('PATCH', {
       model: 'model-b',
       provider: 'openrouter',
@@ -60,6 +60,15 @@ describe('/api/control/sims/[playerId]/[simId] exact method contracts', () => {
       'user-1',
       scope,
       { model: 'model-b', provider: 'openrouter', budgetUsd: '12.5000' },
+    )
+    mocks.configureSim.mockResolvedValue(null)
+    const conflict = await PATCH(request('PATCH', { model: null, budgetUsd: '9' }), context())
+    expect(conflict.status).toBe(409)
+    await expect(conflict.json()).resolves.toEqual({
+      error: 'stop the Sim before removing its model',
+    })
+    expect(mocks.configureSim).toHaveBeenCalledWith(
+      expect.anything(), 'user-1', scope, { model: null, budgetUsd: '9' },
     )
   })
 

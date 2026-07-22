@@ -282,19 +282,39 @@ describe('PostgresSink run attribution', () => {
       }
     }
     await sink.write(records)
+    const observed = records.find((record) => record.kind === 'observation')!
+    const named = (simName: string | null, ts: Date): ResearchRecord => ({
+      ...observed, obsUid: uuidv7(), eventUid: null, simName, ts,
+    })
+    const oldNameAt = new Date('2099-01-01T00:00:00.000Z')
+    const currentNameAt = new Date('2099-01-02T00:00:00.000Z')
+    await sink.write([
+      named('Older name', oldNameAt),
+      named('First current name', currentNameAt),
+    ])
+    await sink.write([
+      named('Current name', new Date('2099-01-03')),
+      named('Equal-time ignored', new Date('2099-01-03')),
+      named('Delayed old name', oldNameAt),
+      named(null, new Date('2099-01-04')),
+    ])
 
     const rows = await db.execute(sql`
-      SELECT e.event_id, o.location, context.body AS context
+      SELECT e.event_id, o.location, context.body AS context, s.sim_name,
+        (SELECT array_agg(raw.sim_name ORDER BY raw.ts) FROM research.observation AS raw
+          WHERE raw.sim_uid = s.sim_uid) AS raw_names
       FROM research.observation o
       JOIN research.game_event e ON e.event_uid = o.event_uid
       JOIN research.sim s ON s.sim_uid = o.sim_uid
       JOIN research.text_blob context ON context.digest = o.context
       WHERE s.player_id = ${playerId} AND s.sim_id = ${locationSimId}
       ORDER BY e.event_id DESC`) as unknown as {
-        event_id: string
-        location: string | null
-        context: string
-      }[]
+      event_id: string
+      location: string | null
+      context: string
+      sim_name: string
+      raw_names: (string | null)[]
+    }[]
 
     expect(rows.map((row) => ({ event: row.event_id, location: row.location }))).toEqual([
       { event: 'location-present', location: 'area 8' },
@@ -303,6 +323,11 @@ describe('PostgresSink run attribution', () => {
     expect(JSON.parse(rows[0]!.context)).toMatchObject({
       location: { current: 'area 8', map: [{ block_id: '8' }] },
     })
+    expect(rows[0]).toMatchObject({ sim_name: 'Current name' })
+    expect(rows[0]!.raw_names).toHaveLength(8)
+    expect(rows[0]!.raw_names).toEqual(expect.arrayContaining([
+      'Older name', 'Equal-time ignored', 'Delayed old name',
+    ]))
   })
 
   it('persists one complete Sim clock on every research fact kind', async () => {

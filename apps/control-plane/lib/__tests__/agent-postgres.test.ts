@@ -223,7 +223,8 @@ describeDb('durable pending turns (postgres)', () => {
     expect(await parkTurn(db, current, [decision], undefined, soulWork)).toBe(true)
 
     const committed = await db.execute(sql`
-      SELECT config.soul, work.state, work.aspiration_applied, pending.state_json
+      SELECT config.soul, work.state, work.aspiration_applied, work.reflected_soul,
+        pending.state_json
       FROM sim.config AS config
       JOIN sim.scheduled_work AS work ON work.work_id = ${soul.workId}
       JOIN sim.pending AS pending ON pending.request_id = ${requestId}
@@ -232,6 +233,7 @@ describeDb('durable pending turns (postgres)', () => {
     }[]
     expect(committed[0]).toMatchObject({
       soul: 'I want to make beautiful things.', state: 'completed', aspiration_applied: false,
+      reflected_soul: 'I want to make beautiful things.',
     })
     expect(JSON.parse(committed[0]!.state_json).pendingToolCalls[0]).toMatchObject({
       id: dispatchId, workId: soul.workId,
@@ -251,11 +253,16 @@ describeDb('durable pending turns (postgres)', () => {
     }
     if (!rewindBeforeResult) await rewind()
     const marked = await db.execute(sql`
-      SELECT state, aspiration_applied FROM sim.scheduled_work
-      WHERE work_id = ${soul.workId}`)
+      SELECT work.state, work.aspiration_applied, work.reflected_soul, config.soul
+      FROM sim.scheduled_work AS work
+      JOIN sim.config AS config
+        ON config.player_id = work.player_id AND config.sim_id = work.sim_id
+      WHERE work.work_id = ${soul.workId}`)
     expect(marked[0]).toMatchObject({
       state: 'canceled',
       aspiration_applied: !rewindBeforeResult,
+      reflected_soul: 'I want to make beautiful things.',
+      soul: null,
     })
   })
 

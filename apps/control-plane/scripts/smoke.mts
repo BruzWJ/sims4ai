@@ -221,7 +221,7 @@ async function main(): Promise<void> {
     model,
     maxLlmCallsPerHour: 40,
   })
-  check('configuration transitions unconfigured → paused', configured.status === 'paused')
+  check('configuration transitions unconfigured → paused', configured?.status === 'paused')
 
   const paused = await post('/v1/events', event('MoodChange', 2_000))
   check('paused event has no action', callsOf(paused.json).length === 0)

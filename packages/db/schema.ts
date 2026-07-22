@@ -324,6 +324,8 @@ export const simConfig = sim.table('config', {
   pk: primaryKey({ columns: [t.playerId, t.simId] }),
   statusCheck: check('config_status_check', sql`
     ${t.status} IN ('unconfigured', 'paused', 'enabled')`),
+  enabledModelCheck: check('config_enabled_model_check', sql`
+    ${t.status} <> 'enabled' OR ${t.model} IS NOT NULL`),
   memoryStageShapeCheck: check('config_memory_stage_shape_check', sql`
     (${t.memoryStage} IS NULL AND ${t.stageStartTicks} IS NULL)
     OR (${t.memoryStage} IS NOT NULL AND ${t.memoryStage} BETWEEN 0 AND 6
@@ -373,6 +375,8 @@ export const scheduledWork = sim.table('scheduled_work', {
   dependsOnWorkId: uuid('depends_on_work_id'),
   /** True only when this exact teen reflection's game write was reported as acted. */
   aspirationApplied: boolean('aspiration_applied').notNull().default(false),
+  /** Exact soul text committed by this reflection; retained when a rewind cancels its timeline. */
+  reflectedSoul: text('reflected_soul'),
   claimToken: uuid('claim_token'),
   claimOwner: text('claim_owner'),
   claimExpiresAt: doublePrecision('claim_expires_at'),
@@ -390,6 +394,13 @@ export const scheduledWork = sim.table('scheduled_work', {
     NOT ${t.aspirationApplied}
     OR (${t.lane} = 'soul' AND ${t.kind} = 'soul_reflection'
         AND ${t.dependsOnWorkId} IS NOT NULL)`),
+  reflectedSoulOwnerCheck: check('scheduled_work_reflected_soul_owner_check', sql`
+    ${t.reflectedSoul} IS NULL
+    OR (${t.lane} = 'soul' AND ${t.kind} = 'soul_reflection'
+        AND ${t.state} IN ('completed', 'canceled'))`),
+  completedSoulResultCheck: check('scheduled_work_completed_soul_result_check', sql`
+    NOT (${t.lane} = 'soul' AND ${t.kind} = 'soul_reflection' AND ${t.state} = 'completed')
+    OR ${t.reflectedSoul} IS NOT NULL`),
 }))
 
 /**
@@ -446,6 +457,7 @@ export const researchSim = research.table('sim', {
   playerId: text('player_id').notNull(),
   simId: text('sim_id').notNull(),
   simName: text('sim_name'),
+  simNameObservedAt: timestamp('sim_name_observed_at', { withTimezone: true }),
   firstSeen: timestamp('first_seen', { withTimezone: true }).notNull().defaultNow(),
   lastSeen: timestamp('last_seen', { withTimezone: true }),
 }, (t) => ({ uq: uniqueIndex('sim_player_sim_uq').on(t.playerId, t.simId) }))

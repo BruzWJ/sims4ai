@@ -66,6 +66,13 @@ interface ResolvedIdentity {
   meta: RunIdentity
 }
 
+interface SimDimensionSpec {
+  playerId: string
+  simId: string
+  simName: string | null
+  simNameObservedAt: Date | null
+}
+
 export interface PostgresSinkOptions {
   sessionMeta?: RunMeta | undefined
   /** Bounded so a long-lived process cannot grow a digest set without limit. */
@@ -225,7 +232,7 @@ export class PostgresSink implements RecordSink {
   private async resolveDimensions(
     records: readonly ResearchRecord[],
   ): Promise<Map<string, Dimension>> {
-    const scopes = new Map<string, [string, string]>()
+    const scopes = new Map<string, SimDimensionSpec>()
     const runs = new Map<string, {
       playerId: string
       simId: string
@@ -233,7 +240,24 @@ export class PostgresSink implements RecordSink {
       startedAt: Date
     }>()
     for (const record of records) {
-      scopes.set(scopeKey(record.playerId, record.simId), [record.playerId, record.simId])
+      const skey = scopeKey(record.playerId, record.simId)
+      let spec = scopes.get(skey)
+      if (spec === undefined) {
+        spec = {
+          playerId: record.playerId, simId: record.simId,
+          simName: null, simNameObservedAt: null,
+        }
+        scopes.set(skey, spec)
+      }
+      const observedName = record.kind === 'observation'
+        && record.simName !== null && record.simName.trim() !== ''
+        ? record.simName
+        : null
+      if (observedName !== null
+          && (spec.simNameObservedAt === null || record.ts > spec.simNameObservedAt)) {
+        spec.simName = observedName
+        spec.simNameObservedAt = record.ts
+      }
       if (record.runIdentity !== undefined) {
         const key = dimensionKey(record.playerId, record.simId, record.runIdentity)
         const prior = runs.get(key)
@@ -253,9 +277,9 @@ export class PostgresSink implements RecordSink {
     await this.db.transaction(async (tx) => {
       // One lock per Sim serializes all model/config transitions, including A and B arriving from
       // different writers. Scope order prevents multi-Sim batches from deadlocking each other.
-      for (const [skey, [playerId, simId]] of orderedScopes) {
+      for (const [skey, spec] of orderedScopes) {
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${skey}, 0))`)
-        const simUid = await upsertSim(tx, playerId, simId)
+        const simUid = await upsertSim(tx, spec)
         resolvedSims.set(skey, simUid)
       }
 
@@ -267,10 +291,10 @@ export class PostgresSink implements RecordSink {
           runId: await this.resolveRun(tx, simUid, spec.identity, spec.startedAt),
         })
       }
-      for (const [skey, [playerId, simId]] of scopes) {
+      for (const [skey, spec] of scopes) {
         const simUid = resolvedSims.get(skey)
         if (simUid !== undefined) {
-          out.set(dimensionKey(playerId, simId, undefined), { simUid, runId: null })
+          out.set(dimensionKey(spec.playerId, spec.simId, undefined), { simUid, runId: null })
         }
       }
     })
@@ -362,14 +386,24 @@ function blobsOf(r: ResearchRecord): (TextBlob | null)[] {
   }
 }
 
-async function upsertSim(tx: Tx, playerId: string, simId: string): Promise<string> {
+async function upsertSim(tx: Tx, spec: SimDimensionSpec): Promise<string> {
   const rows = await tx.execute(sql`
-    INSERT INTO research.sim (sim_uid, player_id, sim_id, last_seen)
-    VALUES (${uuidv7()}::uuid, ${playerId}, ${simId}, now())
-    ON CONFLICT (player_id, sim_id) DO UPDATE SET last_seen = now()
+    INSERT INTO research.sim
+      (sim_uid, player_id, sim_id, sim_name, sim_name_observed_at, last_seen)
+    VALUES (${uuidv7()}::uuid, ${spec.playerId}, ${spec.simId}, ${spec.simName},
+      ${spec.simNameObservedAt?.toISOString() ?? null}::timestamptz, now())
+    ON CONFLICT (player_id, sim_id) DO UPDATE SET
+      last_seen = now(),
+      sim_name = CASE
+        WHEN research.sim.sim_name_observed_at IS NULL
+          OR EXCLUDED.sim_name_observed_at > research.sim.sim_name_observed_at THEN EXCLUDED.sim_name
+        ELSE research.sim.sim_name
+      END,
+      sim_name_observed_at = greatest(
+        research.sim.sim_name_observed_at, EXCLUDED.sim_name_observed_at)
     RETURNING sim_uid`)
   const row = (rows as unknown as { sim_uid: string }[])[0]
-  if (row === undefined) throw new Error(`failed to resolve research.sim for ${playerId}/${simId}`)
+  if (row === undefined) throw new Error(`failed to resolve research.sim for ${spec.playerId}/${spec.simId}`)
   return row.sim_uid
 }
 

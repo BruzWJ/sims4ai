@@ -556,6 +556,7 @@ export interface ScheduleState {
   memoryCursorId: number
   soulPeriod: number
   soulReflectionAtTicks: number
+  soul: string | null
 }
 
 const SIM_DAY_TICKS = 2_160_000
@@ -697,48 +698,6 @@ export async function prepareSchedules(
       cursor: number | string
     }[]
     const currentCursor = Number(cursorRows[0]?.cursor ?? 0)
-    const rows = await tx.execute(sql`
-      UPDATE sim.config SET
-        memory_flush_period = coalesce(memory_flush_period, 0),
-        soul_reflection_period = coalesce(soul_reflection_period, 0),
-        memory_window_start_ticks = CASE
-          WHEN memory_window_start_ticks IS NULL
-            OR schedule_observed_at_ticks IS NULL OR ${rewound}
-            THEN ${nowTicks}
-          ELSE memory_window_start_ticks
-        END,
-        memory_cursor_id = CASE
-          WHEN schedule_observed_at_ticks IS NULL OR ${rewound} THEN ${currentCursor}
-          ELSE memory_cursor_id
-        END,
-        soul_reflection_at_ticks = CASE
-          WHEN soul_reflection_at_ticks IS NULL
-            OR schedule_observed_at_ticks IS NULL OR ${rewound}
-            THEN ${nowTicks}
-          ELSE soul_reflection_at_ticks
-        END,
-        memory_stage = CASE
-          WHEN ${rewound} AND ${observedStage}::integer IS NOT NULL THEN ${observedStage}
-          ELSE memory_stage
-        END,
-        stage_start_ticks = CASE
-          WHEN ${rewound} AND ${observedStage}::integer IS NOT NULL THEN ${nowTicks}
-          ELSE stage_start_ticks
-        END,
-        schedule_observed_at_ticks = ${nowTicks},
-        schedule_captured_at = ${capturedAt}
-      WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
-      RETURNING memory_flush_period, memory_window_start_ticks, memory_cursor_id,
-                soul_reflection_period, soul_reflection_at_ticks`) as {
-      memory_flush_period: number
-      memory_window_start_ticks: number
-      memory_cursor_id: number | string
-      soul_reflection_period: number
-      soul_reflection_at_ticks: number
-    }[]
-    const row = rows[0]
-    if (row === undefined) throw new Error('unknown Sim schedule')
-
     // A rewind retires every pending job plus completed work at or after the replacement boundary.
     // Away from a rewind, only pending work strictly beyond the observed clock is stale.
     await tx.execute(sql`
@@ -775,12 +734,65 @@ export async function prepareSchedules(
               END >= ${observedStage}))`)
     }
 
+    const rows = await tx.execute(sql`
+      UPDATE sim.config SET
+        memory_flush_period = coalesce(memory_flush_period, 0),
+        soul_reflection_period = coalesce(soul_reflection_period, 0),
+        memory_window_start_ticks = CASE
+          WHEN memory_window_start_ticks IS NULL
+            OR schedule_observed_at_ticks IS NULL OR ${rewound}
+            THEN ${nowTicks}
+          ELSE memory_window_start_ticks
+        END,
+        memory_cursor_id = CASE
+          WHEN schedule_observed_at_ticks IS NULL OR ${rewound} THEN ${currentCursor}
+          ELSE memory_cursor_id
+        END,
+        soul_reflection_at_ticks = CASE
+          WHEN soul_reflection_at_ticks IS NULL
+            OR schedule_observed_at_ticks IS NULL OR ${rewound}
+            THEN ${nowTicks}
+          ELSE soul_reflection_at_ticks
+        END,
+        soul = CASE WHEN ${rewound} THEN (
+          SELECT work.reflected_soul
+          FROM sim.scheduled_work AS work
+          WHERE work.player_id = ${scope[0]} AND work.sim_id = ${scope[1]}
+            AND work.lane = 'soul' AND work.kind = 'soul_reflection'
+            AND work.state = 'completed'
+          ORDER BY work.period DESC, work.created_at DESC
+          LIMIT 1
+        ) ELSE soul END,
+        memory_stage = CASE
+          WHEN ${rewound} AND ${observedStage}::integer IS NOT NULL THEN ${observedStage}
+          ELSE memory_stage
+        END,
+        stage_start_ticks = CASE
+          WHEN ${rewound} AND ${observedStage}::integer IS NOT NULL THEN ${nowTicks}
+          ELSE stage_start_ticks
+        END,
+        schedule_observed_at_ticks = ${nowTicks},
+        schedule_captured_at = ${capturedAt}
+      WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
+      RETURNING memory_flush_period, memory_window_start_ticks, memory_cursor_id,
+                soul_reflection_period, soul_reflection_at_ticks, soul`) as {
+      memory_flush_period: number
+      memory_window_start_ticks: number
+      memory_cursor_id: number | string
+      soul_reflection_period: number
+      soul_reflection_at_ticks: number
+      soul: string | null
+    }[]
+    const row = rows[0]
+    if (row === undefined) throw new Error('unknown Sim schedule')
+
     return {
       memoryPeriod: Number(row.memory_flush_period),
       memoryWindowStartTicks: Number(row.memory_window_start_ticks),
       memoryCursorId: Number(row.memory_cursor_id),
       soulPeriod: Number(row.soul_reflection_period),
       soulReflectionAtTicks: Number(row.soul_reflection_at_ticks),
+      soul: row.soul,
     }
   })
 }
@@ -1139,7 +1151,7 @@ export async function commitSoulWorkInTransaction(
     RETURNING 1`) as unknown[]
   if (configs.length === 0) return false
   await db.execute(sql`
-    UPDATE sim.scheduled_work SET state = 'completed', claim_token = NULL,
+    UPDATE sim.scheduled_work SET state = 'completed', reflected_soul = ${soul}, claim_token = NULL,
       claim_owner = NULL, claim_expires_at = NULL, updated_at = now()
     WHERE work_id = ${reservation.workId} AND claim_token = ${reservation.claimToken}`)
   return true

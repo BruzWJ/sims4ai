@@ -121,29 +121,41 @@ describeDb('tenant-scoped control plane (postgres)', () => {
 
   it('scopes configure and status updates by owner', async () => {
     await register('protected')
-    await expect(configureSim(db, other, scope('protected'), { model: 'stolen' }))
-      .rejects.toThrow('unknown Sim')
+    expect(await configureSim(db, other, scope('protected'), { model: 'stolen' })).toBeNull()
     expect(await setSimStatus(db, other, scope('protected'), 'paused')).toBeNull()
     expect((await getSim(db, owner, scope('protected')))?.model).toBeNull()
   })
 
-  it('refuses start without a model and supports paused/enabled transitions', async () => {
+  it('enforces model-backed lifecycle transitions atomically', async () => {
     await register('life')
     expect(await status('life', 'enabled')).toBeNull()
-    await configure('life', { model: 'model-a' })
+    await configure('life', { model: 'model-a', provider: 'provider-a', budgetUsd: '5' })
     expect((await status('life', 'enabled'))?.status).toBe('enabled')
+    expect(await configure('life', {
+      model: null, provider: 'provider-b', budgetUsd: '99',
+    })).toBeNull()
+    expect(await getSim(db, owner, scope('life'))).toMatchObject({
+      status: 'enabled', model: 'model-a', provider: 'provider-a', budgetUsd: '5.0000',
+    })
+    await expect(db.execute(sql`
+      UPDATE sim.config SET model = NULL
+      WHERE player_id = ${playerId} AND sim_id = 'life'`)).rejects.toThrow()
     expect((await status('life', 'paused'))?.status).toBe('paused')
     expect((await status('life', 'enabled'))?.status).toBe('enabled')
   })
 
-  it('keeps an empty configuration update a scoped no-op', async () => {
-    await register('noop', { simName: 'Bella' })
-    await configure('noop', { model: 'model-a' })
-    expect(await configure('noop', {})).toMatchObject({
-      userId: owner,
-      simName: 'Bella',
-      model: 'model-a',
-      status: 'paused',
-    })
+  it('serializes concurrent start and model clear without an enabled model-less state', async () => {
+    await register('start-clear-race')
+    await configure('start-clear-race', { model: 'model-a' })
+
+    const [started, cleared] = await Promise.all([
+      status('start-clear-race', 'enabled'),
+      configure('start-clear-race', { model: null }),
+    ])
+    const final = await getSim(db, owner, scope('start-clear-race'))
+
+    expect([started, cleared].filter((value) => value !== null)).toHaveLength(1)
+    expect(final?.status === 'enabled' && final.model === null).toBe(false)
+    expect(final).toEqual(started ?? cleared)
   })
 })

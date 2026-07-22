@@ -157,7 +157,7 @@ export async function configureSim(
   userId: string,
   scope: SimScope,
   fields: SimConfigChanges,
-): Promise<SimConfig> {
+): Promise<SimConfig | null> {
   const sets: SQL[] = []
   if ('simName' in fields) sets.push(sql`sim_name = ${fields.simName ?? null}`)
   if ('provider' in fields) sets.push(sql`provider = ${fields.provider ?? null}`)
@@ -182,12 +182,6 @@ export async function configureSim(
   // steers by calling set_aspiration during reflection. A human configures the model, budget and
   // tempo; the Sim authors who it is, and the game tracks what it is working towards.
 
-  if (sets.length === 0) {
-    const existing = await getSim(db, userId, scope)
-    if (existing === null) throw new Error(`configureSim: unknown Sim ${scope.playerId}/${scope.simId}`)
-    return existing
-  }
-
   /**
    * The promotion is expressed against the model the row will HAVE, not the one it has.
    * `CASE WHEN model IS NOT NULL` inside an UPDATE reads the OLD column value, so it would fail to
@@ -198,6 +192,9 @@ export async function configureSim(
    * whose only use is `$n IS NOT NULL`, and rejects the statement with 42P18.
    */
   const effectiveModel = 'model' in fields ? sql`${fields.model ?? null}::text` : sql`model`
+  const clearGate = 'model' in fields && fields.model === null
+    ? sql`AND status <> ${ENABLED}`
+    : sql``
   const update = sql`
     UPDATE sim.config
     SET ${sql.join(sets, sql`, `)},
@@ -205,12 +202,10 @@ export async function configureSim(
                       THEN 'paused' ELSE status END,
         updated_at = now()
     WHERE user_id = ${userId} AND player_id = ${scope.playerId} AND sim_id = ${scope.simId}
+      ${clearGate}
     RETURNING ${COLUMNS}`
 
-  const updated = firstConfig(await db.execute(update))
-  if (updated !== null) return updated
-
-  throw new Error(`configureSim: unknown Sim ${scope.playerId}/${scope.simId}`)
+  return firstConfig(await db.execute(update))
 }
 
 /**

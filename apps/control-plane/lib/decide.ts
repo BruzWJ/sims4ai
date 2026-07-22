@@ -897,8 +897,11 @@ async function modelDecide(ctx: DecideCtx): Promise<DecideResult> {
   const schedules = nowTicks === null || nowTicks < 0
     ? null
     : await ports.prepareSchedules(scope, nowTicks, event.ts, ageOrdinal)
+  const scheduledCtx: DecideCtx = schedules === null
+    ? ctx
+    : { ...ctx, sim: { ...sim, soul: schedules.soul } }
   let snapshot = await promptState(
-    ctx,
+    scheduledCtx,
     nowTicks,
     schedules?.memoryWindowStartTicks ?? sim.memoryWindowStartTicks,
     schedules?.memoryCursorId ?? sim.memoryCursorId,
@@ -913,7 +916,7 @@ async function modelDecide(ctx: DecideCtx): Promise<DecideResult> {
     })
   }
 
-  const scheduled = await runSchedules(ctx, apiKey, nowTicks, schedules)
+  const scheduled = await runSchedules(scheduledCtx, apiKey, nowTicks, schedules)
   try {
   const committedSim = await ports.getSim(
     deps.tenant.userId,

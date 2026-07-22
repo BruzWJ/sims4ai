@@ -79,6 +79,7 @@ describeDb('durable scheduled work (postgres)', () => {
       memoryWindowStartTicks: 10 * DAY,
       soulPeriod: 0,
       soulReflectionAtTicks: 10 * DAY,
+      soul: null,
     })
     expect(reserved).toEqual({ memory: null, soul: null, stage: null })
     const rows = await db.execute(sql`
@@ -234,6 +235,7 @@ describeDb('durable scheduled work (postgres)', () => {
       memoryCursorId: discardedCursor,
       soulPeriod: 0,
       soulReflectionAtTicks: 3 * DAY,
+      soul: null,
     })
     const atRewind = await reserveScheduledWork(
       db, scope('rewind'), 3 * DAY, options('replacement'),
@@ -295,13 +297,16 @@ describeDb('durable scheduled work (postgres)', () => {
       WHERE work_id = ${forced.soul!.workId}`)
 
     await prepareSchedules(db, scope(simId), 8 * DAY, 250, 3)
-    await prepareSchedules(db, scope(simId), rewindTicks, 300, 3)
+    const rewound = await prepareSchedules(db, scope(simId), rewindTicks, 300, 3)
     const owned = await db.execute(sql`
       SELECT state, aspiration_applied FROM sim.scheduled_work
       WHERE work_id = ${forced.soul!.workId}`)
     expect(owned[0]).toMatchObject({
       state: canceled ? 'canceled' : 'completed', aspiration_applied: true,
     })
+    expect(rewound?.soul).toBe(
+      canceled ? 'I reflect on childhood.' : 'I want to shape a creative life.',
+    )
     const replacement = await reserveTeen('replacement-teen-reflection', rewindTicks)
     if (!canceled) {
       expect(replacement.soul).toBeNull()

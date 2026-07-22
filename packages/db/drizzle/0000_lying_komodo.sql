@@ -243,6 +243,7 @@ CREATE TABLE "research"."sim" (
 	"player_id" text NOT NULL,
 	"sim_id" text NOT NULL,
 	"sim_name" text,
+	"sim_name_observed_at" timestamp with time zone,
 	"first_seen" timestamp with time zone DEFAULT now() NOT NULL,
 	"last_seen" timestamp with time zone
 );
@@ -309,6 +310,7 @@ CREATE TABLE "sim"."scheduled_work" (
 	"final_period_end_decision_id" bigint,
 	"depends_on_work_id" uuid,
 	"aspiration_applied" boolean DEFAULT false NOT NULL,
+	"reflected_soul" text,
 	"claim_token" uuid,
 	"claim_owner" text,
 	"claim_expires_at" double precision,
@@ -319,7 +321,14 @@ CREATE TABLE "sim"."scheduled_work" (
 	CONSTRAINT "scheduled_work_aspiration_applied_shape_check" CHECK (
     NOT "sim"."scheduled_work"."aspiration_applied"
     OR ("sim"."scheduled_work"."lane" = 'soul' AND "sim"."scheduled_work"."kind" = 'soul_reflection'
-        AND "sim"."scheduled_work"."depends_on_work_id" IS NOT NULL))
+        AND "sim"."scheduled_work"."depends_on_work_id" IS NOT NULL)),
+	CONSTRAINT "scheduled_work_reflected_soul_owner_check" CHECK (
+    "sim"."scheduled_work"."reflected_soul" IS NULL
+    OR ("sim"."scheduled_work"."lane" = 'soul' AND "sim"."scheduled_work"."kind" = 'soul_reflection'
+        AND "sim"."scheduled_work"."state" IN ('completed', 'canceled'))),
+	CONSTRAINT "scheduled_work_completed_soul_result_check" CHECK (
+    NOT ("sim"."scheduled_work"."lane" = 'soul' AND "sim"."scheduled_work"."kind" = 'soul_reflection' AND "sim"."scheduled_work"."state" = 'completed')
+    OR "sim"."scheduled_work"."reflected_soul" IS NOT NULL)
 );
 --> statement-breakpoint
 CREATE TABLE "research"."session" (
@@ -362,6 +371,8 @@ CREATE TABLE "sim"."config" (
 	CONSTRAINT "config_player_id_sim_id_pk" PRIMARY KEY("player_id","sim_id"),
 	CONSTRAINT "config_status_check" CHECK (
     "sim"."config"."status" IN ('unconfigured', 'paused', 'enabled')),
+	CONSTRAINT "config_enabled_model_check" CHECK (
+    "sim"."config"."status" <> 'enabled' OR "sim"."config"."model" IS NOT NULL),
 	CONSTRAINT "config_memory_stage_shape_check" CHECK (
     ("sim"."config"."memory_stage" IS NULL AND "sim"."config"."stage_start_ticks" IS NULL)
     OR ("sim"."config"."memory_stage" IS NOT NULL AND "sim"."config"."memory_stage" BETWEEN 0 AND 6

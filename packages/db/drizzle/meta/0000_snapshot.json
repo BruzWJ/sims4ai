@@ -1,5 +1,5 @@
 {
-  "id": "94132eba-c3d1-4805-95a8-d9538a8fe3bc",
+  "id": "06f8d18d-1931-4320-a319-8bc1440f014a",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -1779,6 +1779,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "sim_name_observed_at": {
+          "name": "sim_name_observed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "first_seen": {
           "name": "first_seen",
           "type": "timestamp with time zone",
@@ -2272,6 +2278,12 @@
           "notNull": true,
           "default": false
         },
+        "reflected_soul": {
+          "name": "reflected_soul",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "claim_token": {
           "name": "claim_token",
           "type": "uuid",
@@ -2377,6 +2389,14 @@
         "scheduled_work_aspiration_applied_shape_check": {
           "name": "scheduled_work_aspiration_applied_shape_check",
           "value": "\n    NOT \"sim\".\"scheduled_work\".\"aspiration_applied\"\n    OR (\"sim\".\"scheduled_work\".\"lane\" = 'soul' AND \"sim\".\"scheduled_work\".\"kind\" = 'soul_reflection'\n        AND \"sim\".\"scheduled_work\".\"depends_on_work_id\" IS NOT NULL)"
+        },
+        "scheduled_work_reflected_soul_owner_check": {
+          "name": "scheduled_work_reflected_soul_owner_check",
+          "value": "\n    \"sim\".\"scheduled_work\".\"reflected_soul\" IS NULL\n    OR (\"sim\".\"scheduled_work\".\"lane\" = 'soul' AND \"sim\".\"scheduled_work\".\"kind\" = 'soul_reflection'\n        AND \"sim\".\"scheduled_work\".\"state\" IN ('completed', 'canceled'))"
+        },
+        "scheduled_work_completed_soul_result_check": {
+          "name": "scheduled_work_completed_soul_result_check",
+          "value": "\n    NOT (\"sim\".\"scheduled_work\".\"lane\" = 'soul' AND \"sim\".\"scheduled_work\".\"kind\" = 'soul_reflection' AND \"sim\".\"scheduled_work\".\"state\" = 'completed')\n    OR \"sim\".\"scheduled_work\".\"reflected_soul\" IS NOT NULL"
         }
       },
       "isRLSEnabled": false
@@ -2655,6 +2675,10 @@
         "config_status_check": {
           "name": "config_status_check",
           "value": "\n    \"sim\".\"config\".\"status\" IN ('unconfigured', 'paused', 'enabled')"
+        },
+        "config_enabled_model_check": {
+          "name": "config_enabled_model_check",
+          "value": "\n    \"sim\".\"config\".\"status\" <> 'enabled' OR \"sim\".\"config\".\"model\" IS NOT NULL"
         },
         "config_memory_stage_shape_check": {
           "name": "config_memory_stage_shape_check",

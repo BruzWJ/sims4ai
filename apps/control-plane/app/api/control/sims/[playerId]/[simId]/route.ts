@@ -158,10 +158,10 @@ async function handle(req: Request, ctx: RouteContext, kind: 'configure' | 'run-
     return runControl(scope, parsed.data.action, userId)
   }
 
-  return configure(scope, auth.sim, raw)
+  return configure(scope, userId, raw)
 }
 
-async function configure(scope: SimScope, current: SimConfig, raw: unknown) {
+async function configure(scope: SimScope, userId: string, raw: unknown) {
   const parsed = configureBody.safeParse(raw)
   if (!parsed.success) {
     return Response.json(
@@ -172,17 +172,13 @@ async function configure(scope: SimScope, current: SimConfig, raw: unknown) {
 
   const fields = toFields(parsed.data)
 
-  // Clearing the model of an enabled Sim would leave it enabled with nothing to call.
-  // `configureSim` promotes unconfigured → paused but never demotes, so it cannot catch this
-  // itself. Refuse loudly instead of creating a row whose status lies (ARCHITECTURE.md §9).
-  if (fields.model === null && current.status === 'enabled') {
+  const updated = await configureSim(db, userId, scope, fields)
+  if (updated === null) {
     return Response.json(
       { error: 'stop the Sim before removing its model' },
       { status: 409 },
     )
   }
-
-  const updated = await configureSim(db, current.userId, scope, fields)
   return Response.json({ sim: updated })
 }
 

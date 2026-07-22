@@ -230,6 +230,7 @@ function harness(
       memoryCursorId: config.memoryCursorId,
       soulPeriod: config.soulReflectionPeriod ?? 0,
       soulReflectionAtTicks: config.soulReflectionAtTicks ?? 0,
+      soul: config.soul,
     }),
     reserveScheduledWork: async (_scope, nowTicks, options) => {
       const stageDue = options.observedStage !== null && config.memoryStage !== null
@@ -1718,7 +1719,7 @@ describe('independent scheduled memory', () => {
     const result = await decideEvent(teenEvent(now), h.deps)
 
     const calls = wire(result).tool_calls
-    expect(calls.map((call) => call.name).sort()).toEqual(['act', 'set_aspiration'])
+    expect(calls.map((call) => call.name)).toEqual(['set_aspiration', 'act'])
     expect(calls.map((call) => call.id)).toHaveLength(2)
     expect(new Set(calls.map((call) => call.id)).size).toBe(2)
     expect(calls.every((call) => /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(call.id))).toBe(true)
