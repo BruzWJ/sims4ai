@@ -434,7 +434,7 @@ manual.
 
 | Variable | |
 |---|---|
-| `SIMS4AI_TEST_DATABASE_URL` | A distinct, explicitly test-named database. There is no fallback to `DATABASE_URL`; `bun run db:test:reset` refuses missing, identical, maintenance, production-named, or non-test targets before dropping anything. |
+| `SIMS4AI_TEST_DATABASE_URL` | A distinct, explicitly test-named database. There is no fallback to `DATABASE_URL`; `bun run db:test:reset` refuses missing URLs, the production database name even through another host alias, maintenance databases, production-named targets, and non-test names before dropping anything. |
 
 **Optional — server side:**
 

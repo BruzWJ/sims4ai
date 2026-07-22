@@ -150,6 +150,10 @@ describeDb('durable scheduled work (postgres)', () => {
       soul_reflection_period: 1, soul_reflection_at_ticks: String(2 * DAY),
       soul: 'I try new things.',
     })
+
+    await prepareSchedules(db, scope('release'), 4 * DAY, 200, 2)
+    await prepareSchedules(db, scope('release'), 2 * DAY, 300, 2)
+    expect(await loadMemories(db, { playerId: PLAYER, simId: 'release' })).toEqual([])
   })
 
   it('allows only one concurrent owner per due lane', async () => {

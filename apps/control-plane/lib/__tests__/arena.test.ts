@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 
 import { sql } from 'drizzle-orm'
@@ -203,6 +204,40 @@ describe('Arena projection (postgres)', () => {
         return tx.execute(sql`DELETE FROM research.run WHERE false`)
       })
     ).rejects.toMatchObject({ cause: { code: '42501' } })
+  })
+
+  it('provisions the schema owner instead of trusting the privileged provisioner', async () => {
+    const suffix = randomUUID().replaceAll('-', '')
+    const owner = `arena_owner_${suffix}`
+    const table = `arena_default_${suffix}`
+    const originalOwner = (await client<{ schema_owner: string }[]>`
+      SELECT pg_get_userbyid(nspowner) AS schema_owner
+      FROM pg_namespace WHERE nspname = 'research'`)[0]!.schema_owner
+
+    await client`CREATE ROLE ${client(owner)} NOLOGIN`
+    try {
+      await client`ALTER SCHEMA research OWNER TO ${client(owner)}`
+      execFileSync('bun', ['run', 'packages/db/provision-arena.ts', '--test'], {
+        cwd: new URL('../../../..', import.meta.url).pathname,
+      })
+
+      const memberships = await client`
+        SELECT 1 FROM pg_auth_members
+        WHERE roleid = 'sims4ai_arena'::regrole AND member = ${owner}::regrole`
+      expect(memberships).toHaveLength(1)
+
+      const rows = await client.begin(async (tx) => {
+        await tx`SET LOCAL ROLE ${tx(owner)}`
+        await tx`CREATE TABLE ${tx('research')}.${tx(table)} (id integer)`
+        await tx`SET LOCAL ROLE sims4ai_arena`
+        return tx`SELECT * FROM ${tx('research')}.${tx(table)}`
+      })
+      expect(rows).toEqual([])
+    } finally {
+      await client`ALTER SCHEMA research OWNER TO ${client(originalOwner)}`
+      await client`DROP OWNED BY ${client(owner)}`
+      await client`DROP ROLE ${client(owner)}`
+    }
   })
 })
 

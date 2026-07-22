@@ -1,18 +1,3 @@
-export interface DatabaseIdentity {
-  hostname: string
-  port: string
-  database: string
-  username: string
-  key: string
-}
-
-export interface SafeTestDatabase {
-  productionUrl: string
-  testUrl: string
-  production: DatabaseIdentity
-  test: DatabaseIdentity
-}
-
 const DEFAULT_DATABASES = new Set(['postgres', 'template0', 'template1'])
 const PRODUCTION_DATABASES = new Set(['sims4ai', 'production', 'prod'])
 
@@ -23,7 +8,7 @@ function required(value: string | undefined, name: string): string {
   return value.trim()
 }
 
-export function databaseIdentity(raw: string, name: string): DatabaseIdentity {
+function databaseTarget(raw: string, name: string) {
   let url: URL
   try {
     url = new URL(raw)
@@ -37,15 +22,9 @@ export function databaseIdentity(raw: string, name: string): DatabaseIdentity {
   if (url.hostname === '' || database === '') {
     throw new Error(`${name} must name both a PostgreSQL host and database`)
   }
-  const hostname = url.hostname.toLowerCase()
-  const port = url.port || '5432'
   return {
-    hostname,
-    port,
     database,
     username: decodeURIComponent(url.username),
-    // Credentials and query options do not change which physical database a URL targets.
-    key: `${hostname}:${port}/${database}`,
   }
 }
 
@@ -53,14 +32,14 @@ export function databaseIdentity(raw: string, name: string): DatabaseIdentity {
 export function safeTestDatabase(
   productionValue: string | undefined,
   testValue: string | undefined,
-): SafeTestDatabase {
+) {
   const productionUrl = required(productionValue, 'DATABASE_URL')
   const testUrl = required(testValue, 'SIMS4AI_TEST_DATABASE_URL')
-  const production = databaseIdentity(productionUrl, 'DATABASE_URL')
-  const test = databaseIdentity(testUrl, 'SIMS4AI_TEST_DATABASE_URL')
+  const production = databaseTarget(productionUrl, 'DATABASE_URL')
+  const test = databaseTarget(testUrl, 'SIMS4AI_TEST_DATABASE_URL')
   const testName = test.database.toLowerCase()
 
-  if (test.key === production.key) {
+  if (testName === production.database.toLowerCase()) {
     throw new Error(
       'SIMS4AI_TEST_DATABASE_URL points at the same database as DATABASE_URL; refusing destructive tests',
     )
@@ -83,5 +62,5 @@ export function safeTestDatabase(
   if (test.username === '') {
     throw new Error('SIMS4AI_TEST_DATABASE_URL must include the database owner username')
   }
-  return { productionUrl, testUrl, production, test }
+  return { testUrl, test }
 }

@@ -51,4 +51,4 @@ try {
 
 await run(['bun', 'run', 'db:migrate'])
 await run(['bun', 'run', '--cwd', 'packages/db', 'provision:arena', '--test'])
-console.log(`Reset test database ${target.test.key}`)
+console.log(`Reset test database ${target.test.database}`)

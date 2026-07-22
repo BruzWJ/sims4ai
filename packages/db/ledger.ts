@@ -720,7 +720,7 @@ export async function prepareSchedules(
       await tx.execute(sql`
         UPDATE sim.memory SET valid = false, invalidated_at = now()
         WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND valid = true
-          AND (abs_ticks > ${nowTicks}
+          AND (abs_ticks >= ${nowTicks}
             OR (${observedStage}::integer IS NOT NULL AND kind = 'stage' AND
               CASE stage
                 WHEN 'infant' THEN 0 WHEN 'toddler' THEN 1 WHEN 'child' THEN 2
