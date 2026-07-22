@@ -108,12 +108,22 @@ const parked = (over: Partial<AgentState> = {}): AgentState => agentStateSchema.
     sessionId: null,
     clock: { simDay: 2, simHour: 9, absTicks: 500 },
     runIdentity: {
-      provider: 'openrouter', model: 'requested/model', configDigest: 'digest-a', params: {},
+      provider: 'openrouter', model: 'requested/model', configDigest: 'd'.repeat(64), params: {},
       codeVersion: null,
     },
   },
   hop: 0,
   ...over,
+})
+
+const ASPIRATION_WORK_ID = '00000000-0000-4000-8000-000000000004'
+const aspirationParked = (): AgentState => parked({
+  resumeAfterResult: false,
+  pendingToolCalls: [{
+    id: '00000000-0000-4000-8000-000000000001', name: 'set_aspiration',
+    args: { aspiration: 'creative' },
+    label: 'Creative', decisionUid: 'decision-1', workId: ASPIRATION_WORK_ID,
+  }],
 })
 
 interface Harness {
@@ -124,6 +134,7 @@ interface Harness {
     system: string
     messages: { role: string; content: string }[]
     hasTools: boolean
+    actionIds: string[]
   }[]
   reparked: () => AgentState | null
   settledDecision: () => OperationalDecision | null
@@ -181,7 +192,6 @@ function harness(
     recentActionIds: async () => [],
     consecutiveSameAction: async () => 0,
     recordDecisionOutcome: async () => {},
-    markAspirationSet: async () => {},
     renewLease: async () => true,
     releaseLease: async () => {},
     generate: async (_provider, options) => {
@@ -195,6 +205,9 @@ function harness(
         system: options.system,
         messages: options.messages,
         hasTools: options.tools !== undefined,
+        actionIds: ((options.tools ?? []) as {
+          parameters: { properties: { action_id?: { enum?: string[] } } }
+        }[]).flatMap((tool) => tool.parameters.properties.action_id?.enum ?? []),
       })
       return reply()
     },
@@ -323,10 +336,13 @@ describe('parked state', () => {
     expect(parseAgentState(JSON.stringify(state))).toEqual(state)
   })
 
-  it('rejects incomplete and malformed state instead of guessing defaults', () => {
+  it('rejects malformed state and missing aspiration ownership instead of guessing', () => {
     expect(parseAgentState('{"requestId":"old"}')).toBeNull()
     expect(parseAgentState('not-json')).toBeNull()
     expect(parseAgentState(null)).toBeNull()
+    const state = aspirationParked()
+    const call = { ...state.pendingToolCalls[0], workId: undefined }
+    expect(agentStateSchema.safeParse({ ...state, pendingToolCalls: [call] }).success).toBe(false)
   })
 })
 
@@ -341,23 +357,10 @@ describe('result contract', () => {
   })
 
   it('retains the turn when any expected result id is missing', async () => {
-    const state = parked({
-      pendingToolCalls: [
-        {
-          id: '00000000-0000-4000-8000-000000000001',
-          name: 'act',
-          args: { action_id: 'eat', reason: 'I eat because I am hungry.', preempt: false },
-          label: 'Eat Leftovers',
-          decisionUid: 'decision-1',
-        },
-        {
-          id: '00000000-0000-4000-8000-000000000003',
-          name: 'set_aspiration',
-          args: { aspiration: 'creative' },
-          label: 'Creative',
-          decisionUid: 'decision-2',
-        },
-      ],
+    const state = parked()
+    state.pendingToolCalls.push({
+      ...aspirationParked().pendingToolCalls[0]!,
+      id: '00000000-0000-4000-8000-000000000003', decisionUid: 'decision-2',
     })
     const h = harness({}, state)
 
@@ -483,11 +486,18 @@ describe('result contract', () => {
   })
 
   it('uses a fresh idle menu and keeps EVENT as the final generation message', async () => {
+    const result = idleResult()
+    result['00000000-0000-4000-8000-000000000001'].available_actions = Array.from(
+      { length: 13 }, (_, index) => ({
+        ...EAT, id: `resume-${index}`, label: `Resume ${index}`, commodities: [],
+      }),
+    )
     const h = harness()
-    await resumeTurn('event-1', idleResult(), h.deps)
+    await resumeTurn('event-1', result, h.deps)
 
     expect(h.generated).toHaveLength(1)
-    expect(h.generated[0]?.system).toContain('Eat Leftovers')
+    expect(h.generated[0]?.system).toContain('Resume 12')
+    expect(h.generated[0]?.actionIds).toContain('resume-12')
     const messages = h.generated[0]?.messages ?? []
     expect(messages).toHaveLength(1)
     expect(messages.at(-1)?.content).toContain('EVENT')
@@ -496,37 +506,22 @@ describe('result contract', () => {
   })
 
   it('never resumes an aspiration-only confirmation, even if it carries a menu', async () => {
-    let marked = 0
-    const state = parked({
-      resumeAfterResult: false,
-      pendingToolCalls: [{
-        id: '00000000-0000-4000-8000-000000000001',
-        name: 'set_aspiration',
-        args: { aspiration: 'creative' },
-        label: 'Creative',
-        decisionUid: 'decision-1',
-      }],
-    })
-    const h = harness({ markAspirationSet: async () => { marked += 1 } }, state)
+    const settledWork: (string | null)[] = []
+    const h = harness({
+      settleParked: async (_claim, _next, _outcome, _decision, workId) => {
+        settledWork.push(workId)
+        return true
+      },
+    }, aspirationParked())
     await resumeTurn('event-1', idleAspirationResult(), h.deps)
 
-    expect(marked).toBe(1)
+    expect(settledWork).toEqual([ASPIRATION_WORK_ID])
     expect(h.log).not.toContain('generate')
     expect(h.log).toContain('releaseLease')
   })
 
   it('validates a result against the pending tool instead of a shared status shape', async () => {
-    const state = parked({
-      resumeAfterResult: false,
-      pendingToolCalls: [{
-        id: '00000000-0000-4000-8000-000000000001',
-        name: 'set_aspiration',
-        args: { aspiration: 'creative' },
-        label: 'Creative',
-        decisionUid: 'decision-1',
-      }],
-    })
-    const h = harness({}, state)
+    const h = harness({}, aspirationParked())
 
     await expect(resumeTurn('event-1', busyResult(), h.deps)).resolves.toEqual({
       kind: 'invalid',

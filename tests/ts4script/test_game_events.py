@@ -22,8 +22,82 @@ class _Info:
         self.sim_id = sim_id
 
 
-def _resolver(**event_kwargs):
-    return types.SimpleNamespace(event_kwargs=event_kwargs)
+_TEST_EVENT = types.SimpleNamespace(**{
+    name: types.SimpleNamespace(name=name)
+    for name in ("BuffBeganEvent", "SimDeathTypeSet", "ObjectStateChange")
+})
+
+
+def _resolver(custom_keys=(), **event_kwargs):
+    return types.SimpleNamespace(event_kwargs=event_kwargs, custom_keys=custom_keys)
+
+
+def _capture(monkeypatch, name="emit", result=True, seen=None):
+    seen = [] if seen is None else seen
+    def capture(etype, payload=None, sim_info=None, now=None, urgent=False):
+        seen.append((etype, payload, sim_info, now, urgent))
+        return result
+    monkeypatch.setattr(ge.event_hooks, name, capture)
+    return seen
+
+
+def _live_motive(monkeypatch, value=50, failure=False, distress=None, ui=False, visible=True):
+    buff_type = type("EnteredBuff", (), {"commodity": object()})
+    stat_type = types.SimpleNamespace(
+        visible=not visible,
+        commodity_failure=types.SimpleNamespace(
+            threshold=types.SimpleNamespace(compare=lambda _value: failure),
+        ) if failure else None,
+        commodity_distress=types.SimpleNamespace(threshold_value=distress)
+        if distress is not None else None,
+        ui_visible_distress_threshold=types.SimpleNamespace(
+            threshold_value=25,
+            comparison=types.SimpleNamespace(function=lambda *_args: ui),
+        ),
+    )
+    resolved_guids = []
+    monkeypatch.setattr(
+        ge.services, "get_instance_manager", lambda _resource_type: types.SimpleNamespace(
+            get=lambda guid: resolved_guids.append(guid) or stat_type,
+        ), raising=False,
+    )
+    info = _Info("1")
+    info.Buffs = types.SimpleNamespace(
+        get_buff_by_type=lambda candidate: types.SimpleNamespace(commodity_guid=777)
+        if candidate is buff_type else None,
+    )
+    info.get_tracker = lambda candidate: types.SimpleNamespace(
+        get_statistic=lambda _stat: types.SimpleNamespace(
+            is_visible=visible, get_value=lambda: value,
+        ),
+    ) if candidate is stat_type else None
+    return info, buff_type, resolved_guids
+
+
+class _Manager:
+    def __init__(self, register_count=None, fail=False):
+        self.register_count = register_count
+        self.fail = fail
+        self.register_calls = []
+        self.unregister_calls = []
+        self.registered = set()
+
+    def register(self, handler, members):
+        members = tuple(members)
+        self.register_calls.append((handler, members))
+        chosen = members if self.register_count is None else members[:self.register_count]
+        self.registered.update((handler, member) for member in chosen)
+        if self.fail:
+            raise RuntimeError("registration stopped")
+
+    def unregister(self, handler, members):
+        members = tuple(members)
+        self.unregister_calls.append((handler, members))
+        for member in members:
+            self.registered.discard((handler, member))
+
+    def is_registered_for_event(self, handler, member):
+        return (handler, member) in self.registered
 
 
 def _install_fake_manager(monkeypatch, members=None, manager=None):
@@ -44,30 +118,10 @@ def _install_fake_manager(monkeypatch, members=None, manager=None):
     monkeypatch.setitem(sys.modules, "event_testing.test_events", te_mod)
 
     if manager is None:
-        class _Manager:
-            def __init__(self):
-                self.register_calls = []
-                self.unregister_calls = []
-                self.registered = set()
-
-            def register(self, handler, event_members):
-                event_members = tuple(event_members)
-                self.register_calls.append((handler, event_members))
-                self.registered.update((handler, member) for member in event_members)
-
-            def unregister(self, handler, event_members):
-                event_members = tuple(event_members)
-                self.unregister_calls.append((handler, event_members))
-                for member in event_members:
-                    self.registered.discard((handler, member))
-
-            def is_registered_for_event(self, handler, member):
-                return (handler, member) in self.registered
-
         manager = _Manager()
 
     monkeypatch.setattr(
-        sys.modules["services"], "get_event_manager", lambda: manager, raising=False,
+        ge.services, "get_event_manager", lambda: manager, raising=False,
     )
     return test_event, manager
 
@@ -83,6 +137,12 @@ def test_install_uses_one_exact_register_and_matching_unregister(monkeypatch):
 
     assert ge.teardown(zone_generation=17) is True
     assert manager.unregister_calls == [(handler, members)]
+    monkeypatch.setattr(ge.game_thread, "generation", lambda: 18)
+    _te, next_manager = _install_fake_manager(monkeypatch)
+    assert ge.install(zone_generation=18) is True
+    assert next_manager.register_calls[0][0] is not handler
+    handler.handle_event(_Info("1"), types.SimpleNamespace(name="MoodChange"), object())
+    assert ge.health(18)["counters"] == {"handled": 0, "emitted": 0, "filtered": 0}
 
 
 def test_missing_required_member_aborts_without_partial_registration(monkeypatch):
@@ -97,112 +157,34 @@ def test_missing_required_member_aborts_without_partial_registration(monkeypatch
     assert any(error.get("member") == "MoodChange" for error in snapshot["errors"])
 
 
-def test_partial_registration_is_rolled_back_and_reported(monkeypatch):
-    class _PartialManager:
-        def __init__(self):
-            self.registered = set()
-            self.unregister_calls = []
-
-        def register(self, handler, members):
-            self.registered.add((handler, members[0]))
-            raise RuntimeError("registration stopped")
-
-        def unregister(self, handler, members):
-            members = tuple(members)
-            self.unregister_calls.append((handler, members))
-            for member in members:
-                self.registered.discard((handler, member))
-
-        def is_registered_for_event(self, handler, member):
-            return (handler, member) in self.registered
-
-    manager = _PartialManager()
-    _te, manager = _install_fake_manager(monkeypatch, manager=manager)
-
-    assert ge.install(zone_generation=17) is False
-    assert len(manager.unregister_calls) == 1
-    assert [member.name for member in manager.unregister_calls[0][1]] == [
-        ge.SALIENCE_EVENTS[0]
-    ]
-    assert manager.registered == set()
-    snapshot = ge.health(17)
-    assert snapshot["registered_members"] == [ge.SALIENCE_EVENTS[0]]
-    assert any(error["stage"] == "register" for error in snapshot["errors"])
-
-
-def test_incomplete_registration_that_returns_success_is_rolled_back(monkeypatch):
-    class _IncompleteManager:
-        def __init__(self):
-            self.registered = set()
-            self.unregister_calls = []
-
-        def register(self, handler, members):
-            self.registered.add((handler, members[0]))
-
-        def unregister(self, handler, members):
-            members = tuple(members)
-            self.unregister_calls.append((handler, members))
-            for member in members:
-                self.registered.discard((handler, member))
-
-        def is_registered_for_event(self, handler, member):
-            return (handler, member) in self.registered
-
-    manager = _IncompleteManager()
+@pytest.mark.parametrize("fail", [False, True])
+def test_partial_registration_is_rolled_back(monkeypatch, fail):
+    manager = _Manager(register_count=1, fail=fail)
     _install_fake_manager(monkeypatch, manager=manager)
 
     assert ge.install(zone_generation=17) is False
     assert len(manager.unregister_calls) == 1
     assert manager.registered == set()
     snapshot = ge.health(17)
-    assert snapshot["missing_members"] == list(ge.SALIENCE_EVENTS[1:])
     assert snapshot["installed"] is False
+    if fail:
+        assert snapshot["registered_members"] == [ge.SALIENCE_EVENTS[0]]
+        assert any(error["stage"] == "register" for error in snapshot["errors"])
+    else:
+        assert snapshot["missing_members"] == list(ge.SALIENCE_EVENTS[1:])
 
 
-def test_teardown_then_next_zone_subscribes_a_fresh_generation(monkeypatch):
-    _te, first = _install_fake_manager(monkeypatch)
-    assert ge.install(zone_generation=17) is True
-    first_sink = first.register_calls[0][0]
-    assert ge.teardown(zone_generation=17) is True
+def test_sink_emits_dynamic_types_only_for_driven_sims(monkeypatch):
+    driven = _Info("1")
+    eh.configure(driven_sims=lambda: [driven])
+    emitted = _capture(monkeypatch)
+    sink = ge._EventSink(17)
+    event = types.SimpleNamespace(name="MoodChange")
+    sink.handle_event(driven, event, _resolver())
+    sink.handle_event(_Info("999"), event, _resolver())
 
-    monkeypatch.setattr(ge.game_thread, "generation", lambda: 18)
-    _te, second = _install_fake_manager(monkeypatch)
-    assert ge.install(zone_generation=18) is True
-    second_sink = second.register_calls[0][0]
-
-    assert second_sink is not first_sink
-    assert second_sink.zone_generation == 18
-    assert ge.health(18)["registered_members"] == list(ge.SALIENCE_EVENTS)
-
-
-def test_handle_event_emits_a_dynamic_type_for_a_driven_sim(monkeypatch):
-    te, _ = _install_fake_manager(monkeypatch)
-    a = _Info("1")
-    eh.configure(driven_sims=lambda: [a])
-    emitted = []
-    monkeypatch.setattr(
-        ge.event_hooks,
-        "emit",
-        lambda etype, payload=None, sim_info=None, now=None, urgent=False:
-            emitted.append((etype, sim_info, urgent)) or True,
-    )
-    ge._EventSink(17).handle_event(a, te.MoodChange, _resolver())
-    # The type IS the game's enum name, mechanically snake-cased — dynamic, not a hand-maintained map.
-    assert emitted == [("mood_change", a, False)]
-
-
-def test_handle_event_ignores_a_non_driven_sim(monkeypatch):
-    te, _ = _install_fake_manager(monkeypatch)
-    eh.configure(driven_sims=lambda: [_Info("1")])
-    emitted = []
-    monkeypatch.setattr(
-        ge.event_hooks,
-        "emit",
-        lambda etype, payload=None, sim_info=None, now=None, urgent=False:
-            emitted.append(etype) or True,
-    )
-    ge._EventSink(17).handle_event(_Info("999"), te.MoodChange, _resolver())
-    assert emitted == []
+    assert emitted == [("mood_change", None, driven, None, False)]
+    assert ge.health(17)["counters"] == {"handled": 2, "emitted": 1, "filtered": 1}
 
 
 def test_handle_event_lets_emit_use_its_own_wall_clock(monkeypatch):
@@ -211,58 +193,45 @@ def test_handle_event_lets_emit_use_its_own_wall_clock(monkeypatch):
     # must not pass `now` at all — emit stamps its own time.time().
     a = _Info("1")
     eh.configure(driven_sims=lambda: [a])
-    seen = {}
-
-    def _emit(etype, payload=None, sim_info=None, now=None, urgent=False):
-        seen["now"] = now
-        seen["urgent"] = urgent
-        return True
-
-    monkeypatch.setattr(ge.event_hooks, "emit", _emit)
-    ge._EventSink(17).handle_event(a, types.SimpleNamespace(name="MoodChange"), _resolver())
-    assert seen.get("now") is None
-    assert seen.get("urgent") is False
-
-
-def test_exact_urgent_field_marks_the_direct_emit_urgent(monkeypatch):
-    a = _Info("1")
-    eh.configure(driven_sims=lambda: [a])
-    seen = {}
-
-    def _emit(etype, payload=None, sim_info=None, now=None, urgent=False):
-        seen.update(etype=etype, payload=payload, sim_info=sim_info, now=now, urgent=urgent)
-        return True
-
-    monkeypatch.setattr(ge.event_hooks, "emit", _emit)
+    seen = _capture(monkeypatch)
     ge._EventSink(17).handle_event(
         a, types.SimpleNamespace(name="MoodChange"), _resolver(urgent=True),
     )
 
-    assert seen["etype"] == "mood_change"
-    assert seen["payload"] == {"urgent": True}
-    assert seen["sim_info"] is a
-    assert seen["now"] is None
-    assert seen["urgent"] is True
+    assert seen == [("mood_change", {"urgent": True}, a, None, False)]
 
 
-def test_global_game_event_fans_out_with_its_urgent_keyword(monkeypatch):
-    seen = {}
+@pytest.mark.parametrize("motive, expected", [
+    ({"failure": True}, True),
+    ({"value": 20, "distress": 30}, True),
+    ({"ui": True}, True),
+    ({}, False),
+    ({"ui": True, "visible": False}, False),
+])
+def test_buff_urgency_uses_the_live_visible_motive_threshold(monkeypatch, motive, expected):
+    info, buff_type, resolved_guids = _live_motive(monkeypatch, **motive)
+    assert ge._motive_emergency(info, _resolver(buff=buff_type)) is expected
 
-    def _emit_all(etype, payload=None, now=None, urgent=False):
-        seen.update(etype=etype, payload=payload, now=now, urgent=urgent)
-        return 2
+    assert buff_type.commodity is not None
+    assert resolved_guids == [777]
 
-    monkeypatch.setattr(ge.event_hooks, "emit_all", _emit_all)
-    ge._EventSink(17).handle_event(
-        None, types.SimpleNamespace(name="SituationStarted"), _resolver(urgent=True),
+
+def test_native_motive_fire_and_death_events_emit_urgently(monkeypatch):
+    a, buff_type, _resolved = _live_motive(monkeypatch, failure=True)
+    eh.configure(driven_sims=lambda: [a])
+    seen = _capture(monkeypatch)
+    sink = ge._EventSink(17)
+    sink.handle_event(a, _TEST_EVENT.BuffBeganEvent, _resolver(buff=buff_type))
+    value = types.SimpleNamespace(
+        new_client_state=types.SimpleNamespace(ops={ge.StateChange.SET_FIRE: object()}),
     )
+    sink.handle_event(a, _TEST_EVENT.ObjectStateChange, _resolver(custom_keys=(value,)))
+    _capture(monkeypatch, "emit_all", 2, seen)
+    sink.handle_event(None, _TEST_EVENT.SimDeathTypeSet, _resolver())
 
-    assert seen == {
-        "etype": "situation_started",
-        "payload": {"urgent": True},
-        "now": None,
-        "urgent": True,
-    }
+    assert [(event[0], event[4]) for event in seen] == [
+        ("buff_began", True), ("object_state_change", True), ("sim_death_type_set", True),
+    ]
 
 
 def test_handler_never_raises_onto_the_sim_thread(monkeypatch):
@@ -278,41 +247,22 @@ def test_handler_never_raises_onto_the_sim_thread(monkeypatch):
     assert snapshot["errors"][0]["stage"] == "handle_event"
 
 
-def test_health_counts_handled_emitted_and_filtered_events(monkeypatch):
-    driven = _Info("1")
-    eh.configure(driven_sims=lambda: [driven])
-    emitted = []
-    monkeypatch.setattr(
-        ge.event_hooks,
-        "emit",
-        lambda etype, payload=None, sim_info=None, now=None, urgent=False:
-            emitted.append(etype) or True,
-    )
+def test_urgency_failure_degrades_health_but_still_emits_nonurgent(monkeypatch):
+    a = _Info("1")
+    eh.configure(driven_sims=lambda: [a])
+    seen = _capture(monkeypatch)
     sink = ge._EventSink(17)
+    monkeypatch.setattr(sink, "_urgent", lambda *_a: (_ for _ in ()).throw(RuntimeError("boom")))
 
-    sink.handle_event(driven, types.SimpleNamespace(name="MoodChange"), _resolver())
-    sink.handle_event(_Info("other"), types.SimpleNamespace(name="MoodChange"), _resolver())
+    sink.handle_event(a, types.SimpleNamespace(name="MoodChange"), _resolver())
 
-    assert emitted == ["mood_change"]
-    assert ge.health(17)["counters"] == {"handled": 2, "emitted": 1, "filtered": 1}
-
-
-def test_stale_generation_sink_cannot_emit_or_mutate_current_health(monkeypatch):
-    emitted = []
-    monkeypatch.setattr(ge.game_thread, "generation", lambda: 18)
-    monkeypatch.setattr(ge.event_hooks, "emit", lambda *_a, **_k: emitted.append(True))
-
-    ge._EventSink(17).handle_event(
-        _Info("1"), types.SimpleNamespace(name="MoodChange"), object(),
-    )
-
-    assert emitted == []
-    assert ge.health(17)["counters"] == {"handled": 0, "emitted": 0, "filtered": 0}
+    assert seen[0][4] is False
+    assert ge.health(17)["errors"][0]["stage"] == "urgent"
 
 
 def test_install_degrades_when_there_is_no_event_manager(monkeypatch):
     _install_fake_manager(monkeypatch)
-    monkeypatch.setattr(sys.modules["services"], "get_event_manager", lambda: None, raising=False)
+    monkeypatch.setattr(ge.services, "get_event_manager", lambda: None, raising=False)
     assert ge.install() is False
 
 
@@ -358,45 +308,8 @@ def test_translate_requires_the_exact_event_kwargs_field():
         )
 
 
-def test_urgency_accepts_only_the_exact_boolean_field():
-    assert ge._urgent_event({"urgent": True}) is True
-    for payload in (
-        {"urgent": 1},
-        {"is_urgent": True},
-        {"emergency": True},
-        {"is_emergency": True},
-        {"buff": "Buff_Motive_Hunger_Starving"},
-        {"situation": "FireSituation"},
-        {"nested": {"urgent": True}},
-        None,
-    ):
-        assert ge._urgent_event(payload) is False
-
-
 def test_allowset_does_not_claim_nonexistent_current_test_events():
     # Current EA TestEvent has SeasonChanged, but no FireStarted/WeatherChanged enum members.
     assert "SeasonChanged" in ge.SALIENCE_EVENTS
     assert "FireStarted" not in ge.SALIENCE_EVENTS
     assert "WeatherChanged" not in ge.SALIENCE_EVENTS
-
-
-def test_get_needs_enumerates_all_visible_motives_not_a_fixed_six():
-    import ai_sim_mod.sim_context as sc
-
-    def _commodity(name, value, visible):
-        stat_type = type(name, (), {})   # a tuning class whose __name__ is `name`
-        return types.SimpleNamespace(stat_type=stat_type, is_visible=visible,
-                                     get_value=lambda: value, max_value=100, min_value=-100)
-
-    class _SI:
-        def __init__(self):
-            self.commodity_tracker = [
-                _commodity("motive_Hunger", 0, True),
-                _commodity("motive_VampirePower", -50, True),
-                _commodity("commodity_HiddenBookkeeping", 0, False),
-            ]
-
-    needs = sc._get_needs(_SI())
-    assert "hunger" in needs
-    assert "vampire_power" in needs             # pack motive keeps its full canonical identity
-    assert "hidden_bookkeeping" not in needs     # non-visible bookkeeping stays out

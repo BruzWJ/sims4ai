@@ -7,6 +7,7 @@ export const GAME_EVENT = {
   game_time: { sim_day: 3, sim_hour: 9, abs_ticks: 42 },
   on_lot: true,
   game_speed: 1,
+  urgent: false,
   payload: {},
   sim_context: {
     sim_name: 'Bella',

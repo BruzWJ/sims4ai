@@ -6,7 +6,7 @@ import postgres from 'postgres'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 
 import {
-  claimIngress,
+  commitStageWork,
   prepareSchedules,
   reserveScheduledWork,
   scopeKey,
@@ -66,7 +66,7 @@ describeDb('durable pending turns (postgres)', () => {
       sessionId: null,
       clock: { simDay: 1, simHour: 8, absTicks: 100 },
       runIdentity: {
-        provider: 'openrouter', model: 'model-a', configDigest: 'digest-a', params: {},
+        provider: 'openrouter', model: 'model-a', configDigest: 'd'.repeat(64), params: {},
         codeVersion: null,
       },
     },
@@ -108,7 +108,6 @@ describeDb('durable pending turns (postgres)', () => {
       await db.execute(sql`
         DELETE FROM sim.pending WHERE request_id IN (${sql.join(ids, sql`, `)})`)
     }
-    await db.execute(sql`DELETE FROM sim.ingress_receipt WHERE user_id = ${`${prefix}-user`}`)
     await db.execute(sql`DELETE FROM sim.scheduled_work WHERE player_id = ${`${prefix}-player`}`)
     await db.execute(sql`
       DELETE FROM sim.decision_log
@@ -156,54 +155,32 @@ describeDb('durable pending turns (postgres)', () => {
     })])
   })
 
-  it('rolls back a new pending turn when a server dispatch UUID is repeated globally', async () => {
-    const dispatchId = '00000000-0000-4000-8000-000000000001'
-    const firstId = `${prefix}-${randomUUID()}`
-    const secondId = `${prefix}-${randomUUID()}`
-    requestIds.add(firstId)
-    requestIds.add(secondId)
-    const first = state(firstId, dispatchId)
-    const second = state(secondId, dispatchId)
-
-    expect(await parkTurn(db, first, [{
-      eventId: firstId,
-      source: 'act',
-      idempotencyKey: `turn:${firstId}`,
-      dispatchId,
-      usedLlm: true,
-    }])).toBe(true)
-    expect(await parkTurn(db, second, [{
-      eventId: secondId,
-      source: 'act',
-      idempotencyKey: `turn:${secondId}`,
-      dispatchId,
-      usedLlm: true,
-    }])).toBe(false)
-
-    const pending = await db.execute(sql`
-      SELECT request_id FROM sim.pending WHERE request_id IN (${firstId}, ${secondId}) ORDER BY request_id`
-    ) as { request_id: string }[]
-    expect(pending).toEqual([{ request_id: firstId }])
-  })
-
-  it('atomically parks a staged aspiration with its soul boundary and exact ingress replay', async () => {
+  it.each([false, true])('serializes aspiration settlement with rewind (rewound first: %s)', async (rewindBeforeResult) => {
     const playerId = `${prefix}-player`
     const simId = `soul-${randomUUID()}`
     const soulScope = [playerId, simId] as const
     const requestId = `${prefix}-${randomUUID()}`
     const dispatchId = randomUUID()
+    const period = 2_160_000
     requestIds.add(requestId)
     await registerSim(db, `${prefix}-user`, { playerId, simId })
-    await prepareSchedules(db, soulScope, 0, 100, 3)
-    const due = await reserveScheduledWork(db, soulScope, 2_160_000, {
-      memoryIntervalTicks: 2_160_000,
-      soulIntervalTicks: 2_160_000,
-      observedStage: 3,
-      claimOwner: requestId,
-      claimTtlSeconds: 60,
-      aspirationStage: 3,
-    })
-    expect(due.soul).not.toBeNull()
+    await prepareSchedules(db, soulScope, 0, 100, 2)
+    const reserve = (ticks: number, stage: number, owner: string) => reserveScheduledWork(
+      db, soulScope, ticks, {
+        memoryIntervalTicks: period, soulIntervalTicks: 10 * period, observedStage: stage,
+        claimOwner: owner, claimTtlSeconds: 60, aspirationStage: 3,
+      },
+    )
+    await reserve(0, 2, `${requestId}-seed`)
+    await prepareSchedules(db, soulScope, period, 200, 3)
+    const transition = await reserve(period, 3, requestId)
+    if (transition.stage === null) throw new Error('expected teen stage work')
+    const stage = transition.stage
+    expect(await commitStageWork(db, soulScope, stage, null)).toBe(true)
+    const due = await reserve(period, 3, requestId)
+    if (due.soul === null) throw new Error('expected teen soul work')
+    const { soul } = due
+    expect(soul.dependsOnWorkId).toBe(stage.workId)
 
     const current = agentStateSchema.parse({
       ...state(requestId, dispatchId),
@@ -214,51 +191,14 @@ describeDb('durable pending turns (postgres)', () => {
         args: { aspiration: 'creative' },
         label: 'Choose aspiration: Creative',
         decisionUid: 'decision-2',
+        workId: soul.workId,
       }],
       resumeAfterResult: false,
-      prompt: {
-        soul: 'I want to make beautiful things.',
-        memories: '',
-        recentJournal: '',
-        sinceAbsTicks: 0,
-        sinceDecisionId: 0,
-      },
     })
-    const ingressIdentity = {
-      kind: 'event' as const,
-      userId: `${prefix}-user`,
-      playerId,
-      simId,
-      requestId,
-      requestHash: 'a'.repeat(64),
-    }
-    const ingress = await claimIngress(db, ingressIdentity)
-    expect(ingress.kind).toBe('claimed')
-    if (ingress.kind !== 'claimed' || due.soul === null) return
-    const response = {
-      responseText: JSON.stringify({
-        request_id: requestId,
-        decision: 'noop',
-        provider: 'openrouter',
-        reply: '',
-        tool_calls: current.pendingToolCalls,
-      }),
-      status: 200,
-      provider: 'openrouter',
-    }
-    const decision = {
-      eventId: requestId,
-      dispatchId,
-      source: 'reflection_aspiration',
-      idempotencyKey: `schedule:${due.soul.workId}:${due.soul.phase}:${dispatchId}`,
-      trigger: 'reflect',
-      actionHash: 'creative',
-      actionLabel: 'Choose aspiration: Creative',
-      usedLlm: true,
-    }
+    const decision = { dispatchId }
     const soulWork = {
       scope: soulScope,
-      reservation: due.soul,
+      reservation: soul,
       soul: 'I want to make beautiful things.',
     }
 
@@ -267,48 +207,55 @@ describeDb('durable pending turns (postgres)', () => {
     await db.execute(sql`
       INSERT INTO sim.decision_log (scope, dispatch_id, source, ts)
       VALUES (${`collision:${prefix}`}, ${dispatchId}, 'collision', 1)`)
-    expect(await parkTurn(
-      db, current, [decision], { claim: ingress.claim, response }, soulWork,
-    )).toBe(false)
+    expect(await parkTurn(db, current, [decision], undefined, soulWork)).toBe(false)
 
-    const rolledBackConfig = await db.execute(sql`
-      SELECT soul, soul_reflection_period FROM sim.config
-      WHERE player_id = ${playerId} AND sim_id = ${simId}`)
-    const rolledBackSchedule = await db.execute(sql`
-      SELECT state, claim_token FROM sim.scheduled_work WHERE work_id = ${due.soul.workId}`)
-    const rolledBackPending = await db.execute(sql`
-      SELECT request_id FROM sim.pending WHERE request_id = ${requestId}`)
-    expect(rolledBackConfig[0]).toMatchObject({ soul: null, soul_reflection_period: 0 })
-    expect(rolledBackSchedule[0]).toMatchObject({
-      state: 'pending', claim_token: due.soul.claimToken,
+    const rolledBack = await db.execute(sql`
+      SELECT config.soul, work.state, work.claim_token,
+        EXISTS (SELECT 1 FROM sim.pending WHERE request_id = ${requestId}) AS has_pending
+      FROM sim.config AS config
+      JOIN sim.scheduled_work AS work ON work.work_id = ${soul.workId}
+      WHERE config.player_id = ${playerId} AND config.sim_id = ${simId}`)
+    expect(rolledBack[0]).toMatchObject({
+      soul: null, state: 'pending', claim_token: soul.claimToken, has_pending: false,
     })
-    expect(rolledBackPending).toEqual([])
-    await expect(claimIngress(db, ingressIdentity)).resolves.toMatchObject({ kind: 'busy' })
-
     await db.execute(sql`
       DELETE FROM sim.decision_log WHERE scope = ${`collision:${prefix}`}`)
-    expect(await parkTurn(
-      db, current, [decision], { claim: ingress.claim, response }, soulWork,
-    )).toBe(true)
+    expect(await parkTurn(db, current, [decision], undefined, soulWork)).toBe(true)
 
-    const committedConfig = await db.execute(sql`
-      SELECT soul, soul_reflection_period, soul_reflection_at_ticks FROM sim.config
-      WHERE player_id = ${playerId} AND sim_id = ${simId}`)
-    const committedSchedule = await db.execute(sql`
-      SELECT state FROM sim.scheduled_work WHERE work_id = ${due.soul.workId}`)
-    const committedPending = await db.execute(sql`
-      SELECT state_json FROM sim.pending WHERE request_id = ${requestId}`) as {
-      state_json: string
+    const committed = await db.execute(sql`
+      SELECT config.soul, work.state, work.aspiration_applied, pending.state_json
+      FROM sim.config AS config
+      JOIN sim.scheduled_work AS work ON work.work_id = ${soul.workId}
+      JOIN sim.pending AS pending ON pending.request_id = ${requestId}
+      WHERE config.player_id = ${playerId} AND config.sim_id = ${simId}`) as {
+      soul: string; state: string; state_json: string
     }[]
-    expect(committedConfig[0]).toMatchObject({
-      soul: 'I want to make beautiful things.',
-      soul_reflection_period: 1,
-      soul_reflection_at_ticks: String(2_160_000),
+    expect(committed[0]).toMatchObject({
+      soul: 'I want to make beautiful things.', state: 'completed', aspiration_applied: false,
     })
-    expect(committedSchedule[0]).toMatchObject({ state: 'completed' })
-    expect(JSON.parse(committedPending[0]!.state_json).pendingToolCalls[0].id).toBe(dispatchId)
-    await expect(claimIngress(db, ingressIdentity)).resolves.toEqual({
-      kind: 'replay', response,
+    expect(JSON.parse(committed[0]!.state_json).pendingToolCalls[0]).toMatchObject({
+      id: dispatchId, workId: soul.workId,
+    })
+    const rewind = async () => {
+      await prepareSchedules(db, soulScope, 4 * period, 300, 3)
+      await prepareSchedules(db, soulScope, 3 * period, 400, 2)
+    }
+    if (rewindBeforeResult) await rewind()
+    const result = { [dispatchId]: { status: 'acted', aspiration: 'creative' } }
+    const claimed = await claimParkedTurn(db, requestId, current.userId, result)
+    expect(claimed.kind).toBe('claimed')
+    if (claimed.kind === 'claimed') {
+      expect(await settleParkedTurn(
+        db, claimed.claim, null, outcomeFor(claimed.claim), null, soul.workId,
+      )).toBe(true)
+    }
+    if (!rewindBeforeResult) await rewind()
+    const marked = await db.execute(sql`
+      SELECT state, aspiration_applied FROM sim.scheduled_work
+      WHERE work_id = ${soul.workId}`)
+    expect(marked[0]).toMatchObject({
+      state: 'canceled',
+      aspiration_applied: !rewindBeforeResult,
     })
   })
 
@@ -387,6 +334,7 @@ describeDb('durable pending turns (postgres)', () => {
         causedBy: '00000000-0000-4000-8000-000000000001',
         absTicks: 100,
       },
+      null,
     )).toBe(false)
 
     const pending = await db.execute(sql`
@@ -436,7 +384,7 @@ describeDb('durable pending turns (postgres)', () => {
       usedLlm: true,
       causedBy: '00000000-0000-4000-8000-000000000001',
       absTicks: 100,
-    })).toBe(true)
+    }, null)).toBe(true)
 
     const replay = await claimParkedTurn(db, current.requestId, current.userId, {
       '00000000-0000-4000-8000-000000000001': {
@@ -466,7 +414,7 @@ describeDb('durable pending turns (postgres)', () => {
       usedLlm: true,
       causedBy: '00000000-0000-4000-8000-000000000002',
       absTicks: 100,
-    })).toBe(true)
+    }, null)).toBe(true)
     await expect(claimParkedTurn(
       db, current.requestId, current.userId,
       actedResult('00000000-0000-4000-8000-000000000002'),

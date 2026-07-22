@@ -123,13 +123,17 @@ def test_world_clock_uses_explicit_nulls_when_the_clock_is_unavailable(
         fake_sims4, monkeypatch):
     import ai_sim_mod.sim_context as sc
     importlib.reload(sc)
-    monkeypatch.setattr(sc, "services", None)
+    monkeypatch.setattr(sc, "services", types.SimpleNamespace(
+        game_clock_service=lambda: None,
+        client_manager=lambda: types.SimpleNamespace(get_first_client=lambda: None),
+    ))
 
     assert sc._get_world_state() == {
         "day": None,
         "sim_time": None,
         "abs_ticks": None,
         "game_speed": 1,
+        "build_mode": False,
     }
 
 
@@ -192,7 +196,9 @@ def test_roster_fails_closed_for_a_non_native_sim_id(fake_sims4, monkeypatch):
 def test_roster_failure_is_distinct_from_a_successfully_empty_household(fake_sims4, monkeypatch):
     import ai_sim_mod.sim_context as sc
     importlib.reload(sc)
-    monkeypatch.setattr(sc, "services", None)
+    monkeypatch.setattr(sc, "services", types.SimpleNamespace(
+        active_household=lambda: (_ for _ in ()).throw(RuntimeError("zone unavailable")),
+    ))
 
     assert sc.household_roster() is None
     assert sc.contract_healthy("household_roster") is False
@@ -245,12 +251,10 @@ def test_household_identity_is_read_for_grouping(fake_sims4, monkeypatch):
     assert sc.household_identity() == ("42", "Goth")
 
 
-def test_household_identity_degrades_to_none_rather_than_raising(fake_sims4, monkeypatch):
-    # An older game build, or a household the game will not name, must leave the Sims ungrouped
-    # rather than take the whole roster sync down with it.
+def test_household_identity_is_empty_without_an_active_household(fake_sims4, monkeypatch):
     import ai_sim_mod.sim_context as sc
     importlib.reload(sc)
-    monkeypatch.setattr(sc, "services", None)
+    monkeypatch.setattr(sc, "services", types.SimpleNamespace(active_household=lambda: None))
 
     assert sc.household_identity() == (None, None)
 

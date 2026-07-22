@@ -61,7 +61,6 @@ export interface SimConfig {
   soulReflectionAtTicks: number | null
   memoryStage: number | null
   stageStartTicks: number | null
-  aspirationSet: boolean
   params: Record<string, unknown>
 }
 
@@ -78,7 +77,7 @@ const COLUMNS = sql`user_id, player_id, sim_id, sim_name, household_id, househol
                     memory_flush_interval_days, soul_reflection_interval_days,
                     memory_flush_period, soul_reflection_period,
                     memory_window_start_ticks, memory_cursor_id, soul_reflection_at_ticks,
-                    memory_stage, stage_start_ticks, aspiration_set`
+                    memory_stage, stage_start_ticks`
 
 /**
  * Resolve this household-roster member's config, creating an `unconfigured` row on first sight.
@@ -139,7 +138,7 @@ export type SimConfigChanges = Partial<Omit<
   SimConfig,
   | 'userId' | 'playerId' | 'simId' | 'status' | 'memoryFlushPeriod'
   | 'soulReflectionPeriod' | 'memoryWindowStartTicks' | 'memoryCursorId'
-  | 'soulReflectionAtTicks' | 'memoryStage' | 'stageStartTicks' | 'aspirationSet' | 'soul'
+  | 'soulReflectionAtTicks' | 'memoryStage' | 'stageStartTicks' | 'soul'
 >>
 
 /**
@@ -278,7 +277,6 @@ interface ConfigRow {
   soul_reflection_at_ticks: number | null
   memory_stage: number | null
   stage_start_ticks: number | null
-  aspiration_set: boolean
 }
 
 /** `db.execute` is typed as anonymous records; the column list is fixed by `COLUMNS` above. */
@@ -334,7 +332,6 @@ function toConfig(row: ConfigRow): SimConfig {
       : Number(row.soul_reflection_at_ticks),
     memoryStage: row.memory_stage == null ? null : Number(row.memory_stage),
     stageStartTicks: row.stage_start_ticks == null ? null : Number(row.stage_start_ticks),
-    aspirationSet: row.aspiration_set === true,
     soul: (row.soul as string | null) ?? null,
     params: row.params,
   }

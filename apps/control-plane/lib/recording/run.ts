@@ -17,5 +17,6 @@ export function configDigest(meta: RunMeta): string {
     codeVersion: meta.codeVersion ?? '',
     provider: meta.provider ?? '',
   })
-  return createHash('sha256').update(canonical ?? '', 'utf8').digest('hex').slice(0, 16)
+  if (canonical === null) throw new TypeError('run configuration is not serializable')
+  return createHash('sha256').update(canonical, 'utf8').digest('hex')
 }

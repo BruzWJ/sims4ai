@@ -360,6 +360,19 @@ def _mark_incomplete(scan_state, reason="scan_incomplete"):
             scan_state["reasons"].append(reason)
 
 
+def _expanded_aop_pairs(aop, context, scan_state=None):
+    """Retain one top-level AOP and enumerate its native pie-menu leaf AOPs."""
+    try:
+        yield aop.affordance, aop.target, aop
+        potentials = aop.affordance.potential_pie_menu_sub_interactions_gen(
+            aop.target, context, None, **aop.interaction_parameters
+        ) or ()
+        for leaf, _score in potentials:
+            yield leaf.affordance, leaf.target, leaf
+    except Exception:
+        _mark_incomplete(scan_state, "pie_menu_sub_interactions_failed")
+
+
 def _iter_interaction_pairs(obj, context, scan_state=None):
     """(affordance, target, AOP) from ``potential_interactions``, the engine's full pie menu.
 
@@ -372,9 +385,7 @@ def _iter_interaction_pairs(obj, context, scan_state=None):
     if gen is not None:
         try:
             for aop in gen(context):
-                aff = getattr(aop, "affordance", None)
-                if aff is not None:
-                    yield aff, getattr(aop, "target", None), aop
+                yield from _expanded_aop_pairs(aop, context, scan_state)
             return
         except Exception:
             _mark_incomplete(scan_state, "potential_interactions_failed")
@@ -393,9 +404,7 @@ def _phone_pairs(sim, context, scan_state=None):
         return
     try:
         for aop in gen(context):
-            aff = getattr(aop, "affordance", None)
-            if aff is not None:
-                yield aff, getattr(aop, "target", None), aop
+            yield from _expanded_aop_pairs(aop, context, scan_state)
     except Exception:
         _mark_incomplete(scan_state, "phone_menu_failed")
 

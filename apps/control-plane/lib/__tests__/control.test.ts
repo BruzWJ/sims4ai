@@ -41,7 +41,6 @@ const cfg = (o: Partial<SimConfig>): SimConfig => ({
   soulReflectionAtTicks: null,
   memoryStage: null,
   stageStartTicks: null,
-  aspirationSet: false,
   ...o,
 })
 
@@ -146,12 +145,5 @@ describeDb('tenant-scoped control plane (postgres)', () => {
       model: 'model-a',
       status: 'paused',
     })
-  })
-
-  it('reads the aspiration latch through the same tenant scope', async () => {
-    const { markAspirationSet } = await import('../../../../packages/db/ledger')
-    await register('aspiration')
-    await markAspirationSet(db, [playerId, 'aspiration'])
-    expect((await getSim(db, owner, scope('aspiration')))?.aspirationSet).toBe(true)
   })
 })

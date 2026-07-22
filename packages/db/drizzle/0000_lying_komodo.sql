@@ -73,6 +73,7 @@ CREATE TABLE "research"."game_event" (
 	"dedupe_key" text,
 	"on_lot" boolean DEFAULT true NOT NULL,
 	"game_speed" integer DEFAULT 0 NOT NULL,
+	"urgent" boolean NOT NULL,
 	"sim_day" integer,
 	"sim_hour" integer,
 	"abs_ticks" bigint,
@@ -228,7 +229,8 @@ CREATE TABLE "sim"."provider_attempt" (
 	"updated_at" double precision NOT NULL,
 	CONSTRAINT "provider_attempt_retry_check" CHECK ("sim"."provider_attempt"."retry_ordinal" >= 1),
 	CONSTRAINT "provider_attempt_digest_check" CHECK (
-    length("sim"."provider_attempt"."provider_config_digest") = 64 AND length("sim"."provider_attempt"."run_config_digest") = 64),
+    "sim"."provider_attempt"."provider_config_digest" ~ '^[0-9a-f]{64}$'
+    AND "sim"."provider_attempt"."run_config_digest" ~ '^[0-9a-f]{64}$'),
 	CONSTRAINT "provider_attempt_outcome_check" CHECK (
     ("sim"."provider_attempt"."outcome" = 'pending' AND "sim"."provider_attempt"."error" IS NULL AND "sim"."provider_attempt"."completed_at" IS NULL)
     OR ("sim"."provider_attempt"."outcome" = 'ok' AND "sim"."provider_attempt"."error" IS NULL AND "sim"."provider_attempt"."completed_at" IS NOT NULL)
@@ -253,12 +255,14 @@ CREATE TABLE "research"."run" (
 	"model" text NOT NULL,
 	"params" jsonb DEFAULT '{}'::jsonb NOT NULL,
 	"code_version" text,
-	"config_digest" text DEFAULT '' NOT NULL,
+	"config_digest" text NOT NULL,
 	"started_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"ended_at" timestamp with time zone,
 	"status" text DEFAULT 'running' NOT NULL,
 	"valid" boolean DEFAULT true NOT NULL,
-	"invalid_reason" text
+	"invalid_reason" text,
+	CONSTRAINT "run_config_digest_check" CHECK (
+    "research"."run"."config_digest" ~ '^[0-9a-f]{64}$')
 );
 --> statement-breakpoint
 CREATE TABLE "research"."runtime_health" (
@@ -304,13 +308,18 @@ CREATE TABLE "sim"."scheduled_work" (
 	"final_period_start_decision_id" bigint,
 	"final_period_end_decision_id" bigint,
 	"depends_on_work_id" uuid,
+	"aspiration_applied" boolean DEFAULT false NOT NULL,
 	"claim_token" uuid,
 	"claim_owner" text,
 	"claim_expires_at" double precision,
 	"attempt_count" integer DEFAULT 0 NOT NULL,
 	"last_attempt_at" double precision,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
-	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
+	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "scheduled_work_aspiration_applied_shape_check" CHECK (
+    NOT "sim"."scheduled_work"."aspiration_applied"
+    OR ("sim"."scheduled_work"."lane" = 'soul' AND "sim"."scheduled_work"."kind" = 'soul_reflection'
+        AND "sim"."scheduled_work"."depends_on_work_id" IS NOT NULL))
 );
 --> statement-breakpoint
 CREATE TABLE "research"."session" (
@@ -347,7 +356,6 @@ CREATE TABLE "sim"."config" (
 	"schedule_captured_at" double precision,
 	"memory_stage" integer,
 	"stage_start_ticks" bigint,
-	"aspiration_set" boolean DEFAULT false NOT NULL,
 	"first_seen" timestamp with time zone DEFAULT now() NOT NULL,
 	"last_seen" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,

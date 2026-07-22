@@ -256,6 +256,7 @@ export interface EventRecord extends Fact {
   dedupeKey: string | null
   onLot: boolean
   gameSpeed: number
+  urgent: boolean
   payload: Record<string, unknown>
   /**
    * The action space the game offered, verbatim and content-addressed (D7). The single most

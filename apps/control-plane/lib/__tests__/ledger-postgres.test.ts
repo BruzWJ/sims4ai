@@ -12,6 +12,7 @@ import {
   tryBeginLlmAttempt,
   type Scope,
 } from '../../../../packages/db/index'
+import { configDigest } from '../recording/run'
 import { testDbUrl } from './test-db'
 
 const url = testDbUrl()
@@ -25,7 +26,9 @@ describeDb('operational model-call counter (postgres)', () => {
     provider: 'openrouter',
     model: 'model-a',
     providerConfigDigest: 'a'.repeat(64),
-    runConfigDigest: 'b'.repeat(64),
+    runConfigDigest: configDigest({
+      provider: 'openrouter', model: 'model-a', params: {}, codeVersion: null,
+    }),
     retryOrdinal,
     ...overrides,
   })
@@ -62,6 +65,10 @@ describeDb('operational model-call counter (postgres)', () => {
   })
 
   it('records pending synchronously and fences stale physical completions', async () => {
+    for (const field of ['providerConfigDigest', 'runConfigDigest'] as const) {
+      await expect(tryBeginLlmAttempt(db, scope, 3, attempt(1, { [field]: 'z'.repeat(64) })))
+        .rejects.toThrow()
+    }
     const first = await tryBeginLlmAttempt(db, scope, 3, attempt(1))
     const second = await tryBeginLlmAttempt(db, scope, 3, attempt(2, {
       model: 'model-b',

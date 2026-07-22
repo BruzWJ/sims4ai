@@ -183,8 +183,8 @@ def test_build_event_uses_the_captured_snapshot_object():
         "available_actions_health": {"status": "partial", "reasons": ["nearby_action_cap"]},
     }
     ev = eh._build_event(
-        "need_critical", {"need": "Energy"}, scope, ctx, snapshot,
-        _healthy_mod_health(1),
+        "need_critical", {"need": "Energy", "urgent": False}, scope, ctx, snapshot,
+        _healthy_mod_health(1), urgent=True,
     )
 
     assert ev["type"] == "need_critical"
@@ -192,13 +192,12 @@ def test_build_event_uses_the_captured_snapshot_object():
     assert ev["scope"] == scope
     assert ev["on_lot"] is False
     assert ev["game_speed"] == 2
-    assert ev["payload"] == {"need": "Energy"}
+    assert ev["urgent"] is True
+    assert ev["payload"] == {"need": "Energy", "urgent": False}
     assert ev["available_actions"] == [{"id": "eat", "label": "Eat"}]
     assert ev["available_actions_health"] == {
         "status": "partial", "reasons": ["nearby_action_cap"],
     }
-
-
 def test_build_event_rejects_an_incomplete_snapshot_instead_of_rewriting_it():
     with pytest.raises(KeyError):
         eh._build_event(
@@ -450,11 +449,15 @@ def test_world_interaction_is_visible_to_every_nearby_driven_sim(monkeypatch):
     world_actor = _WorldSim("Neighbor")
     driven = [_Info("1", _WorldSim("One")), _Info("2", _WorldSim("Two"))]
     eh.configure(driven_sims=lambda: driven)
-    monkeypatch.setattr(eh, "_describe", lambda *_a: _descriptor())
+    monkeypatch.setattr(eh, "_describe", lambda *_a: {
+        **_descriptor(), "label": "Fire Emergency Death Starvation", "category": "Emergency",
+    })
     emitted = []
     monkeypatch.setattr(eh, "emit", lambda etype, **kw: emitted.append((etype, kw)) or True)
 
-    eh._notice_interaction(_Interaction(world_actor, autonomous=True))
+    interaction = _Interaction(world_actor, autonomous=True)
+    interaction.target = driven[0].get_sim_instance()
+    eh._notice_interaction(interaction)
 
     assert {call[1]["sim_info"].sim_id for call in emitted} == {1, 2}
     assert all(call[1]["payload"]["autonomous"] is True for call in emitted)
@@ -463,6 +466,7 @@ def test_world_interaction_is_visible_to_every_nearby_driven_sim(monkeypatch):
         "name": "Neighbor Sim",
     } for call in emitted)
     assert all("who" not in call[1]["payload"] for call in emitted)
+    assert {call[1]["sim_info"].sim_id: call[1]["urgent"] for call in emitted} == {1: True, 2: False}
 
 
 def test_world_hook_observes_only_after_original_succeeds(monkeypatch):
@@ -539,7 +543,7 @@ def test_emit_queue_idle_tags_each_dispatch_for_causal_dedupe(monkeypatch):
         "queue_idle",
         {"caused_by": "00000000-0000-4000-8000-000000000011", "caused_by_label": "Take Shower"},
         info,
-        True,
+        False,
         "queue_idle:00000000-0000-4000-8000-000000000011",
     )
 
@@ -689,11 +693,15 @@ def test_driven_sim_perceives_its_own_engine_autonomy(monkeypatch):
     emitted = []
     monkeypatch.setattr(eh, "emit", lambda etype, **kw: emitted.append((etype, kw)) or True)
 
-    eh._notice_interaction(_Interaction(actor, autonomous=True))
+    interaction = _Interaction(actor, autonomous=True)
+    interaction.target = actor
+    eh._notice_interaction(interaction)
 
     assert len(emitted) == 1
     assert emitted[0][1]["sim_info"] is actor_info
     assert emitted[0][1]["payload"]["autonomous"] is True
+    assert emitted[0][1]["payload"]["to_me"] is False
+    assert emitted[0][1]["urgent"] is False
     assert emitted[0][1]["payload"]["actor"] == {
         "sim_id": "999",
         "name": "Actor Sim",

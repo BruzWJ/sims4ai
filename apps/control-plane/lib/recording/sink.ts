@@ -399,6 +399,7 @@ function eventRow(
     dedupeKey: r.dedupeKey,
     onLot: r.onLot,
     gameSpeed: r.gameSpeed,
+    urgent: r.urgent,
     ...clockColumns(r.clock),
     payload: jsonSafe(r.payload), // B4
     actions: r.actions?.digest ?? null,

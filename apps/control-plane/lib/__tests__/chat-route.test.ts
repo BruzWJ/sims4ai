@@ -91,6 +91,7 @@ describe('POST /v1/chat', () => {
       ts: 1726543210.25,
       on_lot: false,
       game_speed: 3,
+      urgent: false,
       game_time: { sim_day: 3, sim_hour: 19, abs_ticks: 123456 },
       payload: { message: 'call your friend' },
       sim_context: context,
@@ -156,6 +157,7 @@ describe('POST /v1/chat', () => {
     expect(mocks.decideEvent.mock.calls[0]?.[0]).toMatchObject({
       game_time: { sim_day: null, sim_hour: null, abs_ticks: null },
       game_speed: 1,
+      urgent: false,
       sim_context: context,
     })
   })

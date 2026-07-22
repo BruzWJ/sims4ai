@@ -45,6 +45,7 @@ import {
   type ProviderAttemptOutcome,
   type ProviderConfig,
 } from './llm'
+import { TEEN_ORDINAL } from './life-stage'
 import { buildGeneration, type ModelActionStatus } from './prompts'
 import { formatRecentLife, loadRecentLife, type LifeEntry } from './recent-life'
 import {
@@ -81,6 +82,7 @@ const parkedToolCallSchema = z.discriminatedUnion('name', [
     args: z.object({ aspiration: z.string().min(1) }).strict(),
     label: z.string(),
     decisionUid: z.string(),
+    workId: z.string().uuid(),
   }).strict(),
 ])
 const resultWorldClockSchema = z.object({
@@ -229,7 +231,7 @@ export const agentStateSchema = z.object({
     runIdentity: z.object({
       provider: z.string().nullable(),
       model: z.string(),
-      configDigest: z.string(),
+      configDigest: z.string().regex(/^[0-9a-f]{64}$/),
       params: z.record(z.string(), z.unknown()),
       codeVersion: z.string().nullable(),
     }).strict(),
@@ -471,6 +473,7 @@ export async function settleParkedTurn(
   nextState: AgentState | null,
   outcome: ResumeOutcome,
   decision: OperationalDecision | null,
+  aspirationWorkId: string | null,
 ): Promise<boolean> {
   const parsedOutcome = resumeOutcomeSchema.parse(outcome)
   const receipt = parsedOutcome.settlementReceipt
@@ -496,8 +499,12 @@ export async function settleParkedTurn(
     ...decision,
     idempotencyKey: `resume:${claim.requestId}:${claim.resultKey}`,
   }
+  const scope = [claim.state.scope.playerId, claim.state.scope.simId] as const
   const rows = await db.execute(sql`
-    WITH settled AS (
+    WITH schedule_locked AS (
+      SELECT pg_advisory_xact_lock(hashtextextended(${`schedule:${scopeKey(scope)}`}, 0))
+      WHERE ${aspirationWorkId}::uuid IS NOT NULL
+    ), settled AS (
       UPDATE sim.pending SET
         state_json = ${nextJson},
         receipts_json = (
@@ -515,6 +522,7 @@ export async function settleParkedTurn(
         AND sim_id = ${claim.state.scope.simId}
         AND version = ${claim.version}
         AND claim_token = ${claim.token}::uuid
+        AND (${aspirationWorkId}::uuid IS NULL OR EXISTS (SELECT 1 FROM schedule_locked))
       RETURNING 1
     ), journaled AS (
       INSERT INTO sim.decision_log
@@ -531,9 +539,21 @@ export async function settleParkedTurn(
       FROM settled WHERE ${journal !== null}
       ON CONFLICT (scope, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
       RETURNING 1
+    ), aspiration_marked AS (
+      UPDATE sim.scheduled_work AS soul SET aspiration_applied = true, updated_at = now()
+      FROM sim.scheduled_work AS stage
+      WHERE ${aspirationWorkId}::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM settled)
+        AND soul.work_id = ${aspirationWorkId}::uuid
+        AND soul.player_id = ${claim.state.scope.playerId}
+        AND soul.sim_id = ${claim.state.scope.simId}
+        AND soul.lane = 'soul' AND soul.kind = 'soul_reflection' AND soul.state = 'completed'
+        AND stage.work_id = soul.depends_on_work_id
+        AND stage.player_id = soul.player_id AND stage.sim_id = soul.sim_id
+        AND stage.lane = 'stage' AND stage.kind = 'stage_transition'
+        AND stage.state = 'completed' AND stage.to_stage = ${TEEN_ORDINAL}
+      RETURNING 1
     )
-    SELECT 1 FROM settled
-    LEFT JOIN (SELECT count(*) AS n FROM journaled) AS journal_count ON true`)
+    SELECT 1 FROM settled`)
   return rows.length > 0
 }
 
@@ -579,6 +599,7 @@ export interface ResumePorts {
     nextState: AgentState | null,
     outcome: ResumeOutcome,
     decision: OperationalDecision | null,
+    aspirationWorkId: string | null,
   ): Promise<boolean>
   releaseParkedClaim(claim: PendingClaim): Promise<void>
   parkedReceipt(claim: PendingClaim): Promise<ResumeOutcome | null>
@@ -607,7 +628,6 @@ export interface ResumePorts {
   recentActionIds(scope: Scope): Promise<string[]>
   consecutiveSameAction(scope: Scope, actionId: string): Promise<number>
   recordDecisionOutcome(scope: Scope, dispatchId: string, status: CurrentToolStatus): Promise<void>
-  markAspirationSet(scope: Scope): Promise<void>
   renewLease(scope: Scope, requestId: string, ttlSeconds: number): Promise<boolean>
   releaseLease(scope: Scope, requestId: string): Promise<void>
   generate: typeof generate
@@ -616,8 +636,8 @@ export interface ResumePorts {
 export function defaultResumePorts(db: Db, tenant: Tenant): ResumePorts {
   return {
     claimParked: (requestId, userId, results) => claimParkedTurn(db, requestId, userId, results),
-    settleParked: (claim, nextState, outcome, decision) =>
-      settleParkedTurn(db, claim, nextState, outcome, decision),
+    settleParked: (claim, nextState, outcome, decision, aspirationWorkId) =>
+      settleParkedTurn(db, claim, nextState, outcome, decision, aspirationWorkId),
     releaseParkedClaim: (claim) => releaseParkedClaim(db, claim),
     parkedReceipt: (claim) => parkedReceipt(db, claim),
     async providerCredential(key) {
@@ -660,10 +680,6 @@ export function defaultResumePorts(db: Db, tenant: Tenant): ResumePorts {
     async recordDecisionOutcome(scope, dispatchId, status) {
       const { recordDecisionOutcome } = await import('../../../packages/db/index')
       return recordDecisionOutcome(db, scope, dispatchId, status)
-    },
-    async markAspirationSet(scope) {
-      const { markAspirationSet } = await import('../../../packages/db/index')
-      return markAspirationSet(db, scope)
     },
     renewLease: (scope, requestId, ttl) => renewLease(db, scope, requestId, ttl),
     releaseLease: (scope, requestId) => releaseLease(db, scope, requestId),
@@ -710,6 +726,11 @@ export async function resumeTurn(
   const { claim, results: validatedResults } = claimed
   const state = claim.state
   const scope: Scope = [state.scope.playerId, state.scope.simId]
+  const aspirationCall = state.pendingToolCalls.find((call) => call.name === 'set_aspiration')
+  const aspirationWorkId = aspirationCall !== undefined
+    && validatedResults[aspirationCall.id]!.status === 'acted'
+    ? aspirationCall.workId
+    : null
   const buffered = new BufferedRecorder(deps.recorder)
   const clock = resumedClock(state, validatedResults)
   recordResults(state, validatedResults, clock, buffered)
@@ -739,7 +760,7 @@ export async function resumeTurn(
   let settlementError: unknown = null
   try {
     settled = await deps.ports.settleParked(
-      claim, execution.nextState, outcome, execution.decision,
+      claim, execution.nextState, outcome, execution.decision, aspirationWorkId,
     )
   } catch (error) {
     settlementError = error
@@ -772,9 +793,6 @@ async function runResume(
   for (const call of state.pendingToolCalls) {
     const status = results[call.id]!.status
     await deps.ports.recordDecisionOutcome(scope, call.id, status)
-    if (call.name === 'set_aspiration' && status === 'acted') {
-      await deps.ports.markAspirationSet(scope)
-    }
   }
 
   if (await deps.ports.simStatus(scope) !== 'enabled') {
@@ -1140,6 +1158,7 @@ function resumeTrace(
     },
     on_lot: fresh.context.on_lot,
     game_speed: fresh.context.world.game_speed,
+    urgent: false,
     payload: {},
     sim_context: fresh.context,
     available_actions: fresh.actions,

@@ -136,6 +136,7 @@ export async function POST(req: Request): Promise<Response> {
     },
     on_lot: simContext.on_lot,
     game_speed: world.game_speed,
+    urgent: false,
     payload: { message },
     sim_context: simContext,
     available_actions: body.available_actions,

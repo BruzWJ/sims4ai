@@ -74,6 +74,7 @@ export interface TraceBody {
   game_time: TraceGameTime
   on_lot: boolean
   game_speed: number
+  urgent: boolean
   payload: Record<string, unknown>
   sim_context: TraceSimContext
   available_actions: readonly AvailableAction[]
@@ -203,6 +204,7 @@ export class DecisionTrace {
           dedupeKey: this.beginDedupeKey ?? this.body.dedupe_key ?? null,
           onLot: this.body.on_lot,
           gameSpeed: this.body.game_speed,
+          urgent: this.body.urgent,
           payload: this.body.payload,
           // D7: the action space verbatim. Without it a recorded decision cannot be re-posed to
           // another model, because the set of things the Sim could even do is gone.

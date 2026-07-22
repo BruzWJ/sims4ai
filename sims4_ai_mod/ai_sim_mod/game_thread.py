@@ -158,8 +158,11 @@ def sim_thread_ident():
 def run_on_sim_thread_sync(job, timeout=8.0, generation=None):
     """Run `job` on the sim thread and block the CALLING (background) thread for its result.
 
-    Returns (ok, result_or_error). `ok` is False on timeout or if the job raised.
-    Lets an HTTP worker push an affordance safely and still return a result upstream.
+    `timeout` is the queue-start deadline. If the job is still queued then, it is atomically
+    cancelled and can never run. Once the Sim thread starts it, this waits for the real outcome so
+    a completed game mutation can never be reported as a timeout while its job continues.
+
+    Returns (ok, result_or_error). `ok` is False on a queue-start timeout or if the job raised.
     """
     # Re-entrant: if the CALLER is already the sim thread (e.g. a cheat command like ai.chat runs
     # on it), run inline. Enqueuing + waiting would deadlock — the drain that runs the job also
@@ -173,24 +176,31 @@ def run_on_sim_thread_sync(job, timeout=8.0, generation=None):
         except Exception as e:
             return (False, e)
 
-    done = threading.Event()
-    box = {"active": True}
+    condition = threading.Condition()
+    box = {"phase": "queued"}
 
     def _wrapped():
-        if not box["active"]:
-            return
+        with condition:
+            if box["phase"] != "queued":
+                return
+            box["phase"] = "running"
+            condition.notify_all()
         try:
             box["result"] = job()
         except Exception as e:
             box["error"] = e
         finally:
-            done.set()
+            with condition:
+                box["phase"] = "done"
+                condition.notify_all()
 
     if not submit(_wrapped, generation=generation):
         return (False, "game-thread generation is not active")
-    if not done.wait(timeout):
-        box["active"] = False
-        return (False, "timeout waiting for sim thread")
-    if "error" in box:
-        return (False, box["error"])
-    return (True, box.get("result"))
+    with condition:
+        if not condition.wait_for(lambda: box["phase"] != "queued", timeout=timeout):
+            box["phase"] = "cancelled"
+            return (False, "timeout waiting for sim thread to start")
+        condition.wait_for(lambda: box["phase"] == "done")
+        if "error" in box:
+            return (False, box["error"])
+        return (True, box.get("result"))

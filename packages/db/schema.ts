@@ -151,7 +151,8 @@ export const providerAttempt = sim.table('provider_attempt', {
   attemptUq: uniqueIndex('provider_attempt_attempt_uq').on(t.attemptId),
   retryCheck: check('provider_attempt_retry_check', sql`${t.retryOrdinal} >= 1`),
   digestCheck: check('provider_attempt_digest_check', sql`
-    length(${t.providerConfigDigest}) = 64 AND length(${t.runConfigDigest}) = 64`),
+    ${t.providerConfigDigest} ~ '^[0-9a-f]{64}$'
+    AND ${t.runConfigDigest} ~ '^[0-9a-f]{64}$'`),
   outcomeCheck: check('provider_attempt_outcome_check', sql`
     (${t.outcome} = 'pending' AND ${t.error} IS NULL AND ${t.completedAt} IS NULL)
     OR (${t.outcome} = 'ok' AND ${t.error} IS NULL AND ${t.completedAt} IS NOT NULL)
@@ -316,8 +317,6 @@ export const simConfig = sim.table('config', {
    * (that is player-configurable and gives the SCHEDULED length, not the length actually lived).
    */
   stageStartTicks: bigint('stage_start_ticks', { mode: 'number' }),
-  /** True once the agent committed to a life aspiration (set-once at child→teen). */
-  aspirationSet: boolean('aspiration_set').notNull().default(false),
   firstSeen: timestamp('first_seen', { withTimezone: true }).notNull().defaultNow(),
   lastSeen: timestamp('last_seen', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -372,6 +371,8 @@ export const scheduledWork = sim.table('scheduled_work', {
   finalPeriodStartDecisionId: bigint('final_period_start_decision_id', { mode: 'number' }),
   finalPeriodEndDecisionId: bigint('final_period_end_decision_id', { mode: 'number' }),
   dependsOnWorkId: uuid('depends_on_work_id'),
+  /** True only when this exact teen reflection's game write was reported as acted. */
+  aspirationApplied: boolean('aspiration_applied').notNull().default(false),
   claimToken: uuid('claim_token'),
   claimOwner: text('claim_owner'),
   claimExpiresAt: doublePrecision('claim_expires_at'),
@@ -385,6 +386,10 @@ export const scheduledWork = sim.table('scheduled_work', {
     .where(sql`${t.state} = 'pending'`),
   claimExpiryIdx: index('scheduled_work_claim_expiry_idx')
     .on(t.state, t.claimExpiresAt),
+  aspirationAppliedShapeCheck: check('scheduled_work_aspiration_applied_shape_check', sql`
+    NOT ${t.aspirationApplied}
+    OR (${t.lane} = 'soul' AND ${t.kind} = 'soul_reflection'
+        AND ${t.dependsOnWorkId} IS NOT NULL)`),
 }))
 
 /**
@@ -458,13 +463,15 @@ export const run = research.table('run', {
   model: text('model').notNull(),
   params: jsonb('params').notNull().default({}),
   codeVersion: text('code_version'),
-  configDigest: text('config_digest').notNull().default(''),
+  configDigest: text('config_digest').notNull(),
   startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
   endedAt: timestamp('ended_at', { withTimezone: true }),
   status: text('status').notNull().default('running'),
   valid: boolean('valid').notNull().default(true),
   invalidReason: text('invalid_reason'),
 }, (t) => ({
+  configDigestCheck: check('run_config_digest_check', sql`
+    ${t.configDigest} ~ '^[0-9a-f]{64}$'`),
   simIdx: index('run_sim_idx').on(t.simUid, t.startedAt.desc()),
   openIdentity: uniqueIndex('run_open_identity_uq')
     .on(t.simUid, t.model, t.configDigest)
@@ -508,6 +515,7 @@ export const gameEvent = research.table('game_event', {
   dedupeKey: text('dedupe_key'),
   onLot: boolean('on_lot').notNull().default(true),
   gameSpeed: integer('game_speed').notNull().default(0),
+  urgent: boolean('urgent').notNull(),
   simDay: integer('sim_day'),
   simHour: integer('sim_hour'),
   absTicks: bigint('abs_ticks', { mode: 'number' }),

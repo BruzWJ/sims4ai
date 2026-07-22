@@ -88,7 +88,8 @@ for _name in ("sims4", "sims4.commands", "sims4.localization", "sims4.resources"
               "alarms", "clock", "date_and_time",
               "interactions", "interactions.context", "interactions.priority",
               "interactions.interaction_finisher",
-              "objects", "objects.object_manager", "careers"):
+              "objects", "objects.components", "objects.components.state_change",
+              "objects.object_manager", "careers"):
     if _name not in sys.modules:
         mod = types.ModuleType(_name)
         mod.__path__ = []  # type: ignore[attr-defined]
@@ -102,6 +103,10 @@ sys.modules["sims.sim_info"].SimInfo = type("SimInfo", (), {})
 sys.modules["sims"].sim_info = sys.modules["sims.sim_info"]
 sys.modules["statistics.commodity"].Commodity = type("Commodity", (), {})
 sys.modules["statistics"].commodity = sys.modules["statistics.commodity"]
+sys.modules["objects.components.state_change"].StateChange = type(
+    "StateChange", (), {"SET_FIRE": "set_fire"},
+)
+sys.modules["sims4.resources"].Types = type("Types", (), {"STATISTIC": "statistic"})
 sys.modules["sims4.localization"].LocalizationHelperTuning = type("LocalizationHelperTuning", (), {})
 sys.modules["sims4"].localization = sys.modules["sims4.localization"]
 sys.modules["sims4"].resources = sys.modules["sims4.resources"]

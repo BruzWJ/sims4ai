@@ -7,15 +7,8 @@ import math
 import re
 import threading
 
-try:
-    import services
-except ImportError:
-    services = None  # tests stub this; real game always has it
-
-try:
-    import sims4.resources  # noqa: F401
-except ImportError:
-    pass
+import services
+import sims4.resources  # noqa: F401
 
 _log = logging.getLogger("sims4ai.sim_context")
 _CONTRACT_LOCK = threading.Lock()
@@ -59,8 +52,6 @@ def wire_sim_id(sim_info):
 
 
 def get_active_sim_info():
-    if services is None:
-        return None
     client = services.client_manager().get_first_client()
     if client is None:
         return None
@@ -79,8 +70,6 @@ def household_identity():
     stays (player_id, sim_id), so a Sim keeps one continuous life when it moves house or marries
     out. Reading it wrong therefore mislabels a heading, and never splits a life in two.
     """
-    if services is None:
-        return (None, None)
     try:
         household = services.active_household()
         if household is None:
@@ -105,9 +94,6 @@ def household_sim_infos():
     hands these objects straight to the event layer — one walk of the household, two shapes, so the
     roster the server registers and the Sims the mod drives can never disagree about who lives here.
     """
-    if services is None:
-        _contract_failed("household_roster", "services.active_household is unavailable")
-        return None
     try:
         household = services.active_household()
         if household is None:
@@ -325,8 +311,6 @@ def _get_aspiration_options(sim_info):
     """
     out = []
     try:
-        import services
-        import sims4.resources
         mgr = services.get_instance_manager(sims4.resources.Types.ASPIRATION_TRACK)
         if mgr is None:
             return out
@@ -441,7 +425,7 @@ def _get_relationships(sim_info, limit=5):
         tracker = getattr(sim_info, "relationship_tracker", None)
         if not tracker:
             return out
-        sim_info_mgr = services.sim_info_manager() if services else None
+        sim_info_mgr = services.sim_info_manager()
         for rel in tracker:
             tid = getattr(rel, "target_sim_id", None)
             if not tid or sim_info_mgr is None:
@@ -633,8 +617,6 @@ def location_map(sim_info, include_complete=False):
 
 
 def _calendar():
-    if services is None:
-        return []
     service_getter = getattr(services, "calendar_service", None)
     if service_getter is None:
         return []
@@ -655,8 +637,6 @@ def _calendar():
 
 
 def _weather():
-    if services is None:
-        return None
     service_getter = getattr(services, "weather_service", None)
     if service_getter is None:
         return None
@@ -715,8 +695,6 @@ def _get_world_state():
         "abs_ticks": None,
         "game_speed": 1,
     }
-    if services is None:
-        return out
     try:
         clock = services.game_clock_service()
         if clock:

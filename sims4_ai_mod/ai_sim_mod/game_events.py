@@ -25,6 +25,10 @@ import re
 import threading
 import time
 
+import services
+import sims4.resources
+from objects.components.state_change import StateChange
+
 from . import event_hooks, game_thread
 
 _log = logging.getLogger("sims4ai.game_events")
@@ -216,8 +220,29 @@ def _translate(event, resolver):
     return _event_type_string(event), payload or None
 
 
-def _urgent_event(payload):
-    return isinstance(payload, dict) and payload.get("urgent") is True
+def _motive_emergency(sim_info, resolver):
+    """Resolve the entered buff's exact live motive and evaluate its native thresholds."""
+    if sim_info is None:
+        return False
+    buff = sim_info.Buffs.get_buff_by_type(resolver.event_kwargs["buff"])
+    if buff is None:
+        return False
+    stat_type = services.get_instance_manager(sims4.resources.Types.STATISTIC).get(buff.commodity_guid)
+    if stat_type is None:
+        return False
+    tracker = sim_info.get_tracker(stat_type)
+    statistic = None if tracker is None else tracker.get_statistic(stat_type)
+    if statistic is None or not statistic.is_visible:
+        return False
+    value = statistic.get_value()
+    failure = stat_type.commodity_failure
+    distress = stat_type.commodity_distress
+    if (failure is not None and failure.threshold.compare(value)) or (
+        distress is not None and value <= distress.threshold_value
+    ):
+        return True
+    threshold = stat_type.ui_visible_distress_threshold
+    return threshold.comparison.function(value, threshold.threshold_value)
 
 
 class _EventSink(object):
@@ -227,6 +252,16 @@ class _EventSink(object):
     def __init__(self, zone_generation):
         self.zone_generation = zone_generation
 
+    def _urgent(self, sim_info, event, resolver):
+        if event.name == "SimDeathTypeSet":
+            return True
+        if event.name == "BuffBeganEvent":
+            return _motive_emergency(sim_info, resolver)
+        if event.name == "ObjectStateChange":
+            return any(value.new_client_state.ops.get(StateChange.SET_FIRE) is not None
+                       for value in resolver.custom_keys)
+        return False
+
     def handle_event(self, sim_info, event, resolver):
         # EventManagerService may still have an old callback in flight during teardown. It must not
         # attach itself to a newly loaded zone or mutate that zone's counters.
@@ -234,8 +269,13 @@ class _EventSink(object):
             return
         _increment(self.zone_generation, "handled")
         try:
+            try:
+                urgent = self._urgent(sim_info, event, resolver)
+            except Exception as e:
+                urgent = False
+                _record_error(self.zone_generation, "urgent", e, _event_type_string(event))
+                _log.warning("[Sims4AI] game_events: urgency inspection failed: %s", e)
             etype, payload = _translate(event, resolver)
-            urgent = _urgent_event(payload)
             if sim_info is None:
                 emitted = event_hooks.emit_all(etype, payload=payload, urgent=urgent)
                 if emitted:
@@ -246,11 +286,8 @@ class _EventSink(object):
             if not _is_driven(sim_info):
                 _increment(self.zone_generation, "filtered")
                 return
-            # NO `now=` — emit() must stamp its debounce on the SAME wall clock every other emit path
-            # uses (time.time()). Handing it a monotonic value would read as ~1.75e9 seconds in the
-            # PAST and silently suppress every state event. emit()'s own per-Sim floor (8s) and
-            # per-(Sim,type) debounce (30s) are the throttle — per Sim, so no source-wide cap can
-            # starve a DIFFERENT Sim's event.
+            # Let emit() use the same wall clock as every other path; its per-Sim debounce is the
+            # throttle, so one Sim cannot starve another.
             if event_hooks.emit(etype, payload=payload, sim_info=sim_info, urgent=urgent):
                 _increment(self.zone_generation, "emitted")
             else:
@@ -303,7 +340,6 @@ def install(zone_generation=None):
 
     _begin_health(zone_generation)
     try:
-        import services
         from event_testing.test_events import TestEvent
     except Exception as e:
         _record_error(zone_generation, "import", e)

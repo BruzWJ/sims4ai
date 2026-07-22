@@ -2,8 +2,8 @@
  * The dynamic action space, and the safety gate that guards it.
  *
  * There is no fixed action vocabulary. Each event, the in-game mod enumerates what the Sim can
- * do RIGHT NOW and ships it as `available_actions`. We filter for safety, rank to a
- * token-bounded menu, and expose a single `act(action_id)` tool whose enum IS that menu.
+ * do RIGHT NOW and ships it as `available_actions`. We filter for safety, rank the complete safe
+ * menu, and expose a single `act(action_id)` tool whose enum IS that menu.
  *
  * SAFETY — read docs/ARCHITECTURE.md §3/§9 before touching this. Enumeration surfaces *everything* the
  * game affords, including death, debug, cheat and mod-admin interactions, so this denylist is
@@ -124,7 +124,6 @@ export function scoreAction(
 }
 
 export interface RankOptions extends ScoreOptions {
-  limit?: number
   extraBlocked?: readonly string[]
 }
 
@@ -132,13 +131,12 @@ export interface RankOptions extends ScoreOptions {
 export function rankActions(
   actions: readonly AvailableAction[], simContext: unknown, opts: RankOptions = {},
 ): AvailableAction[] {
-  const { limit = Number.POSITIVE_INFINITY, extraBlocked = [], ...scoreOpts } = opts
+  const { extraBlocked = [], ...scoreOpts } = opts
   const needs = needsPct(simContext)
   return actions
     .filter((a) => !isBlocked(a, extraBlocked))
     .map((a, i) => ({ a, i, s: scoreAction(a, needs, scoreOpts) }))
     .sort((x, y) => (y.s - x.s) || (x.i - y.i))
-    .slice(0, limit)
     .map((x) => x.a)
 }
 

@@ -91,7 +91,6 @@ const simConfig = (over: Partial<SimConfig> = {}): SimConfig => ({
   soulReflectionAtTicks: 0,
   memoryStage: 3,
   stageStartTicks: 0,
-  aspirationSet: false,
   params: {},
   ...over,
 })
@@ -141,6 +140,7 @@ const event = (over: Record<string, unknown> = {}): Record<string, unknown> => {
     game_time: { sim_day: 3, sim_hour: 9, abs_ticks: 42 },
     on_lot: true,
     game_speed: 1,
+    urgent: false,
     payload: {},
     available_actions: [EAT, NAP],
     available_actions_health: { status: 'ready', reasons: [] },
@@ -262,8 +262,11 @@ function harness(
           period: (config.memoryFlushPeriod ?? 0) + 1,
         })
         : null
+      const aspirationStageWorkId = config.memoryStage === options.aspirationStage && config.stageStartTicks === nowTicks
+        ? '01900000-0000-7000-8000-000000000202'
+        : null
       const soulDue = (config.soulReflectionAtTicks ?? nowTicks) + options.soulIntervalTicks <= nowTicks
-        || stage?.toStage === options.aspirationStage
+        || aspirationStageWorkId !== null
       const soul = soulDue
         ? scheduleReservation({
           workId: '01900000-0000-7000-8000-000000000200',
@@ -274,6 +277,7 @@ function harness(
           windowEndTicks: nowTicks,
           inputStartTicks: config.memoryWindowStartTicks ?? nowTicks,
           period: (config.soulReflectionPeriod ?? 0) + 1,
+          dependsOnWorkId: aspirationStageWorkId,
         })
         : null
       return { memory, soul, stage }
@@ -366,6 +370,10 @@ describe('pure decision helpers', () => {
     const withoutHealth: Record<string, unknown> = { ...GAME_EVENT }
     delete withoutHealth['mod_health']
     expect(gameEventSchema.safeParse(withoutHealth).success).toBe(false)
+    const withoutUrgency: Record<string, unknown> = { ...GAME_EVENT }
+    delete withoutUrgency['urgent']
+    expect(gameEventSchema.safeParse(withoutUrgency).success).toBe(false)
+    expect(gameEventSchema.safeParse({ ...GAME_EVENT, urgent: 1 }).success).toBe(false)
     expect(gameEventSchema.safeParse({ ...GAME_EVENT, unexpected: true }).success).toBe(false)
   })
 
@@ -624,21 +632,16 @@ describe('pre-record gates', () => {
 
   it('paces routine events but lets explicit urgency and queue-idle bypass tempo', async () => {
     const config = simConfig({ minResponseIntervalS: 30 })
-    const routine = harness({ secondsSinceLastDecision: async () => 1 }, config)
-    await decideEvent(event({ type: 'mood_changed' }), routine.deps)
-    expect(routine.log).not.toContain('generate')
-    expect(routine.recorder.records).toEqual([])
-    expect(routine.log).not.toContain('recordModHealth')
-    expect(routine.log).not.toContain('claim')
-    expect(routine.log).not.toContain('noteDecision')
-
-    for (const raw of [
-      event({ type: 'mood_changed', payload: { urgent: true } }),
-      event(),
-    ]) {
-      const urgent = harness({ secondsSinceLastDecision: async () => 1 }, config)
-      await decideEvent(raw, urgent.deps)
-      expect(urgent.log).toContain('generate')
+    for (const [raw, admitted] of [
+      [event({ type: 'mood_changed' }), false],
+      [event({ type: 'mood_changed', payload: { urgent: true } }), false],
+      [event({ type: 'mood_changed', urgent: true }), true],
+      [event(), true],
+    ] as const) {
+      const h = harness({ secondsSinceLastDecision: async () => 1 }, config)
+      await decideEvent(raw, h.deps)
+      expect(h.log.includes('generate')).toBe(admitted)
+      if (!admitted) expect(h.recorder.records).toEqual([])
     }
   })
 })
@@ -920,8 +923,16 @@ describe('one model-first loop', () => {
   })
 
   it('asks the model for an idle heartbeat', async () => {
-    const h = harness()
-    await decideEvent(event({ type: 'heartbeat' }), h.deps)
+    const menu = Array.from({ length: 13 }, (_, index) => ({
+      ...EAT, id: `nearby-${index}`, label: `Nearby ${index}`, commodities: [],
+    })).concat([{ ...NAP, id: 'phone-late', label: 'Call Friend', commodities: [] }])
+    const h = harness({
+      generate: async (_provider, options) => {
+        expect(JSON.stringify(options.tools)).toContain('phone-late')
+        return reply()
+      },
+    })
+    await decideEvent(event({ type: 'heartbeat', available_actions: menu }), h.deps)
     expect(h.log).toContain('generate')
     expect(decision(h)?.outcome).toBe('noop')
   })
@@ -1358,6 +1369,21 @@ describe('independent scheduled memory', () => {
     game_time: { sim_day: 1, sim_hour: 0, abs_ticks: nowTicks },
     sim_context: { age: 'Age.TEEN', is_idle: true, needs: { hunger: 60 } },
   })
+  const teenEvent = (nowTicks: number, over: Record<string, unknown> = {}) => event({
+    game_time: { sim_day: 1, sim_hour: 0, abs_ticks: nowTicks },
+    sim_context: {
+      age: 'Age.TEEN', is_idle: true, needs: { hunger: 60 },
+      aspiration_options: [{ aspiration: 'creative', label: 'Creative' }],
+    },
+    ...over,
+  })
+  const teenConfig = (nowTicks: number) => simConfig({
+    memoryStage: 3, stageStartTicks: nowTicks,
+    memoryWindowStartTicks: nowTicks, soulReflectionAtTicks: 0,
+  })
+  const aspirationReply = (id = 'asp-1', text = 'I want to make things.') => reply({
+    text, toolCalls: [{ id, name: 'set_aspiration', args: { aspiration: 'creative' } }],
+  })
 
   it('runs a due memory flush without running an undued soul reflection', async () => {
     const writes: unknown[] = []
@@ -1606,29 +1632,28 @@ describe('independent scheduled memory', () => {
   })
 
   it('offers aspiration only during teen reflection and never latches before game success', async () => {
-    const parkedState: { value: NewAgentState | null } = { value: null }
-    const h = harness({
-      parkTurn: async (state) => { parkedState.value = state; return true },
-      generate: async (_provider, options) => options.tools === undefined
-        ? reply()
-        : reply({
-          text: 'I want to make things.',
-          toolCalls: [{ id: 'asp-1', name: 'set_aspiration', args: { aspiration: 'creative' } }],
-        }),
-    }, simConfig({ soulReflectionPeriod: 0 }))
-    const result = await decideEvent(event({
-      game_time: { sim_day: 1, sim_hour: 0, abs_ticks: 8 * DAY },
-      sim_context: {
-        age: 'Age.TEEN', is_idle: true, needs: { hunger: 60 },
-        aspiration_options: [{ aspiration: 'creative', label: 'Creative' }],
-      },
-    }), h.deps)
+    const now = 8 * DAY
+    const generate: DecidePorts['generate'] = async (_provider, options) =>
+      options.tools === undefined ? reply() : aspirationReply()
+    const blocked = harness({ commitStageWork: async () => false, generate }, simConfig({
+      memoryStage: 2, stageStartTicks: now,
+      memoryWindowStartTicks: now, soulReflectionAtTicks: 0,
+    }))
+    expect(wire(await decideEvent(teenEvent(now), blocked.deps)).tool_calls
+      .some((call) => call.name === 'set_aspiration')).toBe(false)
+    expect(blocked.log).toContain('commitStageWork')
+
+    const h = harness({ generate }, teenConfig(now))
+    const result = await decideEvent(teenEvent(now), h.deps)
     expect(wire(result).tool_calls.some((call) => call.name === 'set_aspiration')).toBe(true)
     expect(wire(result).tool_calls.some((call) => call.name === 'act')).toBe(false)
-    expect(parkedState.value?.resumeAfterResult).toBe(false)
+    expect(h.parked()?.resumeAfterResult).toBe(false)
+    expect(h.parked()?.pendingToolCalls[0]).toMatchObject({
+      name: 'set_aspiration',
+      workId: '01900000-0000-7000-8000-000000000200',
+    })
     // The aspiration write is the pending turn, so its lease remains held until the result arrives.
     expect(h.log).not.toContain('releaseLease')
-    expect(h.log).not.toContain('markAspirationSet')
     expect(decisions(h).some((record) => record.outcome === 'reflect')).toBe(true)
     expect(decision(h)?.outcome).toBe('error')
   })
@@ -1638,23 +1663,13 @@ describe('independent scheduled memory', () => {
     const h = harness({
       generate: async (_provider, options) => {
         if (options.tools !== undefined) {
-          return reply({
-            text: 'I want to make things.',
-            toolCalls: [{ id: 'asp-1', name: 'set_aspiration', args: { aspiration: 'creative' } }],
-          })
+          return aspirationReply()
         }
         throw new Error('ordinary provider call failed')
       },
-    }, simConfig({ memoryWindowStartTicks: now, soulReflectionAtTicks: 0 }))
+    }, teenConfig(now))
 
-    const result = await decideEvent(event({
-      game_time: { sim_day: 1, sim_hour: 0, abs_ticks: now },
-      available_actions: [],
-      sim_context: {
-        age: 'Age.TEEN', is_idle: true, needs: { hunger: 60 },
-        aspiration_options: [{ aspiration: 'creative', label: 'Creative' }],
-      },
-    }), h.deps)
+    const result = await decideEvent(teenEvent(now, { available_actions: [] }), h.deps)
 
     expect(wire(result).tool_calls).toMatchObject([{
       id: expect.stringMatching(/^[0-9a-f-]{36}$/), name: 'set_aspiration',
@@ -1672,24 +1687,13 @@ describe('independent scheduled memory', () => {
       },
       generate: async (_provider, options) => Array.isArray(options.tools)
         && options.tools[0]?.name === 'set_aspiration'
-        ? reply({
-          text: 'I discover that making beautiful things matters to me.',
-          toolCalls: [{
-            id: 'provider-reflection',
-            name: 'set_aspiration',
-            args: { aspiration: 'creative' },
-          }],
-        })
+        ? aspirationReply(
+          'provider-reflection', 'I discover that making beautiful things matters to me.',
+        )
         : reply({ text: 'I let this moment pass.', toolCalls: [] }),
-    }, simConfig({ memoryWindowStartTicks: now, soulReflectionAtTicks: 0 }))
+    }, teenConfig(now))
 
-    await decideEvent(event({
-      game_time: { sim_day: 1, sim_hour: 0, abs_ticks: now },
-      sim_context: {
-        age: 'Age.TEEN', is_idle: true, needs: { hunger: 60 },
-        aspiration_options: [{ aspiration: 'creative', label: 'Creative' }],
-      },
-    }), h.deps)
+    await decideEvent(teenEvent(now), h.deps)
 
     expect(parkedSoul?.soul).toBe('I discover that making beautiful things matters to me.')
     expect(parkedSoul?.reservation.kind).toBe('soul_reflection')
@@ -1701,10 +1705,7 @@ describe('independent scheduled memory', () => {
     const h = harness({
       generate: async (_provider, options) => Array.isArray(options.tools)
         && options.tools[0]?.name === 'set_aspiration'
-        ? reply({
-          text: 'I want to make things.',
-          toolCalls: [{ id: 'call_0', name: 'set_aspiration', args: { aspiration: 'creative' } }],
-        })
+        ? aspirationReply('call_0')
         : reply({
           text: 'I eat because I am hungry.',
           toolCalls: [{
@@ -1712,15 +1713,9 @@ describe('independent scheduled memory', () => {
             args: { action_id: 'eat', reason: 'I eat because I am hungry.' },
           }],
         }),
-    }, simConfig({ memoryWindowStartTicks: now, soulReflectionAtTicks: 0 }))
+    }, teenConfig(now))
 
-    const result = await decideEvent(event({
-      game_time: { sim_day: 1, sim_hour: 0, abs_ticks: now },
-      sim_context: {
-        age: 'Age.TEEN', is_idle: true, needs: { hunger: 60 },
-        aspiration_options: [{ aspiration: 'creative', label: 'Creative' }],
-      },
-    }), h.deps)
+    const result = await decideEvent(teenEvent(now), h.deps)
 
     const calls = wire(result).tool_calls
     expect(calls.map((call) => call.name).sort()).toEqual(['act', 'set_aspiration'])
@@ -1740,19 +1735,10 @@ describe('independent scheduled memory', () => {
       noteDecision: async (_scope, options) => { triggers.push(options.trigger) },
       generate: async (_provider, options) => options.tools === undefined
         ? reply()
-        : reply({
-          text: 'I want to make things.',
-          toolCalls: [{ id: 'asp-1', name: 'set_aspiration', args: { aspiration: 'creative' } }],
-        }),
-    }, simConfig({ memoryWindowStartTicks: now, soulReflectionAtTicks: 0 }))
+        : aspirationReply(),
+    }, teenConfig(now))
 
-    const result = await decideEvent(event({
-      game_time: { sim_day: 1, sim_hour: 0, abs_ticks: now },
-      sim_context: {
-        age: 'Age.TEEN', is_idle: true, needs: { hunger: 60 },
-        aspiration_options: [{ aspiration: 'creative', label: 'Creative' }],
-      },
-    }), h.deps)
+    const result = await decideEvent(teenEvent(now), h.deps)
 
     expect(result.body).toMatchObject({
       error: { code: 'INGRESS_FINALIZATION_FAILED', retryable: true },

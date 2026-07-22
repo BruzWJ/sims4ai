@@ -39,40 +39,48 @@ def _drainer():
 def test_submit_and_drain_runs_jobs_in_order():
     ran = []
     gt.submit(lambda: ran.append(1))
+    gt.submit(lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     gt.submit(lambda: ran.append(2))
-    gt._drain()
+    gt._drain()  # one failed job cannot strand the rest
     assert ran == [1, 2]
     assert gt.sim_thread_ident() is not None
 
 
-def test_drain_swallows_job_exceptions():
-    ran = []
-
-    def _boom():
-        raise RuntimeError("boom")
-
-    gt.submit(_boom)
-    gt.submit(lambda: ran.append("after"))
-    gt._drain()  # must not raise
-    assert ran == ["after"]
-
-
-def test_run_on_sim_thread_sync_returns_result():
-    stop, t = _drainer()
-    try:
-        ok, result = gt.run_on_sim_thread_sync(
-            lambda: 21 * 2, timeout=2.0, generation=gt.generation()
-        )
-    finally:
-        stop.set()
-        t.join(timeout=1)
-    assert ok is True and result == 42
-
-
 def test_run_on_sim_thread_sync_times_out_without_pump():
-    ok, result = gt.run_on_sim_thread_sync(lambda: 1, timeout=0.1)
+    mutations = []
+    ok, result = gt.run_on_sim_thread_sync(lambda: mutations.append("late"), timeout=0.1)
     assert ok is False
     assert "timeout" in str(result)
+    gt._drain()
+    assert mutations == []
+
+
+def test_started_sync_job_waits_for_its_real_result_past_the_queue_deadline():
+    started = threading.Event()
+    release = threading.Event()
+    outcomes = []
+
+    def job():
+        started.set()
+        release.wait(1)
+        return "committed"
+
+    caller = threading.Thread(
+        target=lambda: outcomes.append(
+            gt.run_on_sim_thread_sync(job, timeout=0.05, generation=gt.generation())
+        ),
+    )
+    caller.start()
+    stop, drainer = _drainer()
+    assert started.wait(1)
+    time.sleep(0.1)
+    assert caller.is_alive()
+
+    release.set()
+    caller.join(timeout=1)
+    stop.set(); drainer.join(timeout=1)
+
+    assert outcomes == [(True, "committed")]
 
 
 def test_start_arms_repeating_alarm():
@@ -98,12 +106,7 @@ def test_start_arms_repeating_alarm():
     gt.stop()
     assert calls.get("cancelled") is True
     assert gt.is_running() is False
-
-
-def test_start_returns_false_when_timeservice_down():
-    gt._ACTIVE = False
     sys.modules["alarms"].add_alarm_real_time = lambda *a, **k: None
-    sys.modules["clock"].interval_in_real_seconds = lambda n: n
     assert gt.start() is False
     assert gt.is_running() is False
 
@@ -131,15 +134,10 @@ def test_stop_contains_cancel_failure_without_an_alarm_module_bridge(monkeypatch
     assert "broken handle" in caplog.text
 
 
-def test_stopped_generation_rejects_late_background_work():
-    old = gt.generation()
-    gt.stop()
-    assert gt.submit(lambda: None, generation=old) is False
-
-
 def test_old_generation_cannot_run_after_a_new_zone_starts(monkeypatch):
     old = gt.generation()
     gt.stop()
+    assert gt.submit(lambda: None, generation=old) is False
 
     class _Handle:
         def cancel(self):

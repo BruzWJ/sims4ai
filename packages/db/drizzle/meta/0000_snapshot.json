@@ -1,5 +1,5 @@
 {
-  "id": "0b08a8a4-8161-4b40-8c39-776f09ffb5b5",
+  "id": "94132eba-c3d1-4805-95a8-d9538a8fe3bc",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -554,6 +554,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
+        },
+        "urgent": {
+          "name": "urgent",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
         },
         "sim_day": {
           "name": "sim_day",
@@ -1736,7 +1742,7 @@
         },
         "provider_attempt_digest_check": {
           "name": "provider_attempt_digest_check",
-          "value": "\n    length(\"sim\".\"provider_attempt\".\"provider_config_digest\") = 64 AND length(\"sim\".\"provider_attempt\".\"run_config_digest\") = 64"
+          "value": "\n    \"sim\".\"provider_attempt\".\"provider_config_digest\" ~ '^[0-9a-f]{64}$'\n    AND \"sim\".\"provider_attempt\".\"run_config_digest\" ~ '^[0-9a-f]{64}$'"
         },
         "provider_attempt_outcome_check": {
           "name": "provider_attempt_outcome_check",
@@ -1868,8 +1874,7 @@
           "name": "config_digest",
           "type": "text",
           "primaryKey": false,
-          "notNull": true,
-          "default": "''"
+          "notNull": true
         },
         "started_at": {
           "name": "started_at",
@@ -1975,7 +1980,12 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "run_config_digest_check": {
+          "name": "run_config_digest_check",
+          "value": "\n    \"research\".\"run\".\"config_digest\" ~ '^[0-9a-f]{64}$'"
+        }
+      },
       "isRLSEnabled": false
     },
     "research.runtime_health": {
@@ -2255,6 +2265,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "aspiration_applied": {
+          "name": "aspiration_applied",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "claim_token": {
           "name": "claim_token",
           "type": "uuid",
@@ -2356,7 +2373,12 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "scheduled_work_aspiration_applied_shape_check": {
+          "name": "scheduled_work_aspiration_applied_shape_check",
+          "value": "\n    NOT \"sim\".\"scheduled_work\".\"aspiration_applied\"\n    OR (\"sim\".\"scheduled_work\".\"lane\" = 'soul' AND \"sim\".\"scheduled_work\".\"kind\" = 'soul_reflection'\n        AND \"sim\".\"scheduled_work\".\"depends_on_work_id\" IS NOT NULL)"
+        }
+      },
       "isRLSEnabled": false
     },
     "research.session": {
@@ -2562,13 +2584,6 @@
           "type": "bigint",
           "primaryKey": false,
           "notNull": false
-        },
-        "aspiration_set": {
-          "name": "aspiration_set",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         },
         "first_seen": {
           "name": "first_seen",

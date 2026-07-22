@@ -176,6 +176,7 @@ export const gameEventSchema = z.object({
   game_time: gameTimeSchema,
   on_lot: z.boolean(),
   game_speed: z.number().finite(),
+  urgent: z.boolean(),
   payload: recordOf,
   sim_context: simContextSchema,
   available_actions: z.array(availableActionSchema),
@@ -1355,6 +1356,20 @@ async function parkDispatches(
   if (!await deps.ports.renewLease(scope, event.event_id, config.leaseTtlSeconds)) {
     return 'no_lease'
   }
+  const pendingToolCalls = dispatches.map((item) => {
+    if (item.call.name === 'act') {
+      return { ...item.call, label: item.label, decisionUid: item.decisionUid }
+    }
+    if (item.soulWork === undefined) {
+      throw new Error('set_aspiration dispatch has no owning soul reflection')
+    }
+    return {
+      ...item.call,
+      label: item.label,
+      decisionUid: item.decisionUid,
+      workId: item.soulWork.reservation.workId,
+    }
+  })
   const state: NewAgentState = {
     requestId: event.event_id,
     userId: deps.tenant.userId,
@@ -1366,11 +1381,7 @@ async function parkDispatches(
     baseUrl: config.baseUrl,
     maxTokens: config.maxTokens,
     leaseTtlSeconds: config.leaseTtlSeconds,
-    pendingToolCalls: dispatches.map((item) => ({
-      ...item.call,
-      label: item.label,
-      decisionUid: item.decisionUid,
-    })),
+    pendingToolCalls,
     resumeAfterResult,
     prompt,
     policy: {
@@ -1616,7 +1627,8 @@ async function runSoulReflection(
   const active = activeAspiration(ctx.event.sim_context)
   const options = ambitionsFromContext(ctx.event.sim_context)
     .filter((option) => option.label !== active)
-  const mayChoose = !ctx.sim.aspirationSet && ageOrdinal === TEEN_ORDINAL && options.length > 0
+  const mayChoose = ageOrdinal === TEEN_ORDINAL
+    && reservation.dependsOnWorkId !== null && options.length > 0
   const rememberedLife = formatMemories(periodMemories(memoriesBefore).filter(
     (row) => row.absTicks < reservation.windowEndTicks,
   ))
@@ -1795,6 +1807,7 @@ async function scheduledGenerate(
     ...event,
     event_id: requestId,
     type: trigger,
+    urgent: false,
     payload: {},
     available_actions: [],
   }
@@ -1974,7 +1987,7 @@ interface IngressSignals {
 /** Project the one current ingress contract into prompt/pacing signals. */
 function normalizeIngress(event: GameEvent): IngressSignals {
   return {
-    urgent: event.payload['urgent'] === true,
+    urgent: event.urgent,
     menuTruncated: event.available_actions_health.status !== 'ready',
   }
 }

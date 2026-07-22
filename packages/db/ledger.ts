@@ -673,7 +673,7 @@ export async function prepareSchedules(
   scope: Scope,
   nowTicks: number,
   capturedAt: number,
-  observedStage: number | null = null,
+  observedStage: number | null,
 ): Promise<ScheduleState | null> {
   if (!Number.isFinite(capturedAt)) throw new TypeError('schedule capture timestamp must be finite')
   return db.transaction(async (tx) => {
@@ -739,16 +739,28 @@ export async function prepareSchedules(
     const row = rows[0]
     if (row === undefined) throw new Error('unknown Sim schedule')
 
-    // No pending work belongs to the replacement branch after a rewind. Away from a rewind, only
-    // a future window is stale (for example after an unusual clock correction).
+    // A rewind retires every pending job plus completed work at or after the replacement boundary.
+    // Away from a rewind, only pending work strictly beyond the observed clock is stale.
     await tx.execute(sql`
       UPDATE sim.scheduled_work SET
         state = 'canceled', claim_token = NULL, claim_owner = NULL,
         claim_expires_at = NULL, updated_at = now()
-      WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND state = 'pending'
-        AND (${rewound} OR window_end_ticks > ${nowTicks}
-          OR coalesce(transition_ticks, window_end_ticks) > ${nowTicks}
-          OR coalesce(final_period_end_ticks, window_end_ticks) > ${nowTicks})`)
+      WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
+        AND state IN ('pending', 'completed')
+        AND ((${rewound} AND state = 'pending')
+          OR (${rewound} AND state = 'completed'
+            AND greatest(window_end_ticks, coalesce(transition_ticks, window_end_ticks),
+              coalesce(final_period_end_ticks, window_end_ticks)) >= ${nowTicks})
+          OR (NOT ${rewound} AND state = 'pending'
+            AND greatest(window_end_ticks, coalesce(transition_ticks, window_end_ticks),
+              coalesce(final_period_end_ticks, window_end_ticks)) > ${nowTicks})
+          OR (${rewound} AND ${observedStage}::integer IS NOT NULL
+            AND ((kind = 'stage_transition' AND to_stage > ${observedStage})
+              OR (kind = 'soul_reflection' AND depends_on_work_id IN (
+                SELECT stage.work_id FROM sim.scheduled_work AS stage
+                WHERE stage.player_id = ${scope[0]} AND stage.sim_id = ${scope[1]}
+                  AND stage.kind = 'stage_transition' AND stage.to_stage > ${observedStage}
+              )))))`)
 
     if (rewound) {
       await tx.execute(sql`
@@ -779,7 +791,7 @@ interface ReserveScheduleOptions {
   observedStage: number | null
   claimOwner: string
   claimTtlSeconds?: number
-  aspirationStage?: number
+  aspirationStage: number
 }
 
 /**
@@ -1002,17 +1014,27 @@ export async function reserveScheduledWork(
 
     pending = await loadPending()
     const activeSoul = pending.find((row) => row.lane === 'soul')
-    const forceSoul = stage?.toStage === options.aspirationStage
-      && !(await tx.execute(sql`
-        SELECT 1 FROM sim.scheduled_work
-        WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
-          AND kind = 'soul_reflection' AND state = 'completed'
-          AND window_end_ticks = ${stage?.transitionTicks ?? nowTicks}
-        LIMIT 1`) as unknown[]).length
+    const stages = await tx.execute(sql`
+        SELECT stage.work_id
+        FROM sim.scheduled_work AS stage
+        WHERE ${options.observedStage}::integer = ${options.aspirationStage}
+          AND stage.player_id = ${scope[0]} AND stage.sim_id = ${scope[1]}
+          AND stage.kind = 'stage_transition' AND stage.state = 'completed'
+          AND stage.to_stage = ${options.aspirationStage}
+          AND NOT EXISTS (
+            SELECT 1 FROM sim.scheduled_work AS soul
+            WHERE soul.depends_on_work_id = stage.work_id
+              AND soul.kind = 'soul_reflection' AND soul.state IN ('pending', 'completed')
+          )
+        ORDER BY stage.created_at DESC
+        LIMIT 1
+        FOR UPDATE OF stage`) as { work_id: string }[]
+    const aspirationStageWorkId = stages[0]?.work_id ?? null
     let soul: ScheduleReservation | null = null
     if (activeSoul !== undefined) {
       soul = await claimRow(activeSoul)
-    } else if (forceSoul || Number(config.soul_reflection_at_ticks) + soulInterval <= nowTicks) {
+    } else if (aspirationStageWorkId !== null
+      || Number(config.soul_reflection_at_ticks) + soulInterval <= nowTicks) {
       soul = await insertClaimed({
         lane: 'soul',
         kind: 'soul_reflection',
@@ -1021,6 +1043,7 @@ export async function reserveScheduledWork(
         windowEndTicks: nowTicks,
         inputStartTicks: Number(config.memory_window_start_ticks),
         period: Number(config.soul_reflection_period) + 1,
+        dependsOnWorkId: aspirationStageWorkId,
       })
     }
 
@@ -1095,11 +1118,17 @@ export async function commitSoulWorkInTransaction(
 ): Promise<boolean> {
   if (reservation.kind !== 'soul_reflection' || reservation.period === null || soul === '') return false
   const period = reservation.period
+  await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`schedule:${scopeKey(scope)}`}, 0))`)
   const jobs = await db.execute(sql`
-    SELECT phase FROM sim.scheduled_work
-    WHERE work_id = ${reservation.workId} AND claim_token = ${reservation.claimToken}
-      AND state = 'pending' AND kind = 'soul_reflection'
-    FOR UPDATE`) as { phase: string }[]
+    SELECT soul.phase FROM sim.scheduled_work AS soul
+    LEFT JOIN sim.scheduled_work AS stage ON stage.work_id = soul.depends_on_work_id
+    WHERE soul.work_id = ${reservation.workId} AND soul.claim_token = ${reservation.claimToken}
+      AND soul.player_id = ${scope[0]} AND soul.sim_id = ${scope[1]}
+      AND soul.state = 'pending' AND soul.kind = 'soul_reflection'
+      AND soul.depends_on_work_id IS NOT DISTINCT FROM ${reservation.dependsOnWorkId}::uuid
+      AND (soul.depends_on_work_id IS NULL OR (stage.player_id = soul.player_id
+        AND stage.sim_id = soul.sim_id AND stage.kind = 'stage_transition' AND stage.state = 'completed'))
+    FOR UPDATE OF soul`) as { phase: string }[]
   if (jobs[0]?.phase !== 'generate') return false
   const configs = await db.execute(sql`
     UPDATE sim.config SET soul = ${soul}, soul_reflection_period = ${period},
@@ -1255,11 +1284,4 @@ export async function commitStageWork(
       WHERE work_id = ${reservation.workId} AND claim_token = ${reservation.claimToken}`)
     return true
   })
-}
-
-/** Mark the aspiration chosen — the set-once flag. The offer is gated off after this. */
-export async function markAspirationSet(db: Db, scope: Scope): Promise<void> {
-  await db.execute(sql`
-    UPDATE sim.config SET aspiration_set = true
-    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}`)
 }

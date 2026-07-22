@@ -144,10 +144,6 @@ def _build_event(
         dedupe_key=None):
     world = ctx["world"]
     details = dict(payload or {})
-    if urgent:
-        # Urgency is established beside the live game event (direct address/emergency), not
-        # reconstructed later from an English affordance label.
-        details["urgent"] = True
     body = {
         "event_id": str(uuid.uuid4()),
         "type": etype,
@@ -163,6 +159,7 @@ def _build_event(
         },
         "on_lot": ctx["on_lot"],
         "game_speed": world["game_speed"],
+        "urgent": bool(urgent),
         "payload": details,
         "sim_context": ctx,
         "available_actions": snapshot["available_actions"],
@@ -404,9 +401,7 @@ def _notice(actor_sim, affordance, target, autonomous=False):
             if what is None:
                 return
 
-        direct = target is our_sim
-        urgent = direct or any(word in (what["label"] + " " + what["category"]).lower()
-                               for word in ("fire", "emergency", "drown", "starv", "death"))
+        direct = actor_sim is not our_sim and target is our_sim
         emit(
             what["id"],
             payload={
@@ -423,7 +418,7 @@ def _notice(actor_sim, affordance, target, autonomous=False):
                 "autonomous": autonomous,
             },
             sim_info=info,
-            urgent=urgent,
+            urgent=direct,
         )
 
 
@@ -509,7 +504,7 @@ def emit_queue_idle(sim_info=None, caused_by=None, caused_by_label=None):
         "queue_idle",
         payload=payload,
         sim_info=sim_info,
-        urgent=True,
+        urgent=False,
         dedupe_key="queue_idle:%s" % caused_by,
     )
 

@@ -69,9 +69,9 @@ describe('Arena projection (postgres)', () => {
     await Promise.all([
       ...Array.from({ length: 2 }, (_, i) =>
         db.execute(sql`
-        INSERT INTO research.game_event (event_uid, ts, run_id, sim_uid, type)
+        INSERT INTO research.game_event (event_uid, ts, run_id, sim_uid, type, urgent)
         VALUES (${randomUUID()}::uuid, now() + ${i} * interval '1 millisecond', ${mine.runId}::uuid,
-                ${mine.simUid}::uuid, 'heartbeat')`)
+                ${mine.simUid}::uuid, 'heartbeat', false)`)
       ),
       ...Array.from({ length: 3 }, (_, i) =>
         db.execute(sql`
@@ -224,6 +224,6 @@ async function seedRun(options: {
       (run_id, sim_uid, provider, model, config_digest, started_at, status)
     VALUES
       (${runId}::uuid, ${simUid}::uuid, 'openrouter', 'model/example',
-       ${`digest-${options.playerId}`}, now(), 'running')`)
+       ${'d'.repeat(64)}, now(), 'running')`)
   return { simUid, runId }
 }

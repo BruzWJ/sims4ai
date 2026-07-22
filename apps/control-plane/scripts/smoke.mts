@@ -92,7 +92,12 @@ const modHealth = {
   errors: [],
 }
 
-function event(type: string, ticks: number, payload: Record<string, unknown> = {}) {
+function event(
+  type: string,
+  ticks: number,
+  urgent = false,
+  payload: Record<string, unknown> = {},
+) {
   return {
     event_id: randomUUID(),
     type,
@@ -102,6 +107,7 @@ function event(type: string, ticks: number, payload: Record<string, unknown> = {
     game_time: { sim_day: 3, sim_hour: 14, abs_ticks: ticks },
     on_lot: true,
     game_speed: 1,
+    urgent,
     payload,
     sim_context: context(ticks),
     available_actions: actions,
@@ -229,7 +235,7 @@ async function main(): Promise<void> {
   check('owner-scoped control transitions paused → enabled', enabled?.status === 'enabled')
 
   const beforeAttempts = await llmAttempts()
-  const first = await post('/v1/events', event('SituationStarted', 3_000, { urgent: true }))
+  const first = await post('/v1/events', event('SituationStarted', 3_000, true))
   const firstCalls = callsOf(first.json)
   check('canonical health/urgency event is admitted', first.status === 200, first.text)
   check('a real model attempt occurs before any fallback', await llmAttempts() > beforeAttempts)
@@ -252,7 +258,7 @@ async function main(): Promise<void> {
   check('busy result returns no menu/tool dispatch', callsOf(busy.json).length === 0)
   check('busy result does not resume generation', await llmAttempts() === beforeBusy)
 
-  const idleWake = await post('/v1/events', event('queue_idle', 4_000, {
+  const idleWake = await post('/v1/events', event('queue_idle', 4_000, false, {
     caused_by: busyCall.id,
     caused_by_label: 'Eat a Fresh Meal',
   }))

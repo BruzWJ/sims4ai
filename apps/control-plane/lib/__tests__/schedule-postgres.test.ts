@@ -61,9 +61,15 @@ describeDb('durable scheduled work (postgres)', () => {
     return Number(rows[0]?.id ?? 0)
   }
 
+  const recent = (simId: string, start: number, end: number, after: number, through: number) =>
+    loadRecentLife(db, { playerId: PLAYER, simId }, {
+      sinceAbsTicks: start, upToAbsTicks: end,
+      afterDecisionId: after, throughDecisionId: through,
+    })
+
   it('initializes first-seen cutoffs and stage at nowTicks without inventing due work', async () => {
     await registerSim(db, 'schedule-owner', { playerId: PLAYER, simId: 'first' }, {})
-    const state = await prepareSchedules(db, scope('first'), 10 * DAY, 100)
+    const state = await prepareSchedules(db, scope('first'), 10 * DAY, 100, null)
     const reserved = await reserveScheduledWork(
       db, scope('first'), 10 * DAY, options('first-seen', 2),
     )
@@ -119,19 +125,30 @@ describeDb('durable scheduled work (postgres)', () => {
       period: 1,
       attemptCount: 2,
     })
-  })
-
-  it('reclaims an expired crash claim with the same job and a new token', async () => {
-    await register('crash')
-    const first = await reserveScheduledWork(db, scope('crash'), 2 * DAY, options('crashed'))
     await db.execute(sql`
       UPDATE sim.scheduled_work SET claim_expires_at = 0
-      WHERE work_id IN (${first.memory!.workId}, ${first.soul!.workId})`)
-
-    const retry = await reserveScheduledWork(db, scope('crash'), 4 * DAY, options('reclaimer'))
-    expect(retry.memory).toMatchObject({ workId: first.memory!.workId, attemptCount: 2 })
-    expect(retry.memory!.claimToken).not.toBe(first.memory!.claimToken)
-    expect(retry.soul).toMatchObject({ workId: first.soul!.workId, attemptCount: 2 })
+      WHERE work_id IN (${retry.memory!.workId}, ${retry.soul!.workId})`)
+    const reclaimed = await reserveScheduledWork(
+      db, scope('release'), 4 * DAY, options('reclaimer'),
+    )
+    expect(reclaimed.memory).toMatchObject({ workId: first.memory!.workId, attemptCount: 3 })
+    expect(reclaimed.memory!.claimToken).not.toBe(retry.memory!.claimToken)
+    expect(reclaimed.soul).toMatchObject({ workId: first.soul!.workId, attemptCount: 3 })
+    expect(reclaimed.soul!.claimToken).not.toBe(retry.soul!.claimToken)
+    expect(await commitMemoryWork(db, scope('release'), reclaimed.memory!, {
+      stage: 'child', body: 'I learned to cook.',
+    })).toBe(true)
+    expect(await commitSoulWork(db, scope('release'), reclaimed.soul!, 'I try new things.'))
+      .toBe(true)
+    const committed = await db.execute(sql`
+      SELECT memory_flush_period, memory_window_start_ticks,
+             soul_reflection_period, soul_reflection_at_ticks, soul
+      FROM sim.config WHERE player_id = ${PLAYER} AND sim_id = 'release'`)
+    expect(committed[0]).toMatchObject({
+      memory_flush_period: 1, memory_window_start_ticks: String(2 * DAY),
+      soul_reflection_period: 1, soul_reflection_at_ticks: String(2 * DAY),
+      soul: 'I try new things.',
+    })
   })
 
   it('allows only one concurrent owner per due lane', async () => {
@@ -148,28 +165,6 @@ describeDb('durable scheduled work (postgres)', () => {
     expect(rows).toMatchObject([{ lane: 'memory', n: 1 }, { lane: 'soul', n: 1 }])
   })
 
-  it('commits content and each visible schedule boundary atomically', async () => {
-    await register('commit')
-    const due = await reserveScheduledWork(db, scope('commit'), 2 * DAY, options('commit'))
-    expect(await commitMemoryWork(db, scope('commit'), due.memory!, {
-      stage: 'child', body: 'I learned to cook.',
-    })).toBe(true)
-    expect(await commitSoulWork(db, scope('commit'), due.soul!, 'I take care with new things.'))
-      .toBe(true)
-
-    const rows = await db.execute(sql`
-      SELECT memory_flush_period, memory_window_start_ticks,
-             soul_reflection_period, soul_reflection_at_ticks, soul
-      FROM sim.config WHERE player_id = ${PLAYER} AND sim_id = 'commit'`)
-    expect(rows[0]).toMatchObject({
-      memory_flush_period: 1,
-      memory_window_start_ticks: String(2 * DAY),
-      soul_reflection_period: 1,
-      soul_reflection_at_ticks: String(2 * DAY),
-      soul: 'I take care with new things.',
-    })
-  })
-
   it('partitions decisions sharing a boundary tick with a durable id cursor', async () => {
     const simId = 'cursor'
     await registerSim(db, 'schedule-owner', { playerId: PLAYER, simId }, {})
@@ -184,32 +179,21 @@ describeDb('durable scheduled work (postgres)', () => {
       inputStartDecisionId: beforeWindow,
       inputEndDecisionId: firstAtBoundary,
     })
-    const firstWindow = await loadRecentLife(
-      db,
-      { playerId: PLAYER, simId },
-      {
-        sinceAbsTicks: due.memory!.windowStartTicks,
-        upToAbsTicks: due.memory!.windowEndTicks,
-        afterDecisionId: due.memory!.inputStartDecisionId,
-        throughDecisionId: due.memory!.inputEndDecisionId,
-      },
+    const firstWindow = await recent(
+      simId, due.memory!.windowStartTicks, due.memory!.windowEndTicks,
+      due.memory!.inputStartDecisionId, due.memory!.inputEndDecisionId,
     )
     expect(firstWindow.map((entry) => entry.action)).toEqual(['First at boundary'])
     expect(await commitMemoryWork(db, scope(simId), due.memory!, {
       stage: 'child', body: 'I reached the boundary.',
     })).toBe(true)
+    const cursor = await db.execute(sql`
+      SELECT memory_cursor_id FROM sim.config
+      WHERE player_id = ${PLAYER} AND sim_id = ${simId}`)
+    expect(cursor[0]).toMatchObject({ memory_cursor_id: String(firstAtBoundary) })
 
     const secondAtBoundary = await insertDecision(simId, 'Second at boundary', DAY)
-    const liveWindow = await loadRecentLife(
-      db,
-      { playerId: PLAYER, simId },
-      {
-        sinceAbsTicks: DAY,
-        upToAbsTicks: DAY,
-        afterDecisionId: firstAtBoundary,
-        throughDecisionId: secondAtBoundary,
-      },
-    )
+    const liveWindow = await recent(simId, DAY, DAY, firstAtBoundary, secondAtBoundary)
     expect(liveWindow.map((entry) => entry.action)).toEqual(['Second at boundary'])
   })
 
@@ -238,10 +222,10 @@ describeDb('durable scheduled work (postgres)', () => {
       memory_stage: 2,
     })
     const staleWork = await db.execute(sql`
-      SELECT state FROM sim.scheduled_work WHERE work_id = ${future.memory!.workId}`)
+      SELECT state
+      FROM sim.scheduled_work WHERE work_id = ${future.memory!.workId}`)
     expect(staleWork[0]).toMatchObject({ state: 'pending' })
-    expect((await loadMemories(db, { playerId: PLAYER, simId: 'rewind' })))
-      .toHaveLength(4)
+    expect(await loadMemories(db, { playerId: PLAYER, simId: 'rewind' })).toHaveLength(4)
 
     const rebased = await prepareSchedules(db, scope('rewind'), 3 * DAY, 300, 1)
     expect(rebased).toMatchObject({
@@ -262,37 +246,78 @@ describeDb('durable scheduled work (postgres)', () => {
     const config = await db.execute(sql`
       SELECT memory_stage, stage_start_ticks
       FROM sim.config WHERE player_id = ${PLAYER} AND sim_id = 'rewind'`)
-    expect(config[0]).toMatchObject({ memory_stage: 1, stage_start_ticks: String(3 * DAY) })
+    expect(config[0]).toMatchObject({
+      memory_stage: 1,
+      stage_start_ticks: String(3 * DAY),
+    })
     expect((await loadMemories(db, { playerId: PLAYER, simId: 'rewind' }))
       .map((memory) => memory.body)).toEqual(['shared period', 'shared stage'])
 
     const replacementId = await insertDecision('rewind', 'Replacement decision', 3 * DAY)
-    const replacement = await loadRecentLife(
-      db,
-      { playerId: PLAYER, simId: 'rewind' },
-      {
-        sinceAbsTicks: 3 * DAY,
-        upToAbsTicks: 3 * DAY,
-        afterDecisionId: discardedCursor,
-        throughDecisionId: replacementId,
-      },
+    const replacement = await recent(
+      'rewind', 3 * DAY, 3 * DAY, discardedCursor, replacementId,
     )
     expect(replacement.map((entry) => entry.action)).toEqual(['Replacement decision'])
   })
 
-  it('rejects an unknown memory kind at the fresh schema boundary', async () => {
-    await registerSim(db, 'schedule-owner', { playerId: PLAYER, simId: 'invalid-kind' }, {})
-    await expect(db.execute(sql`
-      INSERT INTO sim.memory (player_id, sim_id, kind, stage, body, period, abs_ticks)
-      VALUES (${PLAYER}, 'invalid-kind', 'weekly', 'adult', 'ambiguous memory', 1, ${DAY})`))
-      .rejects.toThrow()
+  it.each([
+    ['after', 5 * DAY, false],
+    ['before', 3 * DAY, true],
+  ] as const)('%s-boundary teen rewind preserves exact aspiration ownership', async (
+    boundary, rewindTicks, canceled,
+  ) => {
+    const simId = `teen-${boundary}`
+    await register(simId)
+    const longMemory = { ...options('regular-soul', 2), memoryIntervalTicks: 100 * DAY }
+    const reserveTeen = (owner: string, ticks: number) =>
+      reserveScheduledWork(db, scope(simId), ticks, {
+        ...options(owner, 3), memoryIntervalTicks: 100 * DAY, soulIntervalTicks: 100 * DAY })
+    await prepareSchedules(db, scope(simId), DAY, 150, 2)
+    const unrelated = await reserveScheduledWork(db, scope(simId), DAY, longMemory)
+
+    await prepareSchedules(db, scope(simId), 2 * DAY, 200, 3)
+    const firstStage = await reserveTeen('first-teen-transition', 2 * DAY)
+    const unrelatedRow = await db.execute(sql`
+      SELECT depends_on_work_id FROM sim.scheduled_work WHERE work_id = ${unrelated.soul!.workId}`)
+    expect(unrelatedRow[0]).toMatchObject({ depends_on_work_id: null })
+    expect(await commitSoulWork(db, scope(simId), unrelated.soul!, 'I reflect on childhood.'))
+      .toBe(true)
+    expect((await reserveTeen('blocked-teen-reflection', 2 * DAY)).soul).toBeNull()
+    expect(await commitStageWork(db, scope(simId), firstStage.stage!, null)).toBe(true)
+    await prepareSchedules(db, scope(simId), 4 * DAY, 225, 3)
+    const forced = await reserveTeen('forced-teen-reflection', 4 * DAY)
+    expect(forced.soul).toMatchObject({ dependsOnWorkId: firstStage.stage!.workId })
+    expect(await commitSoulWork(
+      db, scope(simId), forced.soul!, 'I want to shape a creative life.',
+    )).toBe(true)
+    await db.execute(sql`
+      UPDATE sim.scheduled_work SET aspiration_applied = true
+      WHERE work_id = ${forced.soul!.workId}`)
+
+    await prepareSchedules(db, scope(simId), 8 * DAY, 250, 3)
+    await prepareSchedules(db, scope(simId), rewindTicks, 300, 3)
+    const owned = await db.execute(sql`
+      SELECT state, aspiration_applied FROM sim.scheduled_work
+      WHERE work_id = ${forced.soul!.workId}`)
+    expect(owned[0]).toMatchObject({
+      state: canceled ? 'canceled' : 'completed', aspiration_applied: true,
+    })
+    const replacement = await reserveTeen('replacement-teen-reflection', rewindTicks)
+    if (!canceled) {
+      expect(replacement.soul).toBeNull()
+      return
+    }
+    expect(replacement.stage).toBeNull()
+    expect(replacement.soul).toMatchObject({ dependsOnWorkId: firstStage.stage!.workId })
+    expect(replacement.soul!.workId).not.toBe(forced.soul!.workId)
   })
 
-  it('rejects every incomplete memory-stage shape at the fresh schema boundary', async () => {
+  it('rejects invalid memory, config, and aspiration-work shapes at the schema boundary', async () => {
     await registerSim(db, 'schedule-owner', { playerId: PLAYER, simId: 'invalid-shape' }, {})
     await expect(db.execute(sql`
-      UPDATE sim.config SET memory_stage = 2
-      WHERE player_id = ${PLAYER} AND sim_id = 'invalid-shape'`)).rejects.toThrow()
+      INSERT INTO sim.memory (player_id, sim_id, kind, stage, body, period, abs_ticks)
+      VALUES (${PLAYER}, 'invalid-shape', 'weekly', 'adult', 'bad kind', 1, ${DAY})`))
+      .rejects.toThrow()
     await expect(db.execute(sql`
       INSERT INTO sim.memory (player_id, sim_id, kind, stage, body, period, abs_ticks)
       VALUES (${PLAYER}, 'invalid-shape', 'period', 'grownup', 'bad stage', 1, ${DAY})`))
@@ -309,6 +334,19 @@ describeDb('durable scheduled work (postgres)', () => {
       INSERT INTO sim.memory (player_id, sim_id, kind, stage, body, period, abs_ticks)
       VALUES (${PLAYER}, 'invalid-shape', 'stage', 'adult', 'missing ticks', NULL, NULL)`))
       .rejects.toThrow()
+    await expect(db.execute(sql`
+      INSERT INTO sim.memory (player_id, sim_id, kind, stage, body, period, abs_ticks)
+      VALUES (${PLAYER}, 'invalid-shape', 'stage', 'adult', 'negative ticks', NULL, -1)`))
+      .rejects.toThrow()
+    await expect(db.execute(sql`
+      UPDATE sim.config SET memory_stage = 2
+      WHERE player_id = ${PLAYER} AND sim_id = 'invalid-shape'`)).rejects.toThrow()
+    await expect(db.execute(sql`
+      INSERT INTO sim.scheduled_work
+        (player_id, sim_id, lane, kind, phase, window_start_ticks, window_end_ticks,
+         input_start_ticks, input_start_decision_id, input_end_decision_id, aspiration_applied)
+      VALUES (${PLAYER}, 'invalid-shape', 'memory', 'memory_period', 'generate', 0, ${DAY},
+              0, 0, 0, true)`)).rejects.toThrow()
   })
 
   it('persists final-period and stage-summary as two retryable phases', async () => {
@@ -339,8 +377,6 @@ describeDb('durable scheduled work (postgres)', () => {
       memory_flush_period: 1,
       memory_window_start_ticks: String(8 * DAY),
     })
-
-    // Simulate a blank/error after the final-period commit. The next attempt must not regenerate it.
     await releaseScheduledWork(db, summaryPhase!)
     const retry = await reserveScheduledWork(db, scope('stage'), 9 * DAY, options('stage-retry', 3))
     expect(retry.stage).toMatchObject({
@@ -365,23 +401,21 @@ describeDb('durable scheduled work (postgres)', () => {
     const memories = await db.execute(sql`
       SELECT kind FROM sim.memory WHERE player_id = ${PLAYER} AND sim_id = 'stage' ORDER BY id`)
     expect(memories).toMatchObject([{ kind: 'period' }, { kind: 'stage' }])
-  })
 
-  it('commits a one-day stage boundary without fabricating a summary', async () => {
     await register('short')
-    const due = await reserveScheduledWork(db, scope('short'), DAY, options('short-age-up', 3))
-    expect(due.stage).toMatchObject({ phase: 'stage_summary', fromStage: 2, toStage: 3 })
-    expect(await commitStageWork(db, scope('short'), due.stage!, null)).toBe(true)
-    const config = await db.execute(sql`
+    const short = await reserveScheduledWork(db, scope('short'), DAY, options('short-age-up', 3))
+    expect(short.stage).toMatchObject({ phase: 'stage_summary', fromStage: 2, toStage: 3 })
+    expect(await commitStageWork(db, scope('short'), short.stage!, null)).toBe(true)
+    const shortConfig = await db.execute(sql`
       SELECT memory_stage, stage_start_ticks, memory_window_start_ticks
       FROM sim.config WHERE player_id = ${PLAYER} AND sim_id = 'short'`)
-    expect(config[0]).toMatchObject({
+    expect(shortConfig[0]).toMatchObject({
       memory_stage: 3,
       stage_start_ticks: String(DAY),
       memory_window_start_ticks: String(DAY),
     })
-    const memories = await db.execute(sql`
+    const shortMemories = await db.execute(sql`
       SELECT 1 FROM sim.memory WHERE player_id = ${PLAYER} AND sim_id = 'short'`)
-    expect(memories).toHaveLength(0)
+    expect(shortMemories).toHaveLength(0)
   })
 })

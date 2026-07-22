@@ -49,6 +49,7 @@ describe('PostgresSink run attribution', () => {
     dedupeKey: null,
     onLot: true,
     gameSpeed: 1,
+    urgent: false,
     payload: {},
     actions: null,
     actionsHealth: { status: 'ready', reasons: [] },
@@ -114,6 +115,7 @@ describe('PostgresSink run attribution', () => {
     game_time: { sim_day: 2, sim_hour: 9, abs_ticks: 100 },
     on_lot: true,
     game_speed: 1,
+    urgent: false,
     payload: {},
     sim_context: {
       sim_name: 'Location Sim',
@@ -164,6 +166,7 @@ describe('PostgresSink run attribution', () => {
         simId,
         eventId: 'event-a',
         type: 'heartbeat',
+        urgent: true,
         runIdentity: identity({
           provider: 'provider-a', model: 'model-a', params: { menuLimit: 8 }, codeVersion: 'code-a',
         }),
@@ -180,13 +183,14 @@ describe('PostgresSink run attribution', () => {
     ])
 
     const rows = await db.execute(sql`
-      SELECT e.event_id, r.provider, r.model, r.params, r.code_version
+      SELECT e.event_id, e.urgent, r.provider, r.model, r.params, r.code_version
       FROM research.game_event e
       JOIN research.run r ON r.run_id = e.run_id
       JOIN research.sim s ON s.sim_uid = e.sim_uid
       WHERE s.player_id = ${playerId}
       ORDER BY e.event_id`) as unknown as {
         event_id: string
+        urgent: boolean
         provider: string
         model: string
         params: Record<string, unknown>
@@ -195,11 +199,11 @@ describe('PostgresSink run attribution', () => {
 
     expect(rows).toEqual([
       {
-        event_id: 'event-a', provider: 'provider-a', model: 'model-a',
+        event_id: 'event-a', urgent: true, provider: 'provider-a', model: 'model-a',
         params: { menuLimit: 8 }, code_version: 'code-a',
       },
       {
-        event_id: 'event-b', provider: 'provider-b', model: 'model-b',
+        event_id: 'event-b', urgent: false, provider: 'provider-b', model: 'model-b',
         params: { menuLimit: 16 }, code_version: 'code-b',
       },
     ])

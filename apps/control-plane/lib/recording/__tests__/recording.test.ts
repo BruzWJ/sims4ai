@@ -31,6 +31,7 @@ import {
   type TraceWorld,
 } from '../trace'
 import { BufferedRecorder } from '../buffered'
+import { configDigest } from '../run'
 import { QueueRecorder, type Recorder } from '../writer'
 
 const callMeta = (over: Partial<CallMeta> = {}): CallMeta => ({
@@ -177,6 +178,7 @@ const body = (over: BodyOverrides = {}): TraceBody => {
     game_time: { sim_day: 3, sim_hour: 14, abs_ticks: 999 },
     on_lot: true,
     game_speed: 1,
+    urgent: false,
     payload: {},
     available_actions: [action()],
     available_actions_health: { status: 'ready', reasons: [] },
@@ -196,6 +198,7 @@ const eventFact = (over: Partial<EventRecordInit> = {}) => eventRecord({
   dedupeKey: null,
   onLot: true,
   gameSpeed: 1,
+  urgent: false,
   payload: {},
   actions: null,
   actionsHealth: { status: 'ready', reasons: [] },
@@ -550,8 +553,10 @@ describe('non-finite numbers (B4)', () => {
     expect(obs?.needs).toEqual({ hunger: 42, energy: 60 })
   })
 
-  it('stable-stringifies with sorted keys, so identical state hashes identically', () => {
+  it('stable-stringifies run inputs canonically and rejects failed canonicalization', () => {
     expect(stableStringify({ b: 1, a: { d: 2, c: 3 } })).toBe(stableStringify({ a: { c: 3, d: 2 }, b: 1 }))
+    const broken = new Proxy({}, { ownKeys() { throw new Error('broken input') } })
+    expect(() => configDigest({ params: broken })).toThrow('not serializable')
   })
 })
 
@@ -675,7 +680,7 @@ describe('completeness (D1, D2)', () => {
     const runIdentity = {
       provider: 'openrouter',
       model: 'served/model',
-      configDigest: 'config-digest',
+      configDigest: 'd'.repeat(64),
       params: { temperature: 0.7 },
       codeVersion: null,
     }
@@ -813,6 +818,7 @@ describe('completeness (D1, D2)', () => {
       game_time: { sim_day: null, sim_hour: 22, abs_ticks: 44 },
       on_lot: false,
       game_speed: 3,
+      urgent: true,
     }), silent)
     trace.begin()
     trace.decision('noop')
@@ -822,6 +828,7 @@ describe('completeness (D1, D2)', () => {
       type: 'action_result',
       onLot: false,
       gameSpeed: 3,
+      urgent: true,
       clock: { simDay: null, simHour: 22, absTicks: 44 },
     })
   })

@@ -23,6 +23,10 @@ class MakeEspressoSuperInteraction:   # real affordances are tuned classes; __na
 class _AOP:
     """The exact public AffordanceObjectPair fields used by the target EA build."""
     def __init__(self, aff, target, *, parameters=None, super_affordance=None):
+        if not hasattr(aff, "potential_pie_menu_sub_interactions_gen"):
+            aff.potential_pie_menu_sub_interactions_gen = classmethod(
+                lambda _cls, _target, _context, _scoring_gsi_handler=None, **_kwargs: (),
+            )
         self.affordance = aff
         self.target = target
         self.super_affordance = super_affordance or aff
@@ -607,76 +611,66 @@ def _vec(x):
     return type("V", (), {"x": float(x), "z": 0.0})()
 
 
-def test_snapshot_enumerates_a_component_only_affordance(monkeypatch):
-    # An object whose interaction lives ONLY in a component: NO _super_affordances, but
-    # potential_interactions yields it. The old _super_affordances-only walk returned nothing for it.
-    class ListenToStereo:
-        __name__ = "ListenToStereo"
-        guid64 = 2001
+def test_component_pie_leaves_use_the_exact_aop_pipeline(monkeypatch):
+    class Recipe:
+        guid64 = 2101
+        get_name = staticmethod(lambda _target, _context, recipe=None: "Cook %s" % recipe)
 
-    class Stereo:
-        id = 55
-        def potential_interactions(self, ctx):
-            return iter([_AOP(ListenToStereo, self)])
+    class Choice:
+        guid64 = 2100
 
+        @classmethod
+        def potential_pie_menu_sub_interactions_gen(cls, target, context, _gsi=None, **parameters):
+            target.expansion = parameters
+            target.leaves = tuple(
+                _AOP(Recipe, target, parameters={"recipe": recipe})
+                for recipe in ("soup", "cake")
+            )
+            return tuple((leaf, object()) for leaf in target.leaves)
+
+    class BrokenChoice:
+        guid64 = 2102
+
+        @classmethod
+        def potential_pie_menu_sub_interactions_gen(cls, *_args, **_kwargs):
+            raise RuntimeError("picker failed")
+
+    class Station:
+        def __init__(self, ident, affordance):
+            self.id = ident
+            self.affordance = affordance
+
+        def potential_interactions(self, _context):
+            return iter((_AOP(self.affordance, self, parameters={"surface": "object"}),))
+
+    station = Station(56, Choice)
+    objects = [station]
     sim = _SimInstance([])
-    _stub_game(monkeypatch, objects=[Stereo()])
+    _stub_game(monkeypatch, objects=objects)
     aa, _te, gt = _fresh_modules()
-    stop, t = _drain(gt)
-    try:
-        actions = aa.snapshot(_sim_info(sim))["available_actions"]
-    finally:
-        stop.set(); t.join(timeout=1)
-    # The stereo has no _super_affordances at all, so any action proves potential_interactions was used.
-    assert len(actions) >= 1
-    assert any("Listen" in a["label"] for a in actions)
-
-
-def test_component_aop_is_retested_and_executed_intact(monkeypatch):
-    class ListenToStereo:
-        __name__ = "ListenToStereo"
-        guid64 = 2001
-
-    contexts = []
-
-    class Stereo:
-        id = 55
-
-        def __init__(self):
-            self.aop = _AOP(ListenToStereo, self, parameters={"channel": 7})
-
-        def potential_interactions(self, _ctx):
-            return iter((self.aop,))
-
-    stereo = Stereo()
-    sim = _SimInstance([])
-    _stub_game(monkeypatch, objects=[stereo])
-    aa, _te, gt = _fresh_modules()
-
-    def fresh_context(_sim, _preempt, **_kwargs):
-        context = types.SimpleNamespace(sim=sim)
-        contexts.append(context)
-        return context
-
-    monkeypatch.setattr(aa, "_autonomy_context", fresh_context)
     stop, thread = _drain(gt)
     try:
-        action = next(a for a in aa.snapshot(_sim_info(sim))["available_actions"]
-                      if "Listen" in a["label"])
+        snapshot = aa.snapshot(_sim_info(sim))
+        labels = {action["label"]: action for action in snapshot["available_actions"]}
+        assert {"Choice", "Cook soup", "Cook cake"} == set(labels)
+        assert labels["Cook soup"]["id"] != labels["Cook cake"]["id"]
+        assert station.expansion == {"surface": "object"}
+        out = aa.execute_on_thread(
+            _sim_info(sim), labels["Cook cake"]["id"],
+            dispatch_id="00000000-0000-4000-8000-000000000206", preempt=False,
+        )
+        assert out["status"] == "acted"
+        assert sim._pushed[0][0:2] == (Recipe, station)
+        assert sim._pushed[0][3] == {"recipe": "cake"}
+
+        objects[:] = [Station(57, BrokenChoice)]
+        aa._last_snapshot.clear()
+        broken = aa.snapshot(_sim_info(sim))
     finally:
         stop.set(); thread.join(timeout=1)
 
-    out = aa.execute_on_thread(
-        _sim_info(sim), action["id"], dispatch_id="00000000-0000-4000-8000-000000000204", preempt=False
-    )
-
-    assert out["status"] == "acted"
-    assert [call[2] for call in sim.test_calls] == contexts
-    assert len(sim._pushed) == 1
-    assert sim._pushed[0][0:2] == (ListenToStereo, stereo)
-    assert sim._pushed[0][2] is contexts[1]
-    assert sim._pushed[0][3] == {"channel": 7}
-    assert stereo.aop.executions[0][0] is contexts[1]
+    assert any(action["label"] == "Broken Choice" for action in broken["available_actions"])
+    assert "pie_menu_sub_interactions_failed" in broken["available_actions_health"]["reasons"]
 
 
 def test_aop_id_covers_tuning_target_super_relationship_and_canonical_parameters(monkeypatch):
