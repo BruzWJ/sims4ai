@@ -708,7 +708,7 @@ def _get_world_state():
             if now:
                 out["sim_time"] = "%02d:%02d" % (now.hour(), now.minute())
                 day = int(now.day())
-                if day >= 0:
+                if 0 <= day <= 6:
                     out["day"] = day
                 try:
                     ticks = int(now.absolute_ticks())

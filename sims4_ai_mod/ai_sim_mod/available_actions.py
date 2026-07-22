@@ -187,13 +187,6 @@ def _aop_identity(aop):
     ]
 
 
-def _aop_id(aop):
-    identity = _aop_identity(aop)
-    if identity is None:
-        return None
-    return _stable_id("aop", json.dumps(identity, sort_keys=True, separators=(",", ":")))
-
-
 def _autonomy_context(sim, preempt, pick=None, group_id=None):
     """Build the one user-directed context used to test and execute model-selected AOPs."""
     try:
@@ -751,6 +744,12 @@ def _gather(sim_info, limit):
         def _record(affordance, target, aop):
             if aop is None:
                 _mark_incomplete(scan_state, "exact_aop_contract_unavailable")
+                return
+            try:
+                if not aop.affordance.allow_user_directed:
+                    return
+            except Exception:
+                _mark_incomplete(scan_state, "allow_user_directed_unavailable")
                 return
             identity = _aop_identity(aop)
             if identity is None:

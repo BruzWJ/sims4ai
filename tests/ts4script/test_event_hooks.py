@@ -154,12 +154,14 @@ def test_per_type_interval_is_dynamic_and_per_sim():
     assert eh.emit(novel, sim_info=b, now=120.0) is True
 
 
-def test_urgent_and_queue_idle_bypass_per_sim_pacing():
-    a = _Info("1001")
+def test_urgent_bypasses_type_debounce_but_not_the_per_sim_floor():
+    a, b = _Info("1001"), _Info("1002")
 
-    assert eh.emit("mood_change", sim_info=a, now=100.0) is True
-    assert eh.emit("fire_started", sim_info=a, now=101.0, urgent=True) is True
-    assert eh.emit("queue_idle", sim_info=a, now=102.0) is True
+    assert eh.emit("fire_started", sim_info=a, now=100.0, urgent=True) is True
+    assert eh.emit("fire_started", sim_info=a, now=101.0, urgent=True) is False
+    assert eh.emit("fire_started", sim_info=a, now=108.0, urgent=True) is True
+    assert eh.emit("fire_started", sim_info=b, now=101.0, urgent=True) is True
+    assert eh.emit("queue_idle", sim_info=a, now=109.0) is True
 
 
 def test_suppression_blocks_even_urgent_emission():
@@ -177,7 +179,7 @@ def test_emit_requires_an_explicit_sim_even_when_a_roster_exists():
 
 def test_build_event_uses_the_captured_snapshot_object():
     scope = {"player_id": "player-00000000000000000000000000000001", "sim_id": "1"}
-    ctx = _context(day=13, sim_time="14:30", game_speed=2, abs_ticks=999, on_lot=False)
+    ctx = _context(day=6, sim_time="14:30", game_speed=2, abs_ticks=999, on_lot=False)
     snapshot = {
         "available_actions": [{"id": "eat", "label": "Eat"}],
         "available_actions_health": {"status": "partial", "reasons": ["nearby_action_cap"]},
@@ -188,7 +190,7 @@ def test_build_event_uses_the_captured_snapshot_object():
     )
 
     assert ev["type"] == "need_critical"
-    assert ev["game_time"] == {"sim_day": 13, "sim_hour": 14, "abs_ticks": 999}
+    assert ev["game_time"] == {"sim_day": 6, "sim_hour": 14, "abs_ticks": 999}
     assert ev["scope"] == scope
     assert ev["on_lot"] is False
     assert ev["game_speed"] == 2

@@ -90,13 +90,16 @@ def test_build_context_dict_has_required_keys(fake_sims4):
     assert "current_action" in ctx
 
 
-def test_world_clock_uses_one_numeric_current_shape_without_weekday_capping(
-        fake_sims4, monkeypatch):
+@pytest.mark.parametrize("day, expected", [
+    (0, 0), (6, 6), (7, None), (13, None), (-1, None),
+])
+def test_world_clock_accepts_only_canonical_weekdays(
+        fake_sims4, monkeypatch, day, expected):
     import ai_sim_mod.sim_context as sc
     importlib.reload(sc)
 
     now = type("Now", (), {
-        "day": lambda self: 13,
+        "day": lambda self: day,
         "hour": lambda self: 7,
         "minute": lambda self: 5,
         "absolute_ticks": lambda self: 987654,
@@ -113,7 +116,7 @@ def test_world_clock_uses_one_numeric_current_shape_without_weekday_capping(
 
     world = sc._get_world_state()
 
-    assert world["day"] == 13
+    assert world["day"] == expected
     assert world["sim_time"] == "07:05"
     assert world["abs_ticks"] == 987654
     assert world["game_speed"] == 3

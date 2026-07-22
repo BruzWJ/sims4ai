@@ -6,8 +6,8 @@
 # `available_actions.describe` — the same function that names the actions the agent may take. So
 # what the Sim can do and what the Sim notices are one vocabulary, produced by one piece of code.
 #
-# Routine emission is debounced per Sim and per dynamic event type; urgent events and the
-# queue-idle consequence bypass that pacing. Zone teardown suppresses emission immediately.
+# Routine emission is debounced per Sim and per dynamic event type. Urgent events bypass only the
+# per-type debounce; the queue-idle consequence bypasses all pacing. Zone teardown suppresses it.
 # Returned tool calls are executed via tool_executor, which marshals game-state mutations onto
 # the simulation thread.
 
@@ -42,7 +42,6 @@ _PER_SIM_FLOOR_S = 8.0
 # How far away something can happen and still be noticed, in metres. A Sim cannot react to a
 # conversation two houses over, and enumeration reaches every Sim in the zone.
 _NOTICE_RADIUS_M = 12.0
-_DEFAULT_MIN_INTERVAL_S = 30.0
 
 _LOCK = threading.Lock()
 _SUPPRESSED = False
@@ -103,40 +102,20 @@ def driven():
     return []
 
 
-def _min_interval(etype):
-    # Same floor for every type. An event the mod has never seen before is throttled exactly like
-    # one it has, which is the point: nothing needs registering to behave correctly.
-    return _DEFAULT_MIN_INTERVAL_S
-
-
-def _sim_key(sim_info):
-    try:
-        return sim_context.wire_sim_id(sim_info)
-    except Exception:
-        return None
-
-
-def _should_emit(etype, now, sim_key="?", urgent=False):
+def _should_emit(etype, now, sim_key, urgent=False):
     if _SUPPRESSED:
         return False
-    if urgent or etype == "queue_idle":
+    if etype == "queue_idle":
         return True
-    # NO global gap here. Pacing is per-Sim; a global minimum gap makes the household take turns,
-    # and it also blocked `emit_all`, whose N emits share one timestamp by construction. Flood
-    # protection lives at the world hook instead (`_hook_allowed`), which is where the unbounded
-    # burst actually originates.
     s = _last_emit_by_sim.get(sim_key)
     if s is not None and now - s < _PER_SIM_FLOOR_S:
         return False
+    if urgent:
+        return True
     last = _last_emit_by_type.get((sim_key, etype))
-    if last is not None and now - last < _min_interval(etype):
+    if last is not None and now - last < 30.0:
         return False
     return True
-
-
-def _mark_emitted(etype, now, sim_key="?"):
-    _last_emit_by_sim[sim_key] = now
-    _last_emit_by_type[(sim_key, etype)] = now
 
 
 def _build_event(
@@ -227,13 +206,15 @@ def emit(etype, payload=None, sim_info=None, now=None, urgent=False, dedupe_key=
     zone_generation = game_thread.generation()
     if zone_generation is None:
         return False
-    key = _sim_key(sim_info)
-    if key is None:
+    try:
+        key = sim_context.wire_sim_id(sim_info)
+    except Exception:
         return False
     with _LOCK:
         if not _should_emit(etype, now, key, urgent):
             return False
-        _mark_emitted(etype, now, key)
+        _last_emit_by_sim[key] = now
+        _last_emit_by_type[(key, etype)] = now
     ok, captured = game_thread.run_on_sim_thread_sync(
         lambda: (
             _scope_of[0](sim_info) if _scope_of[0] else {},

@@ -27,6 +27,7 @@ class _AOP:
             aff.potential_pie_menu_sub_interactions_gen = classmethod(
                 lambda _cls, _target, _context, _scoring_gsi_handler=None, **_kwargs: (),
             )
+        aff.allow_user_directed = True
         self.affordance = aff
         self.target = target
         self.super_affordance = super_affordance or aff
@@ -547,7 +548,7 @@ def test_component_pie_leaves_use_the_exact_aop_pipeline(monkeypatch):
     assert "pie_menu_sub_interactions_failed" in broken["available_actions_health"]["reasons"]
 
 
-def test_aop_id_covers_tuning_target_super_relationship_and_canonical_parameters(monkeypatch):
+def test_aop_identity_covers_tuning_target_super_relationship_and_canonical_parameters(monkeypatch):
     _stub_game(monkeypatch, objects=[])
     aa, _te, _gt = _fresh_modules()
     target_a = type("Target", (), {"id": 11})()
@@ -583,11 +584,11 @@ def test_aop_id_covers_tuning_target_super_relationship_and_canonical_parameters
         parameters={"picked_item_ids": {3, 9}, "recipe": ["tea", 2]},
     )
 
-    assert aa._aop_id(first) == aa._aop_id(reordered)
-    assert len({
-        aa._aop_id(first), aa._aop_id(changed_parameter),
-        aa._aop_id(changed_super), aa._aop_id(changed_target), aa._aop_id(changed_aop_type),
-    }) == 5
+    identity = aa._aop_identity(first)
+    assert identity == aa._aop_identity(reordered)
+    assert all(identity != aa._aop_identity(changed) for changed in (
+        changed_parameter, changed_super, changed_target, changed_aop_type,
+    ))
 
 
 def test_parameterized_aops_use_the_native_parameter_aware_name_and_category(monkeypatch):
@@ -766,16 +767,21 @@ def test_context_does_not_fall_back_when_user_intent_contract_is_missing(monkeyp
 
 
 def test_aop_contract_does_not_require_sim_level_test_or_push_methods(monkeypatch):
+    class HiddenAffordance:
+        guid64 = 304
+
     class ExactAopSim:
         id = 10
 
         def __init__(self):
             self.aop = _AOP(MakeEspressoSuperInteraction, self)
+            self.hidden = _AOP(HiddenAffordance, self)
+            self.hidden.affordance.allow_user_directed = False
             self.test_calls = []
             self.executed = []
 
         def potential_phone_interactions(self, _context):
-            return iter((self.aop,))
+            return iter((self.aop, self.hidden))
 
         def _test_aop(self, aop, context):
             self.test_calls.append((aop, context))
@@ -794,7 +800,7 @@ def test_aop_contract_does_not_require_sim_level_test_or_push_methods(monkeypatc
     aa._map_navigation_targets = lambda *_args, **_kwargs: []
 
     actions, cache, health = aa._gather(_sim_info(sim), 40)
-    assert len(actions) == 1
+    assert len(actions) == len(cache) == 1
     assert health == {"status": "ready", "reasons": []}
     aa._cache[aa._sim_key(_sim_info(sim))] = cache
     assert _execute_action(
