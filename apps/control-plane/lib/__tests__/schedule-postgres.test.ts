@@ -213,7 +213,7 @@ describeDb('durable scheduled work (postgres)', () => {
         (${PLAYER}, 'rewind', 'stage', 'infant', 'shared stage', NULL, ${DAY})`)
     const discardedCursor = await insertDecision('rewind', 'Discarded future decision', 7 * DAY)
 
-    expect(await prepareSchedules(db, scope('rewind'), 3 * DAY, 150, 1)).toBeNull()
+    expect(await prepareSchedules(db, scope('rewind'), 3 * DAY, 200, 1)).toBeNull()
     const afterStale = await db.execute(sql`
       SELECT schedule_observed_at_ticks, schedule_captured_at, memory_stage
       FROM sim.config WHERE player_id = ${PLAYER} AND sim_id = 'rewind'`)

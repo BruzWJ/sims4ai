@@ -1411,12 +1411,15 @@ describe('independent scheduled memory', () => {
     expect(calls).toBe(2)
   })
 
-  it('starts coincident memory and soul calls before either output is consumed', async () => {
+  it('runs coincident schedules together and charges both before ordinary generation', async () => {
     let scheduledStarted = 0
+    let calls = 0
     let release!: () => void
     const barrier = new Promise<void>((resolve) => { release = resolve })
     const h = harness({
+      spendSince: async () => '0.99996',
       generate: async (_provider, options) => {
+        calls += 1
         const prompt = options.messages[0]?.content ?? ''
         if (prompt.includes('days of your life') || prompt.includes('noticed about yourself')) {
           scheduledStarted += 1
@@ -1425,11 +1428,13 @@ describe('independent scheduled memory', () => {
         }
         return reply({ text: 'I remember enough.' })
       },
-    })
-    await decideEvent(event({
+    }, simConfig({ budgetUsd: '1.0000' }))
+    const result = await decideEvent(event({
       game_time: { sim_day: 1, sim_hour: 0, abs_ticks: 8 * DAY },
     }), h.deps)
     expect(scheduledStarted).toBe(2)
+    expect(calls).toBe(2)
+    expect(wire(result).tool_calls).toEqual([])
   })
 
   it('admits each coincident schedule against the cumulative budget and releases both claims', async () => {
@@ -1451,36 +1456,6 @@ describe('independent scheduled memory', () => {
         expect.objectContaining({ outcome: 'budget', usedLlm: false }),
         expect.objectContaining({ outcome: 'budget', usedLlm: false }),
       ]))
-    expect(wire(result).tool_calls).toEqual([])
-    expect(decision(h)).toMatchObject({ outcome: 'no_actions', usedLlm: false })
-  })
-
-  it('rechecks the ordinary generation after scheduled work consumes the remaining budget', async () => {
-    let spendReads = 0
-    let generations = 0
-    const committed: string[] = []
-    const h = harness({
-      spendSince: async () => (++spendReads === 1 ? '0' : '1.00'),
-      commitMemoryWork: async (_scope, _reservation, memory) => {
-        committed.push(memory.body)
-        return true
-      },
-      generate: async () => {
-        generations += 1
-        return reply({ text: 'I remember cooking with Nina.' })
-      },
-    }, simConfig({
-      budgetUsd: '1.00',
-      soulReflectionAtTicks: 8 * DAY,
-    }))
-
-    const result = await decideEvent(event({
-      game_time: { sim_day: 1, sim_hour: 0, abs_ticks: 8 * DAY },
-    }), h.deps)
-
-    expect(spendReads).toBe(2)
-    expect(generations).toBe(1)
-    expect(committed).toEqual(['I remember cooking with Nina.'])
     expect(wire(result).tool_calls).toEqual([])
     expect(decision(h)).toMatchObject({ outcome: 'no_actions', usedLlm: false })
   })
@@ -1600,8 +1575,9 @@ describe('independent scheduled memory', () => {
     expect(writes).toMatchObject([{ kind: 'stage' }])
   })
 
-  it('writes a final period before the stage summary after at least one flush interval', async () => {
+  it('lets final-period spend block the following stage summary', async () => {
     const writes: { kind?: string }[] = []
+    let calls = 0
     const now = 8 * DAY
     const h = harness({
       commitStageFinalPeriod: async (_scope, reservation, memory) => {
@@ -1612,12 +1588,11 @@ describe('independent scheduled memory', () => {
         if (summary !== null) writes.push({ kind: 'stage', ...summary })
         return true
       },
+      spendSince: async () => '0.99998',
       generate: async (_provider, options) => {
+        calls += 1
         const prompt = options.messages[0]?.content ?? ''
         if (prompt.includes('days of your life')) return reply({ text: 'I made a close friend.' })
-        if (prompt.includes('part of your life is over')) {
-          return reply({ text: 'Friendship became important to me.' })
-        }
         return reply()
       },
     }, simConfig({
@@ -1625,11 +1600,13 @@ describe('independent scheduled memory', () => {
       stageStartTicks: 0,
       memoryWindowStartTicks: 0,
       soulReflectionAtTicks: now,
+      budgetUsd: '1.0000',
     }))
 
     await decideEvent(ageUpEvent(now), h.deps)
 
-    expect(writes).toMatchObject([{ kind: 'period' }, { kind: 'stage' }])
+    expect(writes).toMatchObject([{ kind: 'period' }])
+    expect(calls).toBe(1)
   })
 
   it('offers aspiration only during teen reflection and never latches before game success', async () => {

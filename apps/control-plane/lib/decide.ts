@@ -674,7 +674,9 @@ async function authorizedDecide(
     )
     return result
   }
-  const ctx: DecideCtx = { event, ingress, scope, sim, config, runIdentity, trace, deps }
+  const ctx: DecideCtx = {
+    event, ingress, scope, sim, config, runIdentity, trace, deps, sameRequestSpendUsd: [],
+  }
   return modelDecide(ctx)
 }
 
@@ -856,6 +858,7 @@ interface DecideCtx {
   runIdentity: RunIdentity
   trace: DecisionTrace
   deps: DecideDeps
+  sameRequestSpendUsd: string[]
 }
 
 interface PromptState {
@@ -975,6 +978,7 @@ async function modelDecide(ctx: DecideCtx): Promise<DecideResult> {
     scope,
     requestId: eventId,
     budgetUsd: sim.budgetUsd,
+    sameRequestSpendUsd: ctx.sameRequestSpendUsd,
     deadline: deps.deadline,
     leaseTtlSeconds: config.leaseTtlSeconds,
     spendSince: ports.spendSince,
@@ -1484,19 +1488,26 @@ async function runSchedules(
   const memoryReservation = reserved.memory
     ?? (stage?.phase === 'final_period' ? stage : null)
   const memoryStage = stage?.fromStage ?? ageOrdinal ?? -1
+  const spendLength = ctx.sameRequestSpendUsd.length
+  const memoryCtx = { ...ctx, sameRequestSpendUsd: [...ctx.sameRequestSpendUsd] }
+  const soulCtx = { ...ctx, sameRequestSpendUsd: [...ctx.sameRequestSpendUsd] }
   const memoryTask = memoryReservation === null
     ? Promise.resolve({ committed: false, stage: null })
-    : runMemoryFlush(ctx, apiKey, memoryReservation, memoryStage).catch(async (error) => {
+    : runMemoryFlush(memoryCtx, apiKey, memoryReservation, memoryStage).catch(async (error) => {
       await deps.ports.releaseScheduledWork(memoryReservation)
       throw error
     })
   const soulTask = reserved.soul !== null
-    ? runSoulReflection(ctx, apiKey, visibleMemories, reserved.soul).catch(async (error) => {
+    ? runSoulReflection(soulCtx, apiKey, visibleMemories, reserved.soul).catch(async (error) => {
       await deps.ports.releaseScheduledWork(reserved.soul as ScheduleReservation)
       throw error
     })
     : Promise.resolve([])
   const [memoryResult, soulResult] = await Promise.allSettled([memoryTask, soulTask])
+  ctx.sameRequestSpendUsd.push(
+    ...memoryCtx.sameRequestSpendUsd.slice(spendLength),
+    ...soulCtx.sameRequestSpendUsd.slice(spendLength),
+  )
   const dispatches = soulResult.status === 'fulfilled' ? soulResult.value : []
 
   if (stage !== null) {
@@ -1821,6 +1832,7 @@ async function scheduledGenerate(
     scope,
     requestId: event.event_id,
     budgetUsd: sim.budgetUsd,
+    sameRequestSpendUsd: ctx.sameRequestSpendUsd,
     deadline: deps.deadline,
     leaseTtlSeconds: config.leaseTtlSeconds,
     spendSince: deps.ports.spendSince,
@@ -1859,6 +1871,7 @@ async function scheduledGenerate(
         ...(tools === undefined ? {} : { tools }),
       },
     )
+    if (reply.meta.costUsd !== null) ctx.sameRequestSpendUsd.push(reply.meta.costUsd)
     trace.llmCall({ ...reply.meta }, {
       promptLayers: generation.layers,
       messages: generation.messages,

@@ -162,7 +162,7 @@ describeDb('operational model-call counter (postgres)', () => {
     }, true, 200, 2000)
     await recordModHealth(db, scope, 'health-stale', {
       zone_generation: 4, healthy: false, components: {}, errors: ['delayed request'],
-    }, false, 150, 1500)
+    }, false, 150, 2000)
 
     const rows = await db.execute(sql`
       SELECT event_id, zone_generation, healthy, snapshot, abs_ticks, captured_at

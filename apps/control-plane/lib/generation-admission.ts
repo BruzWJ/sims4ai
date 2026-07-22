@@ -16,6 +16,7 @@ export interface GenerationAdmissionInput {
   scope: Scope
   requestId: string
   budgetUsd: string | null
+  sameRequestSpendUsd: readonly string[]
   deadline: RequestDeadline
   leaseTtlSeconds: number
   spendSince(scope: Scope, since: number): Promise<string>
@@ -28,7 +29,9 @@ export async function admitGeneration(
 ): Promise<GenerationAdmission> {
   if (input.budgetUsd !== null) {
     try {
-      if (exceedsBudget(await input.spendSince(input.scope, 0), input.budgetUsd)) {
+      if (exceedsBudget(
+        await input.spendSince(input.scope, 0), input.budgetUsd, ...input.sameRequestSpendUsd,
+      )) {
         return { kind: 'budget', error: 'cumulative USD budget reached' }
       }
     } catch (error) {

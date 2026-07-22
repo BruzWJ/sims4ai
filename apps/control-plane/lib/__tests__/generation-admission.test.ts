@@ -7,6 +7,7 @@ const base = () => ({
   scope: ['player', 'sim'] as const,
   requestId: 'request',
   budgetUsd: '2.00' as string | null,
+  sameRequestSpendUsd: [] as string[],
   deadline: createRequestDeadline(60_000),
   leaseTtlSeconds: 30,
   spendSince: vi.fn(async () => '1.00'),

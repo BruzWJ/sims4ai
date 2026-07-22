@@ -189,7 +189,7 @@ export async function recordModHealth(
       abs_ticks = EXCLUDED.abs_ticks,
       captured_at = EXCLUDED.captured_at,
       updated_at = EXCLUDED.updated_at
-    WHERE sim.mod_health.captured_at <= EXCLUDED.captured_at`)
+    WHERE sim.mod_health.captured_at < EXCLUDED.captured_at`)
 }
 
 /**
@@ -490,17 +490,7 @@ export async function llmCallsLastHour(db: Db, scope: Scope): Promise<number> {
   return Number((rows[0] as { n: number } | undefined)?.n ?? 0)
 }
 
-/**
- * What this Sim has spent, in USD, since `since` (epoch seconds).
- *
- * Reads `research.llm_call`, which is the single source of truth for cost — the operational
- * counter deliberately stores only timestamps (A1/A4). That means this figure can lag by up to
- * one writer flush interval, which is why it gates a CUMULATIVE budget (a slow-moving number)
- * and not the per-hour call cap (which must be exact and therefore counts rows in `sim.*`).
- *
- * Summed in Postgres as `numeric`, never in JavaScript: adding costs as floats reintroduces
- * exactly the rounding A1 exists to prevent.
- */
+/** Persistent exact cost since `since`; admission adds active-request costs not yet persisted. */
 export async function spendSince(db: Db, scope: Scope, since: number): Promise<string> {
   const rows = await db.execute(sql`
     SELECT coalesce(sum(l.cost_usd), 0)::text AS total
@@ -537,15 +527,20 @@ function decimalParts(value: string, field: 'spent' | 'budget'): DecimalParts {
   }
 }
 
-/** Compare the exact decimal strings returned by PostgreSQL without floating-point rounding. */
-export function exceedsBudget(spent: string, budget: string | null): boolean {
+/** Sum and compare exact accounting decimals without floating-point rounding. */
+export function exceedsBudget(
+  persistedSpend: string,
+  budget: string | null,
+  ...sameRequestSpend: readonly string[]
+): boolean {
   if (budget === null) return false
-  const a = decimalParts(spent, 'spent')
+  const values = [persistedSpend, ...sameRequestSpend]
+    .map((value) => decimalParts(value, 'spent'))
   const b = decimalParts(budget, 'budget')
-  const scale = Math.max(a.scale, b.scale)
+  const scale = Math.max(b.scale, ...values.map((value) => value.scale))
   const aligned = (value: DecimalParts): bigint =>
     value.units * BigInt(10) ** BigInt(scale - value.scale)
-  return aligned(a) >= aligned(b)
+  return values.reduce((total, value) => total + aligned(value), BigInt(0)) >= aligned(b)
 }
 
 /* ─── independent memory and soul schedules ───────────────────────────────── */
@@ -689,7 +684,7 @@ export async function prepareSchedules(
     }[]
     if (prior[0] === undefined) throw new Error('unknown Sim schedule')
     if (prior[0].schedule_captured_at !== null
-        && Number(prior[0].schedule_captured_at) > capturedAt) return null
+        && Number(prior[0].schedule_captured_at) >= capturedAt) return null
     const rewound = prior[0].schedule_observed_at_ticks !== null
       && Number(prior[0].schedule_observed_at_ticks) > nowTicks
     const cursorRows = await tx.execute(sql`

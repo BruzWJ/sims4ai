@@ -433,6 +433,16 @@ describe('physical provider-attempt metering', () => {
     expect(fetches).toBe(1)
   })
 
+  it('settles an attempt when the SDK rejects outside the retry classes', async () => {
+    const finishAttempt = vi.fn(OPTS.finishAttempt)
+    await expect(generate(CFG, {
+      ...OPTS,
+      messages: [{ role: 'unexpected', content: 'bad prompt' }] as never,
+      finishAttempt,
+    })).rejects.toBeDefined()
+    expect(finishAttempt).toHaveBeenCalledWith('1', 'error', expect.stringContaining('Invalid'))
+  })
+
   it('does not start or meter a retry after the request deadline expires during backoff', async () => {
     let fetches = 0
     vi.stubGlobal('fetch', vi.fn(async () => {

@@ -389,9 +389,7 @@ export async function generate(
       })
     } catch (err) {
       lastErr = err
-      if (APICallError.isInstance(err) || err instanceof TypeError || abortSignal.aborted) {
-        await opts.finishAttempt(attemptId, 'error', providerFailureDetail(err))
-      }
+      await opts.finishAttempt(attemptId, 'error', providerFailureDetail(err))
       if (abortSignal.aborted || attempt >= MAX_ATTEMPTS || !isRetryable(err)) break
       await abortableSleep(250 * 2 ** (attempt - 1), abortSignal)
       continue

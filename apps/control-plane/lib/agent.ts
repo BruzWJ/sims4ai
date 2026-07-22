@@ -862,6 +862,7 @@ async function runResume(
     scope,
     requestId: state.requestId,
     budgetUsd: state.policy.budgetUsd,
+    sameRequestSpendUsd: [],
     deadline: deps.deadline,
     leaseTtlSeconds: state.leaseTtlSeconds,
     spendSince: deps.ports.spendSince,
