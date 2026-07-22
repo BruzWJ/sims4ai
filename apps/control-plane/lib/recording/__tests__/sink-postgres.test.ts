@@ -451,6 +451,9 @@ describe('PostgresSink run attribution', () => {
       expect(definition).toMatch(/sim_hour.*0.*23/i)
       expect(definition).toMatch(/abs_ticks.*0/i)
     }
+    const indexes = await db.execute(sql`
+      SELECT pg_get_indexdef('research.tool_call_run_idx'::regclass) AS definition`)
+    expect(indexes).toEqual([{ definition: expect.stringMatching(/\(run_id, ts DESC(?: NULLS LAST)?\)$/) }])
   })
 
   it('appends runtime-health evidence and makes an unhealthy run monotonically invalid', async () => {

@@ -3066,13 +3066,19 @@
           "method": "btree",
           "with": {}
         },
-        "tool_call_request_idx": {
-          "name": "tool_call_request_idx",
+        "tool_call_run_idx": {
+          "name": "tool_call_run_idx",
           "columns": [
             {
-              "expression": "request_id",
+              "expression": "run_id",
               "isExpression": false,
               "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "ts",
+              "isExpression": false,
+              "asc": false,
               "nulls": "last"
             }
           ],

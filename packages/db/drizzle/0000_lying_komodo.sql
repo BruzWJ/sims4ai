@@ -555,7 +555,7 @@ CREATE INDEX "memory_sim_idx" ON "sim"."memory" USING btree ("player_id","sim_id
 CREATE UNIQUE INDEX "memory_period_uq" ON "sim"."memory" USING btree ("player_id","sim_id","period") WHERE "sim"."memory"."kind" = 'period';--> statement-breakpoint
 CREATE UNIQUE INDEX "tool_call_dispatch_phase_revision_uq" ON "research"."tool_call" USING btree ("dispatch_id","phase","revision");--> statement-breakpoint
 CREATE INDEX "tool_call_sim_ts_idx" ON "research"."tool_call" USING btree ("sim_uid","ts" DESC NULLS LAST);--> statement-breakpoint
-CREATE INDEX "tool_call_request_idx" ON "research"."tool_call" USING btree ("request_id");--> statement-breakpoint
+CREATE INDEX "tool_call_run_idx" ON "research"."tool_call" USING btree ("run_id","ts" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "auth_account_user_idx" ON "auth"."account" USING btree ("user_id");--> statement-breakpoint
 CREATE INDEX "auth_apikey_key_idx" ON "auth"."apikey" USING btree ("key");--> statement-breakpoint
 CREATE INDEX "auth_apikey_reference_idx" ON "auth"."apikey" USING btree ("reference_id");--> statement-breakpoint

@@ -701,7 +701,7 @@ export const toolCall = research.table('tool_call', {
   dispatchPhaseRevisionUq: uniqueIndex('tool_call_dispatch_phase_revision_uq')
     .on(t.dispatchId, t.phase, t.revision),
   simTsIdx: index('tool_call_sim_ts_idx').on(t.simUid, t.ts.desc()),
-  requestIdx: index('tool_call_request_idx').on(t.requestId),
+  runIdx: index('tool_call_run_idx').on(t.runId, t.ts.desc()),
 }))
 
 export const observation = research.table('observation', {
