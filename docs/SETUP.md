@@ -69,6 +69,7 @@ deployment without accounts has nothing to own anything; the server refuses to s
 ```bash
 bun run db:up        # PostgreSQL 18 in Docker; blocks until healthy
 bun run db:migrate   # apply migrations
+bun run db:provision:arena # create/harden the read-only research role
 bun run dev          # http://localhost:8765
 ```
 
@@ -78,10 +79,10 @@ page, and the first account you create is yours. Then go to **`/settings`** and:
 1. Paste your **OpenRouter key**. Stored per-user in the database, never in `.env`.
 2. Press **Install key into the game**.
 
-That second press does everything: it builds the mod if the source has changed, copies it into your
-Sims 4 Mods folder, issues the API key, and writes it to the file the mod reads. **The key is never
-shown in the browser and you never touch a file** — it goes straight from the mint to disk. The page
-reports the exact path it wrote to.
+That second press copies the release-packaged mod into your Sims 4 Mods folder, issues the API key,
+and writes it to the file the mod reads. It never walks source or invokes Python at request time.
+**The key is never shown in the browser and you never touch a file** — it goes straight from the
+mint to disk. The page reports the exact path it wrote to.
 
 Then launch The Sims 4 and load a save. On zone load the mod POSTs the household roster to
 `/v1/household` and every Sim appears in `/sims`. Pick a Sim, choose a model, press **Enable**.
@@ -109,13 +110,6 @@ running The Sims 4**, which on WSL setups is Windows, not Linux.
 The server URL has one override, `SIMS4AI_SERVER_URL`, and one default, `http://127.0.0.1:8765`. Set
 the override only for a non-default port or a hosted deployment.
 
-> Earlier versions also consulted a `SIMS4AI_API_KEY` environment variable, a legacy `token` file, a
-> `server_url` file, and a `port` file. All are gone. They were not flexibility — they were four
-> extra places to look when the wrong key or the wrong port was in play, and the precedence made
-> the failure silent: a stale environment variable beat the file you had just written, and a `port`
-> file left by a Python sidecar that no longer exists pointed the mod at nothing. **If you have any
-> of those files from an older install, delete them; they are simply ignored now.**
-
 ---
 
 ## Platform A — Linux / macOS, all local
@@ -127,6 +121,7 @@ bun install
 cp .env.example .env        # then edit per "Modes" above
 bun run db:up
 bun run db:migrate
+bun run db:provision:arena
 bun run dev
 ```
 
@@ -192,14 +187,12 @@ Use `printf`, not `echo` — `echo` appends a newline you then have to reason ab
 ### Networking: nothing to do
 
 WSL2 forwards `127.0.0.1:8765` from Windows into the WSL VM automatically, and 8765 is exactly the
-mod's default. **No `server_url` file, no `SIMS4AI_SERVER_URL`, no IP address.** If you have a
-leftover `port` or `server_url` file in the *Windows* `.sims4ai` directory, delete them — they will
-override the working default.
+mod's default. No configuration or address-discovery file is involved.
 
 To confirm the forward, from a **Windows** PowerShell prompt with `bun run dev` running in WSL:
 
 ```powershell
-curl.exe http://127.0.0.1:8765/api/v1/health
+curl.exe http://127.0.0.1:8765/v1/health
 ```
 
 `/v1/health` is the only endpoint that needs no key, which makes it the right thing to test with.
@@ -215,15 +208,14 @@ make install-mod
 order:
 
 1. `Documents\Electronic Arts\The Sims 4\Mods` — local, non-redirected. **The one you want.**
-2. `Sims4Local\Mods` — Steam `-userdatapath` legacy; ignored by Sims 4 1.123+
-3. `OneDrive\Documents\Electronic Arts\The Sims 4\Mods` — last resort, [see below](#onedrive-breaks-script-mods)
+2. `OneDrive\Documents\Electronic Arts\The Sims 4\Mods` — last resort, [see below](#onedrive-breaks-script-mods)
 
 Override with `make install-mod MODS_DIR="/mnt/c/Users/YOURNAME/Documents/Electronic Arts/The Sims 4/Mods"`.
 
 > **The Python 3.7 trap.** `build.py` looks for `python3.7` on PATH first, then falls back to a
 > **Windows** `python.exe` under `C:\Python37\` or
 > `C:\Users\<u>\AppData\Local\Programs\Python\Python37\`. When it falls back, it compiles into a
-> temp directory on the **WSL** filesystem (`/tmp/simai-build-*`), which a Windows `python.exe`
+> temp directory on the **WSL** filesystem (`/tmp/sims4ai-build-*`), which a Windows `python.exe`
 > cannot see — and the build fails. **Install `python3.7` inside WSL** (deadsnakes, above). That is
 > the reliable route. Override the interpreter explicitly with `PYTHON37=/path/to/python3.7` if you
 > need to.
@@ -239,6 +231,7 @@ bun install
 copy .env.example .env      # then edit per "Modes" above
 bun run db:up
 bun run db:migrate
+bun run db:provision:arena
 bun run dev
 ```
 
@@ -303,15 +296,20 @@ so once you have moved the folder, `make install-mod` picks the right one on its
 
 ## Verify it works
 
-**Without the game** — the smoke test drives the full server-side loop end to end. Leave
-`bun run dev` running in one terminal and run this in another:
+**Without the game** — `bun run test` deterministically covers the decision and resume loop with
+injected providers. For a live HTTP acceptance, leave `bun run dev` running in one terminal and
+explicitly opt into a real provider call in another:
 
 ```bash
+SIMS4AI_SMOKE_REAL_PROVIDER=1 \
+SIMS4AI_SMOKE_MODEL=openai/gpt-4.1-mini \
 bun run smoke
 ```
 
-It targets `http://127.0.0.1:8765` by default; override with `SIMS4AI_SMOKE_BASE`. If this passes,
-your server, database, and provider key are all good, and any remaining problem is on the mod side.
+The run spends real tokens. It targets `http://127.0.0.1:8765` by default; override that with
+`SIMS4AI_SMOKE_BASE`, and use `SIMS4AI_SMOKE_PROVIDER` when the configured provider is not
+OpenRouter. Passing verifies the server, database, installed-mod HTTP wire, and a measured provider
+call. It does not execute the mod or validate EA hooks.
 
 **In the game.** Open the cheat console with `Ctrl+Shift+C`. Exactly three commands exist:
 
@@ -324,9 +322,10 @@ your server, database, and provider key are all good, and any remaining problem 
 There is no `ai.start`, `ai.stop`, or `ai.journal`. Starting and stopping is per-Sim, in `/sims`.
 
 
-Then the real check: with a Sim started in `/sims`, watch that Sim's row in the UI. Events arrive as
-you play, and a heartbeat fires every 90 seconds even if nothing happens, so a started Sim should
-show activity within two minutes of loading a lot.
+Then complete the recorded [target-build acceptance](IN_GAME_ACCEPTANCE.md). It uses two enabled
+Sims and captures the exact game build, artifact hash, source commit, Sim/event/dispatch identities,
+screenshots, logs, and SQL evidence. A single Sim eventually showing activity is useful diagnosis,
+but it does not prove off-camera scoping, natural queue drain, or dynamic affordances.
 
 ---
 
@@ -354,20 +353,22 @@ Everything runs **from the repo root**.
 | Command | |
 |---|---|
 | `bun install` | dependencies |
-| `bun run setup` | `install` + `db:up` + `db:migrate` |
+| `bun run setup` | `install` + `db:up` + `db:migrate` + Arena-role provisioning |
 | `bun run db:up` / `db:stop` | start / stop PostgreSQL. `db:stop` is a pause: the container and your data both survive, and `db:up` brings it back |
 | `bun run db:migrate` | apply migrations |
+| `bun run db:provision:arena` | create/harden the read-only `research.*` role (requires PostgreSQL role-management privilege) |
 | `bun run db:generate` | generate a migration from schema changes — **never hand-write one** |
 | `bun run db:reset` | destroy the volume and rebuild from scratch |
+| `bun run db:test:reset` | validate, recreate, migrate, and provision only the explicit `SIMS4AI_TEST_DATABASE_URL` target |
 | `bun run db:studio` | Drizzle Studio |
 | `bun run dev` | dev server on 8765 |
 | `bun run build` / `bun run start` | production build / serve |
 | `bun run test` / `bun run typecheck` | control-plane suite |
-| `bun run smoke` | end-to-end check, no game needed (server must be running) |
+| `bun run smoke` | opt-in real-provider server acceptance; no game (server must be running) |
 | `make build-mod` / `install-mod` / `uninstall-mod` | the mod |
 | `make test-ts4` (= `bun run mod:test`) | mod tests |
 
-Database, for reference: `postgresql://sims4ai:sims4ai@127.0.0.1:55433/simai`, container `sims4ai-db`,
+Database, for reference: `postgresql://sims4ai:sims4ai@127.0.0.1:55433/sims4ai`, container `sims4ai-db`,
 image `postgres:18-alpine`, host port **55433**.
 
 Routes: `/` redirects to **`/sims`**. The other pages are **`/settings`** and **`/sign-in`**.
@@ -417,8 +418,9 @@ it installs. Launch the game once, or pass the path yourself:
 
 ## Environment variables
 
-`.env.example` holds only the three you must set. Everything else has a working default and is
-listed here, so the template stays a template instead of turning into a manual.
+`.env.example` holds three runtime values and one required test-tooling value. Everything else has
+a working default and is listed here, so the template stays a template instead of turning into a
+manual.
 
 **Required — `.env` at the repo root:**
 
@@ -428,22 +430,29 @@ listed here, so the template stays a template instead of turning into a manual.
 | `DATABASE_URL` | The one PostgreSQL instance. Change the port here and in `docker-compose.yml` together. |
 | `BETTER_AUTH_SECRET` | Signs session cookies. `openssl rand -base64 32`. The server refuses to start without it. |
 
+**Required by test tooling — `.env` at the repo root:**
+
+| Variable | |
+|---|---|
+| `SIMS4AI_TEST_DATABASE_URL` | A distinct, explicitly test-named database. There is no fallback to `DATABASE_URL`; `bun run db:test:reset` refuses missing, identical, maintenance, production-named, or non-test targets before dropping anything. |
+
 **Optional — server side:**
 
 | Variable | Default | |
 |---|---|---|
-| `BETTER_AUTH_URL` | `NEXT_PUBLIC_APP_URL` | Only if auth lives on a different origin. |
-| `SIMS4AI_RECORD_PROMPTS` | on | Set `0` to stop persisting prompts, `sim_context` and raw responses. Those are what make a run replayable, and most of the record's size. |
 | `SIMS4AI_CODE_VERSION` | `dev` | Stamped on every run row, so a behaviour change traces to a code change. Worth setting in a deployment; noise locally. |
 
 **Optional — tooling:**
 
 | Variable | Default | |
 |---|---|---|
-| `SIMS4AI_TEST_DATABASE_URL` | `DATABASE_URL` | Point the suite at a throwaway database. |
 | `SIMS4AI_STUDIO_PORT` | `4983` | Drizzle Studio's own port. |
 | `SIMS4AI_SMOKE_BASE` | `http://127.0.0.1:8765` | Target for `bun run smoke`. |
 | `SIMS4AI_API_KEY` | — | Key `bun run smoke` authenticates with. |
+| `SIMS4AI_SMOKE_REAL_PROVIDER` | off | Must be `1` to acknowledge that smoke spends real tokens. |
+| `SIMS4AI_SMOKE_MODEL` | — | Provider model slug used by the real-provider smoke run. |
+| `SIMS4AI_SMOKE_PROVIDER` | `openrouter` | Provider used by the real-provider smoke run. |
+| `SIMS4AI_MOD_ARTIFACT` | packaged release asset | Build-time path, relative to the repository root or absolute, to a prebuilt `Sims4AI.ts4script`; `bun run build` copies and validates it before Next traces the fixed server asset. |
 
 **Read by the mod, NOT by the server — and never from `.env`:**
 

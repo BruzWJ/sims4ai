@@ -3,16 +3,18 @@
 Specific failure modes and the fixes that work for them, ordered by how often we hit each one.
 
 There are two processes and the mod is the only client — it pushes, the server never calls into the
-game. So the first question is always *which side*. Answer it without the game:
+game. Start by separating deterministic server checks from the opt-in live-provider acceptance:
 
 ```bash
+bun run test
 bun run dev     # in one terminal
-bun run smoke   # in another
+SIMS4AI_SMOKE_REAL_PROVIDER=1 SIMS4AI_SMOKE_MODEL=<model> bun run smoke  # in another
 ```
 
-`bun run smoke` drives the server's whole HTTP loop end to end. Green means the server, the
-database and your provider key are all fine, and whatever is wrong is on the mod side. Then find
-your symptom below.
+`bun run smoke` spends real tokens and drives the installed-mod HTTP wire through household sync,
+gates, an initial decision, and busy/idle results. Green verifies the server, database, and a
+measured provider call. It cannot validate EA hooks, household observation, or execution inside The
+Sims 4; complete the in-game checks in Setup before concluding that a remaining fault is mod-side.
 
 ---
 
@@ -49,7 +51,7 @@ PYTHON37=/path/to/python3.7 make build-mod
 ```
 
 > The Windows fallback is a trap under WSL: `build.py` compiles into a temp directory on the *WSL*
-> filesystem (`/tmp/simai-build-*`), which a Windows `python.exe` cannot see. Use a Linux-side 3.7.
+> filesystem (`/tmp/sims4ai-build-*`), which a Windows `python.exe` cannot see. Use a Linux-side 3.7.
 
 ---
 
@@ -76,7 +78,7 @@ make install-mod MODS_DIR="/mnt/c/Users/YOURNAME/Documents/Electronic Arts/The S
 ```
 
 `make help` prints the `MODS_DIR` it resolved, which is the quickest way to see what it picked. The
-lookup order is local `Documents` → `Sims4Local\Mods` → `OneDrive\Documents` — local wins
+lookup order is local `Documents` → `OneDrive\Documents` — local wins
 deliberately, see [OneDrive](#2-the-mods-folder-is-onedrive-redirected).
 
 ---
@@ -86,18 +88,10 @@ deliberately, see [OneDrive](#2-the-mods-folder-is-onedrive-redirected).
 **Symptom:** each in-game event produces two events, two decisions, two of everything in the
 record — and burns twice the budget.
 
-**Cause:** two copies of the mod are loaded. It was called `SimAI.ts4script` before the rename to
-`Sims4AI.ts4script`; Sims 4 loads *every* `.ts4script` it finds, so if both are in the Mods folder
-both attach their hooks.
+**Cause:** two copies of `Sims4AI.ts4script` are loaded from different Mods subfolders. Sims 4 loads
+every script archive it finds, so both copies attach their hooks.
 
-**Fix:** `make install-mod` deletes the superseded file automatically and says so:
-
-```
-Removed superseded SimAI.ts4script (pre-rename build)
-```
-
-If you copied the mod in by hand, delete `SimAI.ts4script` from the Mods folder yourself and
-restart the game. Any other stale copy — a backup, a second subfolder — has the same effect.
+**Fix:** keep exactly one `Sims4AI.ts4script` in the Mods tree and restart the game.
 
 ---
 
@@ -182,10 +176,6 @@ to `http://127.0.0.1:8765`. On WSL it must be set in *Windows'* environment to h
 and if it is set there to something wrong, unset it there. Nothing you export in a WSL shell
 reaches the game either way.
 
-**3. Leftover files from the deleted Python sidecar.** Old installs left `port`, `server_url` and
-`token` files in `<SIMS4AI_HOME>`. Nothing reads them now, but delete them anyway so you are not
-debugging against a file you think matters.
-
 ### WSL2 layout
 
 Default WSL2 forwards `127.0.0.1:8765` from Windows-side processes into WSL automatically, and 8765
@@ -213,7 +203,7 @@ Two different failures, with two different messages.
 exactly one source for the key: `<SIMS4AI_HOME>/api_key`, sent as the `X-API-Key` header. No
 environment variable, no fallback.
 
-**`AUTH_TOKEN_MISMATCH` / "invalid or missing API key"** — the file is there and the server
+**`AUTH_KEY_MISMATCH` / "invalid or missing API key"** — the file is there and the server
 rejected what's in it. The key is shown **once**, when you mint it; if you lost it, mint a new one.
 
 **Fix:** mint a key at **`/settings`** in the control plane, then write it to the file:
@@ -267,24 +257,32 @@ rejected — both surface in `ai.status`.
 
 ## A Sim is started but nothing happens
 
-The mod is pushing events and the server is deciding not to act on them. Each of these is a
-deliberate gate, and each records an outcome you can query:
+First check whether the event crossed the lived-decision boundary. These requests deliberately
+produce **no research or decision-journal row at all**:
 
-| Outcome | Why |
+| No-row gate | Why |
 |---|---|
-| `unconfigured` | No model picked, or Start never pressed. A newly-registered Sim is default-off and must not spend a token until a human sets it up. |
-| `disabled` | Someone pressed Stop. Different fact from `unconfigured`, hence a different row. |
+| Unconfigured or paused Sim | A newly registered Sim is default-off; a paused Sim is entirely under player control. |
+| Tempo-throttled routine event | The Sim's configured minimum response interval has not elapsed. |
+| Busy heartbeat | The heartbeat found an interaction already running, so there is no new idle decision to make. |
+
+Once admitted, world and concurrency gates are recorded with distinct outcomes:
+
+| Recorded outcome | Why |
+|---|---|
 | `off_lot` | The Sim is in a rabbithole the game does not simulate — there are no affordances to choose from. |
 | `fast_forward` | Game speed is above 1. Autonomous decisions at speed are useless and expensive. |
-| `capped` (`budget`) | The Sim hit its dollar budget, or its LLM-calls-per-hour ceiling. Both are set per Sim in `/sims`. |
+| `deduped` | The same event delivery was already admitted. |
+| `budget` | The dollar budget or LLM-call ceiling blocked another model call, but a critical visible motive may still dispatch a deterministic survival action. |
+| `no_actions` | A legitimate fallback was needed, but the live menu contained no eligible action. |
 
 ```sql
 SELECT ts, trigger, outcome, reason FROM research.decision ORDER BY ts DESC LIMIT 20;
 ```
 
-**Only the Sim you have selected in-game is actually driven.** Every household Sim can be
-configured and started, but the mod reports for the selected Sim alone — a second started Sim shows
-as running and does nothing. That is a known limitation, not a fault.
+Every enabled Sim in the active household is driven independently, selected or not. Selection only
+scopes interactive commands such as `ai.chat` and `ai.status`; it does not decide whose autonomous
+events are observed or executed.
 
 Also note the mod pushes on game events *and* on a 90-second heartbeat, so a started Sim on a
 loaded lot should show activity within two minutes even if nothing is happening around it.
@@ -295,9 +293,10 @@ loaded lot should show activity within two minutes even if nothing is happening 
 
 **Cause:** no provider credential for the account that owns the Sim, or no model on the Sim.
 
-Provider keys are **not** in `.env`. They are per-user and stored in the database — `.env` holds
-exactly three variables (`NEXT_PUBLIC_APP_URL`, `DATABASE_URL`, `BETTER_AUTH_SECRET`) and none of
-them is a provider key.
+Provider keys are **not** in `.env`. They are per-user and stored in the database. The three
+runtime variables are `NEXT_PUBLIC_APP_URL`, `DATABASE_URL`, and `BETTER_AUTH_SECRET`; the only
+additional template value is the isolated `SIMS4AI_TEST_DATABASE_URL` used by test tooling. None
+of them is a provider key.
 
 **Fix:** sign in, go to **`/settings`**, paste your OpenRouter key. Then in `/sims`, open
 **Configure** and choose a text-and-tool-capable model from the searchable list OpenRouter makes
@@ -320,9 +319,11 @@ SELECT ts, model, outcome, error FROM research.llm_call ORDER BY ts DESC LIMIT 2
 **A cloud LLM round-trip takes 1-3 seconds per reply.** That's normal — it's a real LLM call. The
 cheat console shows `[Sims4AI] <Sim> is thinking...` while it's in flight.
 
-The in-game HTTP client waits **25 seconds** and then gives up; you'll see a failed-request error
-in the cheat console. A slow model, a cold start, or a reasoning model with a long thinking budget
-can all cross that line. Latency per call is recorded:
+The installed in-game HTTP client has a fixed **25-second** transport limit. The server shares one
+absolute cutoff across every reflection and decision in that request: generative work stops at
+**20 seconds**, preserving five seconds for survival fallback, durable settlement, and the response.
+A slow model, cold start, or long reasoning budget can therefore yield a safe fallback rather than
+an abandoned action. Latency for provider calls that actually started is recorded:
 
 ```sql
 SELECT ts, model, latency_ms, total_tokens FROM research.llm_call ORDER BY ts DESC LIMIT 20;
@@ -378,7 +379,9 @@ Server-side edits need no such thing — `bun run dev` hot-reloads.
 
 Everything is in PostgreSQL: `sim.*` for operational state, `research.*` for the append-only
 record, `auth.*` for accounts and keys. There is no log file to tail — the record *is* the log, and
-it includes the events that were gated and never reached the model.
+it includes admitted events that were gated before the model (off-lot, fast-forward, dedupe, and
+budget/rate handling). Unconfigured or paused requests, tempo-throttled routine events, and busy
+heartbeats stop before the recording boundary and intentionally leave no row.
 
 ```bash
 bun run db:studio                      # Drizzle Studio

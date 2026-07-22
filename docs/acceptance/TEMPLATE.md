@@ -1,0 +1,87 @@
+# Target-build acceptance evidence
+
+Status: **INCOMPLETE**
+
+## Run identity
+
+| Field | Evidence |
+|---|---|
+| Full game build (`GameVersion.txt`) | |
+| Platform | |
+| Acceptance date/timezone | |
+| Source commit | |
+| `Sims4AI.ts4script` SHA-256 | |
+| Save / household | |
+| Camera Sim name + numeric ID | |
+| Off-camera Sim name + numeric ID | |
+| Server deployment / configured model | |
+
+## Runtime health
+
+- [ ] `ai.status` screenshot shows healthy player identity, world hook, state bus, and heartbeat.
+- [ ] Mod log excerpt records the same current zone generation with no missing event-bus members.
+
+Evidence links or excerpts:
+
+## Off-camera execution
+
+- [ ] Camera remained on Camera Sim for the entire observation.
+- [ ] Event scope, decision, dispatch, and game target all name Off-camera Sim.
+- [ ] Visible effect or state/log evidence proves Off-camera Sim executed it.
+
+Event ID:  
+Dispatch UUID:  
+Screenshots/log/SQL evidence:
+
+## Busy acknowledgment and natural queue drain
+
+- [ ] Busy `/tools/result` has a matching durable receipt, no next tool calls, and no resumed call.
+- [ ] Exactly one naturally finishing `queue_idle` names the original dispatch in `caused_by`.
+- [ ] Queue evidence shows no running or queued interactions before emission.
+- [ ] A fresh-menu generation resumes immediately, before heartbeat, with fresh dispatch identity.
+- [ ] Cancellation/preemption emits no finishing `queue_idle` or finished-life observation.
+
+Result receipt ID:  
+Original dispatch UUID:  
+`queue_idle` event ID:  
+Resumed decision/dispatch ID:  
+Screenshots/log/SQL evidence:
+
+## Busy external-event preemption
+
+- [ ] A retained envelope names the running Sim and has `sim_context.is_idle = false`.
+- [ ] The chosen server `act` dispatch has `preempt: true`; an ordinary/idle dispatch has
+      `preempt: false`.
+- [ ] Mod evidence shows `SOURCE_SCRIPT_WITH_USER_INTENT`, `QueueInsertStrategy.NEXT`, push priority
+      `Critical`, and run priority `High` for the busy-event reaction.
+- [ ] The previously running `High` interaction was displaced and emitted no natural-finish
+      `queue_idle` or finished-life observation.
+- [ ] A later admitted busy-event reaction could displace the first reaction because its run
+      priority remained `High`.
+
+Running dispatch UUID:  
+Busy event ID:  
+Reaction dispatch UUID:  
+Later reaction dispatch UUID:  
+Screenshots/log/SQL evidence:
+
+## Dynamic affordances
+
+| Source | Label | Target identity | Action ID/hash | Dispatch/result evidence |
+|---|---|---|---|---|
+| Phone/panel | | | | |
+| Inventory item | | | | |
+| Live component | | | | |
+
+- [ ] All three affordances were enumerated for Off-camera Sim from live state.
+- [ ] At least one safe affordance was executed and its result retained.
+
+## Outcome
+
+- [ ] Every required observation above has evidence from the named build.
+- [ ] Server smoke accounting passed for served model, prompt/completion/total tokens, and reported
+      decimal cost.
+
+Final status: **PASS / FAIL / INCOMPLETE**  
+Reviewer:  
+Notes:

@@ -29,10 +29,11 @@ connection to the game. That single fact shapes the agent loop: an
 action is dispatched on the response to the mod's own request and its outcome arrives on a *later*
 request, so any turn that acts is necessarily split in two.
 
-The mod calls `/v1/...` with no `/api` prefix and ships compiled inside the player's install, so the
-wire protocol cannot be changed on our schedule. Routes live under `app/api/v1/*` and a rewrite in
-[`next.config.ts`](../apps/control-plane/next.config.ts) makes them reachable at the path the mod
-actually uses.
+The mod calls `/v1/...` with no `/api` prefix. The mod and control plane are one fresh-project
+release unit with exactly one current wire contract: a breaking wire change updates both sides and
+requires rebuilding and reinstalling the mod. There are no old-envelope adapters, field aliases, or
+version bridges. Routes live under `app/api/v1/*` and a rewrite in
+[`next.config.ts`](../apps/control-plane/next.config.ts) makes them reachable at the path the mod uses.
 
 The same Next app serves the browser UI where a human configures Sims and watches runs.
 
@@ -107,15 +108,17 @@ says hi (a social the world hook sees), a need crossing into discomfort, the pow
 catching fire. These arrive whether or not the agent is doing anything, and — unlike the agent's own
 idle re-prompt — they can arrive **while the Sim is busy**. Such an interrupt hands the agent the
 situation *and* the current menu, and the agent chooses: keep doing what it is doing (do nothing, and
-the running action carries on) or drop it to react (act, and the new high-priority action preempts the
-old one). A person mid-chore who smells smoke stops and runs; the Sim decides the same way.
+the running action carries on) or drop it to react (act, and the server marks that dispatch to push
+at `Priority.Critical`, which preempts the running `Priority.High` action, then run at `High` so the
+reaction remains interruptible). The model never controls priority. A person mid-chore who smells
+smoke stops and runs; the Sim decides the same way.
 
 ```mermaid
 flowchart TD
     BUSY["Sim busy · running an action"] --> EXT["external event arrives<br/>hi · a need bites · power out · fire"]
     EXT --> WAKE["agent prompted —<br/>the situation + the current menu"]
     WAKE -->|"do nothing"| CONT["the running action carries on"]
-    WAKE -->|"act"| PRE["new high-priority action<br/>preempts the running one"]
+    WAKE -->|"act"| PRE["push Critical · run High<br/>preempts the running High action"]
     CONT --> BUSY
 ```
 
@@ -213,8 +216,8 @@ nearby options come the **always-available tools** the Sim carries regardless of
 Everything is tested against the Sim with `sim.test_super_affordance`
 ([`available_actions.py`](../sims4_ai_mod/ai_sim_mod/available_actions.py)); the AI chooses with a
 single tool — `act(action_id)` — whose enum *is* the current menu, so it can only pick what the game
-offers right now, and the menu is marked truncated when the *nearby* scan hits its cap, so "nearest,
-not everything" is never mistaken for "all there is".
+offers right now. `available_actions_health` reports `partial` with an exact reason when the *nearby*
+scan hits its cap, so "nearest, not everything" is never mistaken for "all there is".
 
 ### Always-available tools
 
@@ -310,7 +313,8 @@ thread, holding **no decision logic and no memory of its own**:
 - **Offer.** For each event it takes a `snapshot`: the full pie menu of the *nearest* objects
   (`potential_interactions`), plus the always-available **phone** (`potential_phone_interactions`) and
   **map** (where the Sim is, the layout of the place, and the places it can go), each validity-tested
-  against the Sim, nearest-first, capped-and-marked-truncated. It does **not** rank or filter for
+  against the Sim, nearest-first, with cap or scan failures reported by
+  `available_actions_health`. It does **not** rank or filter for
   safety — that is the server's call — it only reports what the game affords.
 - **Execute.** When the server's decision returns as `act(action_id)`, the mod resolves the id to its
   `(affordance, target)` and pushes it (`push_super_affordance`, as *user-directed* so it preempts the
@@ -538,8 +542,13 @@ design** — each one below was a real defect once.
 | 7 | `game_speed <= 1` | `fast_forward` |
 | 8 | **dedupe claim** — one claim per `(scope, dedupe_key)` | `deduped` |
 
-Before the model call: cumulative USD budget → per-hour call cap → lease. The USD budget sums the
-**cost OpenRouter reports for each call** (§7) — and because OpenRouter prices every generation by the
+The request first acquires the per-Sim lease. Immediately before **each logical generation**—ordinary,
+scheduled memory, scheduled soul, stage summary, or resumed turn—it re-reads cumulative USD spend,
+checks the shared request deadline, and renews that lease. Immediately before every physical provider
+attempt or retry, it atomically claims the per-hour call slot. A scheduled generation can therefore
+consume the remaining budget and cause the later ordinary generation in the same request to fall
+through without another provider call. The USD budget sums the **cost OpenRouter reports for each
+call** (§7) — and because OpenRouter prices every generation by the
 exact model that served it, a Sim whose model is switched **mid-life** is billed each stretch at that
 stretch's model automatically, with no price table to keep and no earlier call re-priced. Budget or
 rate exhaustion does not end the turn — it **falls through to the survival fallback** (§2) rather than a
@@ -581,9 +590,9 @@ reproduce.
 | `memory` | the Sim's model-written **period and life-stage memories** (§5) |
 | `lease` | at most one model decision in flight per Sim |
 | `llm_call` | rate counter for the per-hour budget — **timestamps only** |
-| `pending` | the parked turn, for the tool round-trip (survives a server restart) |
+| `pending` | durable parked state, result claims, and replayable settlement receipts for every tool round-trip (survives a server restart and ambiguous response delivery) |
 | `config` | per-Sim identity and settings: model, budget, tempo, the two **independent reflection intervals** (`memory_flush_interval_days`, `soul_reflection_interval_days` — §5), the life-stage clock, and the Sim-written `soul` |
-| `setting`, `user_setting` | global and per-user settings — **including provider credentials** |
+| `user_setting` | per-user settings — **including that account's provider credential** |
 
 There is deliberately **no goal table**: a life goal is the game's own aspiration, which the Sim
 steers by calling `set_aspiration` during reflection and the game then tracks natively (§5).
@@ -708,13 +717,13 @@ until a human picks a model and presses start.
 | [`lib/prompts.ts`](../apps/control-plane/lib/prompts.ts) | the layered prompt |
 | [`lib/recent-life.ts`](../apps/control-plane/lib/recent-life.ts) | RECENT LIFE — the current period's narrated decision chain from `sim.decision_log` |
 | [`lib/memories.ts`](../apps/control-plane/lib/memories.ts) | the compressed past — period + life-stage memory selectors and rendering |
-| [`lib/agent.ts`](../apps/control-plane/lib/agent.ts) | the parked turn and its resume |
+| [`lib/agent.ts`](../apps/control-plane/lib/agent.ts) | owns durable `sim.pending` park/resume state, result claims, and settlement receipts |
 | [`lib/llm.ts`](../apps/control-plane/lib/llm.ts) | Vercel AI SDK → OpenRouter; captures the **served model**, **token usage**, and OpenRouter's **reported cost** per response (§7) |
 | [`lib/auth.ts`](../apps/control-plane/lib/auth.ts) | API-key tenancy, ownership claim, provider credentials |
 | [`lib/better-auth.ts`](../apps/control-plane/lib/better-auth.ts) | human sessions + the `@better-auth/api-key` plugin |
 | [`lib/control.ts`](../apps/control-plane/lib/control.ts) | Sim registration, configuration, start/stop |
 | [`lib/recording/`](../apps/control-plane/lib/recording) | [`trace.ts`](../apps/control-plane/lib/recording/trace.ts) per-decision, [`writer.ts`](../apps/control-plane/lib/recording/writer.ts) queue, [`sink.ts`](../apps/control-plane/lib/recording/sink.ts) batched Postgres |
-| [`lib/runtime.ts`](../apps/control-plane/lib/runtime.ts) | the shared recorder and `TraceIndex` |
+| [`lib/runtime.ts`](../apps/control-plane/lib/runtime.ts) | lazily owns the process-shared research recorder |
 | [`app/api/v1/`](../apps/control-plane/app/api/v1) | the mod-facing endpoints — deliberately thin |
 | `app/(control)/` | the browser UI — `/sims` and `/settings` |
 
@@ -747,10 +756,14 @@ until a human picks a model and presses start.
 | [`chat_ui.py`](../sims4_ai_mod/ai_sim_mod/chat_ui.py) | in-game notifications |
 
 Enumeration and execution touch EA's interaction structures, which are not thread-safe, so both run
-on the sim thread via `game_thread`. Actions are pushed with
-`SOURCE_SCRIPT_WITH_USER_INTENT` at `Priority.High`, which arms the engine's
-post-user-interaction autonomy delay — otherwise the game's own autonomy fills the gaps between our
-decisions and the record cannot tell the two apart.
+on the sim thread via `game_thread`. Every action uses `SOURCE_SCRIPT_WITH_USER_INTENT` and
+`QueueInsertStrategy.NEXT`, which arms the engine's post-user-interaction autonomy delay — otherwise
+the game's own autonomy fills the gaps between our decisions and the record cannot tell the two
+apart. Ordinary and resumed actions use `Priority.High`. An admitted external-event act captured
+while the Sim was busy is the one exception: the server-owned dispatch marks it for
+push priority `Critical`, the strictly greater priority required to displace the running `High`
+interaction. Its run priority remains `High`, so another admitted busy-event reaction can preempt
+it later. This disposition is operational context and is never exposed to the model tool.
 
 ## 11. Cheat commands
 

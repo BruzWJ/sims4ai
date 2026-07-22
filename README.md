@@ -27,6 +27,7 @@ bun install
 cp .env.example .env
 bun run db:up        # PostgreSQL 18 in Docker
 bun run db:migrate
+bun run db:provision:arena
 bun run dev          # http://localhost:8765
 ```
 
@@ -34,18 +35,22 @@ bun run dev          # http://localhost:8765
 without accounts: every Sim, API key and provider credential is scoped to an account.
 
 Open `http://localhost:8765`, create your account at **`/sign-in`**, then in **Settings** paste your
-OpenRouter key and press **Install key into the game**. That builds the mod if needed, copies it
-into your Sims 4 Mods folder, and writes the API key where the mod reads it — the key never appears
-in the browser and you never touch a file.
+OpenRouter key and press **Install key into the game**. That copies the release-packaged mod into
+your Sims 4 Mods folder and writes the API key where the mod reads it — the key never appears in
+the browser and you never touch a file.
 
-The game's loader only accepts Python 3.7 bytecode, and current Linux distributions no longer
-package 3.7. If the build says it cannot find an interpreter, `make python37` compiles one into
-`~/.local/python37`, once. [`docs/SETUP.md`](docs/SETUP.md) covers every platform.
+The release artifact is compiled with Python 3.7 because that is the bytecode the game loads.
+Contributors changing the mod run `bun run mod:build`; if that build cannot find an interpreter,
+`make python37` compiles one into `~/.local/python37`, once. [`docs/SETUP.md`](docs/SETUP.md) covers
+every platform.
 
 Then launch the game, load a save, and enable a Sim from **Sims**.
 
-`bun run smoke` drives the server's whole HTTP loop without the game. It never touches the mod, so
-a green smoke run means the server is fine and narrows the problem to the other side.
+`bun run test` deterministically covers the server decision/resume loop. The separate `bun run
+smoke` acceptance spends real provider tokens and therefore requires
+`SIMS4AI_SMOKE_REAL_PROVIDER=1` and `SIMS4AI_SMOKE_MODEL=<model>`. Neither command runs inside The
+Sims 4, so EA hooks, off-camera household execution, and runtime health still require the recorded
+[target-build acceptance](docs/IN_GAME_ACCEPTANCE.md).
 
 ## The design decisions that matter
 
@@ -57,8 +62,10 @@ just quietly stop measuring autonomous living and start measuring roleplay. It c
 the *game* supplies: an interaction's own name reaches the model as the game wrote it.
 
 **The action space is dynamic.** There is no fixed tool list. Every turn the mod reads what the
-Sim's surroundings actually afford — each object's `_super_affordances`, validated against the Sim
-— and the agent picks from that live menu. New DLC and other people's mods appear automatically.
+Sim's surroundings actually afford from the full `potential_interactions(context)` menu, validity-
+tested against that Sim. Phone, inventory, map navigation, and life-management surfaces remain
+available even when a cluttered room fills the nearby-object scan. New DLC and other people's mods
+appear automatically.
 
 **Events use the same mechanism.** What the agent *notices* is derived by the same function that
 builds what it *can do*, so the two are one vocabulary. There is no catalogue of event types; an
@@ -72,10 +79,11 @@ model ever sees them, and dropped again if it names one anyway.
 **One action at a time.** A body does one thing at a time, so exactly one act reaches the game per
 turn. Anything else the model asked for stays in the record and never runs.
 
-**Memory is a rolling window, not a store.** The Sim carries its last 24 events — what happened,
-what it did, why, and how that turned out — rebuilt from the record on every turn. Nothing is
-persisted and there is no memory tool, so no model can forget to write its memory or buy more of it
-by being verbose. Every model gets the same window on the same terms.
+**Memory is durable and independently scheduled.** RECENT LIFE is rebuilt from authored rows in
+`sim.decision_log` for the current unflushed period. Older life is compressed into period and
+life-stage rows in `sim.memory`, while soul reflection runs on its own schedule. There is no memory
+tool for the action model to remember or forget to call, and operational gate rows never become
+invented autobiography.
 
 **Inaction is a real answer.** The agent is never told to prefer acting. A turn where it thinks and
 does nothing occupies a slot in its memory exactly like a turn where it acted.
@@ -85,8 +93,9 @@ does nothing occupies a slot in its memory exactly like a turn where it acted.
 - **`/sims`** — every Sim in your households, grouped by household. Pick a model, set a budget and
   a tempo, press **Enable**. `status` is `unconfigured → paused ⇄ enabled`.
 
-  The Sim's **profile and goals are read-only here**: the Sim writes those itself, roughly
-  once a week of its own life. A soul a researcher wrote is not evidence of anything a model did.
+  The Sim's **soul is agent-authored and read-only here**. Long-term goals are the game's native
+  aspirations: a teen can choose one during reflection, after which the game owns its progress and
+  completion. A researcher cannot type either into existence from the control plane.
 
   A **paused** Sim is entirely yours — play it exactly as you would with the mod absent. The server
   refuses its events above the recorder, so nothing is stored and nothing is processed.
@@ -120,7 +129,6 @@ than silently averaging two experiments together.
 | `packages/db/` | Drizzle schema and migrations — the canonical schema |
 | `sims4_ai_mod/` | The in-game Python 3.7 mod |
 | `docs/SETUP.md` | Installation, all platforms |
-| `docs/PORTING.md` | The invariants, each with the defect it came from and the test that catches it |
 | `docs/TROUBLESHOOTING.md` | Failure modes with symptoms and remedies |
 | `docs/ARCHITECTURE.md` | How the two processes fit together, and why |
 
