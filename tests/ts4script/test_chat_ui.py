@@ -6,10 +6,6 @@
 from the game while it was in fact running and registering Sims. `CheatOutput` is the real writer.
 """
 import sys
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "sims4_ai_mod"))
 
 
 def test_cheat_output_uses_the_real_writer_not_the_noop(monkeypatch):

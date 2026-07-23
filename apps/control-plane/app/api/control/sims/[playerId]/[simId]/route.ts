@@ -1,27 +1,21 @@
 /**
- * Configure and start/stop one Sim. This is what replaced the in-game `ai.start` / `ai.stop`
- * cheats, so it is the only thing standing between "a Sim appeared in a household" and "a Sim is
- * spending the operator's money".
+ * Configure and start/stop one session-owned Sim.
  *
  *   PATCH { model?, budgetUsd?, provider?, maxLlmCallsPerHour?, minResponseIntervalS?,
  *           memoryFlushIntervalDays?, soulReflectionIntervalDays? }        configure
  *   POST  { action: 'start' | 'stop' }                                    run control
- *
- * Human path: better-auth session only. See the header of ../../route.ts for why `resolveTenant`
- * has no business here.
  */
 import { z } from 'zod'
 
-import { verifyOwnership } from '../../../../../../lib/auth'
 import { getSessionUser } from '../../../../../../lib/better-auth'
 import {
   configureSim,
   getSim,
   setSimStatus,
-  type SimConfig,
   type SimConfigChanges,
   type SimScope,
 } from '../../../../../../lib/control'
+import { wirePlayerIdSchema, wireSimIdSchema } from '../../../../../../lib/wire'
 import { db } from '../../../../../../../../packages/db/index'
 
 interface RouteContext {
@@ -31,43 +25,7 @@ interface RouteContext {
   params: Promise<{ playerId: string; simId: string }>
 }
 
-/**
- * Confirm this human may touch this Sim, and hand back its current row.
- *
- * `configureSim` and `setSimStatus` take a (player_id, sim_id) and NOTHING ELSE — they are the
- * storage layer and do not know about tenants. Without this gate any signed-in user could
- * configure, start and bill any other user's Sim just by naming its ids, which are not secret.
- *
- * Ownership is established only by the authenticated household roster sync. This route verifies
- * that binding without creating one, so a signed-in user cannot reserve an arbitrary player id by
- * visiting a guessed URL before the real game install synchronizes.
- *
- * Runs BEFORE the body is validated, deliberately: authorization should not depend on the shape
- * of a payload we may be about to reject.
- */
-type Authorized = { ok: true; sim: SimConfig } | { ok: false; status: 403 | 404; error: string }
-
-async function authorize(user: { userId: string }, scope: SimScope): Promise<Authorized> {
-  const owned = await verifyOwnership(db, { userId: user.userId }, scope.playerId)
-  if (!owned.ok) return { ok: false, status: 403, error: 'that Sim belongs to another account' }
-
-  const sim = await getSim(db, user.userId, scope)
-  if (sim === null) {
-    return {
-      ok: false,
-      status: 404,
-      error: 'no such Sim — load its household in the game so the roster can synchronize',
-    }
-  }
-  return { ok: true, sim }
-}
-
 /* ─── request body ─────────────────────────────────────────────────────────── */
-
-/**
- * `budgetUsd` is a STRING here and stays one all the way to `numeric(12,4)` — ARCHITECTURE.md §7.
- * A JSON number is a different contract and is rejected before money can pass through a float.
- */
 
 /** Plain decimal only, within numeric(12,4). No exponents, signs, or whitespace. */
 const DECIMAL = /^\d{1,8}(\.\d{1,4})?$/
@@ -86,25 +44,10 @@ const configureBody = z.strictObject({
   memoryFlushIntervalDays: z.number().int().min(1).max(10_000).optional(),
   soulReflectionIntervalDays: z.number().int().min(1).max(10_000).optional(),
   budgetUsd: z.string().regex(DECIMAL).nullable().optional(),
-  // NO profile/goals/routine. The soul is the AGENT's, not the operator's: a human editing it
-  // would be authoring the personality the experiment exists to observe. Humans can read it in
-  // /sims; only the Sim may change it. Rejected here rather than ignored.
 }).refine((body) => Object.keys(body).length > 0, 'at least one setting is required')
 
 /**
- * Build the patch from the keys that were ACTUALLY PRESENT.
- *
- * This is the sharp edge of the whole route. `configureSim` decides what to write with
- * `'model' in fields`, and `in` is true for a key explicitly set to `undefined`. So the obvious
- * spread —
- *
- *     configureSim(db, userId, scope, { model: body.model, budgetUsd: body.budgetUsd })
- *
- * — turns a PATCH of `{ budgetUsd: '5' }` into `model = NULL`, because `body.model` is undefined,
- * the key exists, and `undefined ?? null` is null. That wipes the model off a Sim while leaving
- * its status alone: `status = CASE WHEN status = 'unconfigured' AND … END` does not demote a
- * `enabled` row, so the result is a Sim the UI shows as enabled that can never call a model
- * again. Assign only what was sent.
+ * Preserve PATCH presence semantics: an omitted key is not the same operation as an explicit null.
  */
 function toFields(body: z.infer<typeof configureBody>): SimConfigChanges {
   const fields: SimConfigChanges = {}
@@ -134,21 +77,34 @@ export async function POST(req: Request, ctx: RouteContext) {
 }
 
 const actionBody = z.strictObject({ action: z.enum(['start', 'stop']) })
+const routeScope = z.strictObject({
+  playerId: wirePlayerIdSchema,
+  simId: wireSimIdSchema,
+})
 
 async function handle(req: Request, ctx: RouteContext, kind: 'configure' | 'run-control') {
   const userId = await getSessionUser(req)
   if (userId === null) return Response.json({ error: 'not signed in' }, { status: 401 })
 
-  const { playerId, simId } = await ctx.params
-  const scope: SimScope = { playerId, simId }
+  const parsedScope = routeScope.safeParse(await ctx.params)
+  if (!parsedScope.success) {
+    return Response.json({ error: 'invalid Sim identity' }, { status: 400 })
+  }
+  const scope: SimScope = parsedScope.data
 
   const raw: unknown = await req.json().catch(() => null)
   if (raw === null || typeof raw !== 'object') {
     return Response.json({ error: 'expected a JSON object body' }, { status: 400 })
   }
 
-  const auth = await authorize({ userId }, scope)
-  if (!auth.ok) return Response.json({ error: auth.error }, { status: auth.status })
+  // The lookup and both mutation functions include user_id in their storage predicates. One
+  // session-scoped owner contract is enough; a parallel player-ownership gate could disagree.
+  if (await getSim(db, userId, scope) === null) {
+    return Response.json(
+      { error: 'no such Sim — load its household in the game so the roster can synchronize' },
+      { status: 404 },
+    )
+  }
 
   if (kind === 'run-control') {
     const parsed = actionBody.safeParse(raw)
@@ -187,11 +143,7 @@ async function runControl(scope: SimScope, action: 'start' | 'stop', userId: str
     db, userId, scope, action === 'start' ? 'enabled' : 'paused',
   )
 
-  // `setSimStatus` refuses to start a Sim with no model in its WHERE clause and reports that as
-  // null. Existence was already established by `authorize`, so on the start path null can only
-  // mean "no model". Surfacing it as an error is the whole point of that refusal — a Sim that
-  // looks started and then silently declines every event is worse than a visible failure. The UI
-  // disables the button for this case too, but the API cannot rely on the UI to be the gate.
+  // Existence was checked above, so a rejected start means the Sim has no model.
   if (updated === null) {
     return action === 'start'
       ? Response.json({ error: 'pick a model before starting this Sim' }, { status: 409 })

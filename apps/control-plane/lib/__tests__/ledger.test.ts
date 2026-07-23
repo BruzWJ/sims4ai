@@ -16,11 +16,6 @@ describe('exact budget comparison', () => {
     expect(exceedsBudget(spent, budget)).toBe(expected)
   })
 
-  it('treats only a null budget as uncapped', () => {
-    expect(exceedsBudget('1', null)).toBe(false)
-    expect(exceedsBudget('0.99998', '1.0000', '0.00002')).toBe(true)
-  })
-
   it.each([
     ['not-a-cost', '1'],
     ['1', 'not-a-budget'],

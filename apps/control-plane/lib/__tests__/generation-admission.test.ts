@@ -4,10 +4,15 @@ import { admitGeneration } from '../generation-admission'
 import { createRequestDeadline } from '../request-deadline'
 
 const base = () => ({
-  scope: ['player', 'sim'] as const,
-  requestId: 'request',
+  fence: {
+    scope: ['player', 'sim'] as const,
+    controlEpoch: 4,
+    captureSessionId: '00000000-0000-4000-8000-000000000501',
+    captureSequence: '9',
+    requestId: '00000000-0000-4000-8000-000000000401',
+  },
   budgetUsd: '2.00' as string | null,
-  activeRequestSpend: {},
+  unflushedCosts: {},
   deadline: createRequestDeadline(60_000),
   leaseTtlSeconds: 30,
   lifetimeSpend: vi.fn(async () => '1.00'),
@@ -32,24 +37,23 @@ describe('logical generation admission', () => {
   })
 
   it('preserves the exact reached-budget reason', async () => {
-    const decisionUid = '00000000-0000-7000-8000-000000000001'
     const input = {
       ...base(),
       budgetUsd: '0.90',
-      activeRequestSpend: { [decisionUid]: '0.10' },
-      lifetimeSpend: vi.fn(async () => '0.80'),
+      lifetimeSpend: vi.fn(async () => '0.90'),
     }
     await expect(admitGeneration(input)).resolves.toEqual({
       kind: 'budget',
       error: 'cumulative USD budget reached',
     })
-    expect(input.lifetimeSpend).toHaveBeenCalledWith(input.scope, [decisionUid])
+    expect(input.lifetimeSpend).toHaveBeenCalledWith(input.fence.scope, input.unflushedCosts)
+    expect(input.lifetimeSpend).toHaveBeenCalledOnce()
   })
 
   it('admits a signed negative provider aggregate and renews the lease', async () => {
     const input = { ...base(), lifetimeSpend: vi.fn(async () => '-0.0040') }
     await expect(admitGeneration(input)).resolves.toMatchObject({ kind: 'admitted' })
-    expect(input.renewLease).toHaveBeenCalledOnce()
+    expect(input.renewLease).toHaveBeenCalledWith(input.fence, 30)
   })
 
   it('does not misclassify an accounting-store failure as a budget outcome', async () => {

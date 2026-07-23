@@ -24,13 +24,14 @@ const url = testDbUrl()
 /* ─── the formatter — pure, no database ────────────────────────────────────── */
 
 const entry = (o: Partial<LifeEntry> = {}): LifeEntry => ({
-  reason: null, action: null, status: null, causedBy: null, simDay: null, simHour: null, ...o,
+  reason: null, actionLabel: null, status: null,
+  causedBy: null, simDay: null, simHour: null, ...o,
 })
 
 describe('formatRecentLife — what the Sim reads back', () => {
   it('renders a deliberated decision in the Sim\'s own words — the sentence is the line', () => {
     const line = formatRecentLife([
-      entry({ action: 'Talk to Mortimer', reason: 'want to check on Mortimer, he looked upset', simDay: 3, simHour: 14 }),
+      entry({ actionLabel: 'Talk to Mortimer', reason: 'want to check on Mortimer, he looked upset', simDay: 3, simHour: 14 }),
     ])
 
     // No trigger, no mechanical action_label, no parenthetical — the model's own sentence stands.
@@ -41,7 +42,7 @@ describe('formatRecentLife — what the Sim reads back', () => {
 
   it('renders an autopilot act as the bare label, with no invented reason', () => {
     // Drive / survival-fallback acts carry no first-person reason; they read as the plain thing done.
-    const line = formatRecentLife([entry({ action: 'Grab a Plate of Leftovers' })])
+    const line = formatRecentLife([entry({ actionLabel: 'Grab a Plate of Leftovers' })])
     expect(line).toContain('Grab a Plate of Leftovers')
     expect(line).not.toContain('because')
   })
@@ -52,9 +53,9 @@ describe('formatRecentLife — what the Sim reads back', () => {
   })
 
   it('marks a failure, and stays silent about success', () => {
-    const failed = formatRecentLife([entry({ action: 'Make Breakfast', reason: 'want to make breakfast', status: 'failed' })])
-    const gone = formatRecentLife([entry({ action: 'Watch TV', status: 'gone' })])
-    const ok = formatRecentLife([entry({ action: 'Read Book', status: 'acted' })])
+    const failed = formatRecentLife([entry({ actionLabel: 'Make Breakfast', reason: 'want to make breakfast', status: 'failed' })])
+    const gone = formatRecentLife([entry({ actionLabel: 'Watch TV', status: 'gone' })])
+    const ok = formatRecentLife([entry({ actionLabel: 'Read Book', status: 'acted' })])
 
     expect(failed).toContain('[failed]')
     expect(gone).toContain('[gone]')
@@ -70,10 +71,8 @@ describe('formatRecentLife — what the Sim reads back', () => {
 
 /* ─── the query ────────────────────────────────────────────────────────────── */
 
-const describeDb = url ? describe : describe.skip
-
-describeDb('loadRecentLife (postgres)', () => {
-  const client = postgres(url ?? '', { max: 2 })
+describe('loadRecentLife (postgres)', () => {
+  const client = postgres(url, { max: 2 })
   const db = drizzle(client)
   const scope = { playerId: 'rl-player', simId: 'rl-sim' }
   const key = `${scope.playerId}${scope.simId}`
@@ -89,12 +88,13 @@ describeDb('loadRecentLife (postgres)', () => {
 
   /** One durable decision row. `reason` null = autopilot; `action` null = a thought. */
   const decide = async (o: {
-    usedLlm: boolean; action?: string | null; reason?: string | null; status?: string | null
+    usedLlm: boolean; action?: string | null
+    reason?: string | null; status?: string | null
     trigger?: string; ts: number; simDay?: number; absTicks?: number
   }): Promise<void> => {
     await db.execute(sql`
       INSERT INTO sim.decision_log
-        (scope, event_id, trigger, action_hash, action_label, description, used_llm, status,
+        (scope, event_id, trigger, action_id, action_label, description, used_llm, status,
          abs_ticks, sim_day, sim_hour, ts)
       VALUES (${key}, ${'e' + String(o.ts)}, ${o.trigger ?? 'queue_idle'}, ${o.action ?? null},
               ${o.action ?? null}, ${o.reason ?? null}, ${o.usedLlm}, ${o.status ?? null},
@@ -105,7 +105,7 @@ describeDb('loadRecentLife (postgres)', () => {
     // The drive layer records usedLlm=false with no reason and still produces real living.
     await decide({ usedLlm: false, action: 'Have Grilled Cheese', ts: 900 })
     const got = await loadRecentLife(db, scope)
-    expect(got.map((e) => e.action)).toContain('Have Grilled Cheese')
+    expect(got.map((e) => e.actionLabel)).toContain('Have Grilled Cheese')
     // It has no reason, so it renders as the bare label.
     expect(formatRecentLife(got)).toContain('Have Grilled Cheese')
   })
@@ -117,7 +117,7 @@ describeDb('loadRecentLife (postgres)', () => {
     const got = await loadRecentLife(db, scope)
 
     expect(got).toHaveLength(2)
-    expect(got.map((e) => e.action)).toEqual(['Eat', null])
+    expect(got.map((e) => e.actionLabel)).toEqual(['Eat', null])
     expect(got[1]?.reason).toBe('not hungry yet, letting it pass')
   })
 
@@ -142,8 +142,6 @@ describeDb('loadRecentLife (postgres)', () => {
   })
 
   it('reads the outcome status written back onto the decision row', async () => {
-    // The act is dispatched on one request; the game reports the outcome on a later one, and
-    // recordDecisionOutcome stamps it onto this same row keyed by event_id. Here it is `failed`.
     await decide({ usedLlm: true, action: 'Make Breakfast', reason: 'want to make breakfast', status: 'failed', ts: 3000 })
 
     const got = await loadRecentLife(db, scope)
@@ -153,13 +151,35 @@ describeDb('loadRecentLife (postgres)', () => {
     expect(formatRecentLife(got)).toContain('[failed]')
   })
 
+  it('remembers life-management outcomes as ordinary actions', async () => {
+    await decide({
+      usedLlm: true,
+      action: 'Sell Apple',
+      reason: 'I sell the apple because I no longer need it.',
+      status: 'failed',
+      trigger: 'body_result',
+      ts: 3001,
+    })
+
+    const got = await loadRecentLife(db, scope)
+
+    expect(got).toEqual([
+      expect.objectContaining({
+        actionLabel: 'Sell Apple',
+        reason: 'I sell the apple because I no longer need it.',
+        status: 'failed',
+      }),
+    ])
+    expect(formatRecentLife(got)).toContain('[failed]')
+  })
+
   it('carries the whole window, not a fixed 24', async () => {
     for (let i = 0; i < 30; i += 1) {
       await decide({ usedLlm: true, action: `Act ${i}`, ts: 1000 + i, absTicks: i })
     }
     const got = await loadRecentLife(db, scope)
     expect(got).toHaveLength(30)
-    expect(got[29]?.action).toBe('Act 29')
+    expect(got[29]?.actionLabel).toBe('Act 29')
   })
 
   it('does NOT go blank on Sunday, when the weekday index wraps to 0', async () => {
@@ -170,7 +190,7 @@ describeDb('loadRecentLife (postgres)', () => {
     const got = await loadRecentLife(db, scope, { upToAbsTicks: 7000 })
 
     expect(got).toHaveLength(6)
-    expect(got.map((e) => e.action)).toContain('Day 6')
+    expect(got.map((e) => e.actionLabel)).toContain('Day 6')
   })
 
   it('the reflection lower bound excludes events from before the last reflection', async () => {
@@ -178,7 +198,7 @@ describeDb('loadRecentLife (postgres)', () => {
     await decide({ usedLlm: true, action: 'This week', ts: 9001, absTicks: 5000 })
 
     const got = await loadRecentLife(db, scope, { sinceAbsTicks: 4000 })
-    expect(got.map((e) => e.action)).toEqual(['This week'])
+    expect(got.map((e) => e.actionLabel)).toEqual(['This week'])
   })
 
   it('hides a future the save undid, when the clock rewinds', async () => {
@@ -188,6 +208,6 @@ describeDb('loadRecentLife (postgres)', () => {
     // Player reloaded an earlier save: abs_ticks back at 2000. The Sim must not recall the undone future.
     const got = await loadRecentLife(db, scope, { upToAbsTicks: 2000 })
 
-    expect(got.map((e) => e.action)).toEqual(['Before'])
+    expect(got.map((e) => e.actionLabel)).toEqual(['Before'])
   })
 })

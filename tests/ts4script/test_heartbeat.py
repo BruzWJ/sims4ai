@@ -5,6 +5,22 @@ import ai_sim_mod.heartbeat as heartbeat
 import pytest
 
 
+class _Handle:
+    def __init__(self, cancel):
+        self._cancel = cancel
+
+    def cancel(self):
+        return self._cancel()
+
+
+def _alarm_runtime(monkeypatch, generation, add_alarm):
+    monkeypatch.setattr(heartbeat.game_thread, "generation", lambda: generation())
+    monkeypatch.setattr(sys.modules["alarms"], "add_alarm_real_time", add_alarm, raising=False)
+    monkeypatch.setattr(
+        sys.modules["clock"], "interval_in_real_seconds", lambda value: value, raising=False,
+    )
+
+
 @pytest.fixture(autouse=True)
 def _reset():
     heartbeat.reset_for_test()
@@ -16,26 +32,21 @@ def test_alarm_callback_is_bound_to_the_zone_that_installed_it(monkeypatch):
     state = {"generation": 5}
     captured = {}
 
-    class _Handle:
-        def cancel(self):
-            captured["cancelled"] = True
-
     def add_alarm(_owner, _span, callback, repeating=False):
         captured.update(callback=callback, repeating=repeating)
-        return _Handle()
+        return _Handle(lambda: captured.update(cancelled=True))
 
-    monkeypatch.setattr(heartbeat.game_thread, "generation", lambda: state["generation"])
-    monkeypatch.setattr(sys.modules["alarms"], "add_alarm_real_time", add_alarm, raising=False)
-    monkeypatch.setattr(
-        sys.modules["clock"], "interval_in_real_seconds", lambda value: value, raising=False,
-    )
+    _alarm_runtime(monkeypatch, lambda: state["generation"], add_alarm)
 
     from ai_sim_mod import lifecycle
-    synced = []
+    ordered = []
+    monkeypatch.setattr(heartbeat.time, "time", lambda: 321.5)
     monkeypatch.setattr(
         lifecycle,
         "_sync_household",
-        lambda zone_generation=None: synced.append(zone_generation),
+        lambda zone_generation=None, wake_at=None: ordered.append(
+            ("sync", zone_generation, wake_at)
+        ),
     )
 
     assert heartbeat.start(zone_generation=5) is True
@@ -43,26 +54,30 @@ def test_alarm_callback_is_bound_to_the_zone_that_installed_it(monkeypatch):
     assert heartbeat.health(5) == {"installed": True, "healthy": True, "errors": []}
 
     assert captured["callback"]() is True
-    assert synced == [5]
+    assert ordered == [("sync", 5, 321.5)]
+
+    monkeypatch.setattr(
+        lifecycle,
+        "_sync_household",
+        lambda zone_generation=None, wake_at=None: (_ for _ in ()).throw(
+            RuntimeError("sync failed")
+        ),
+    )
+    assert captured["callback"]() is False
+    assert ordered == [("sync", 5, 321.5)]
+    assert heartbeat._ERRORS == ["sync failed"]
 
     state["generation"] = 6
     assert captured["callback"]() is False
-    assert synced == [5]
+    assert ordered == [("sync", 5, 321.5)]
 
 
 def test_stale_stop_cannot_cancel_a_newer_heartbeat(monkeypatch):
     cancelled = []
 
-    class _Handle:
-        def cancel(self):
-            cancelled.append(True)
-
-    monkeypatch.setattr(heartbeat.game_thread, "generation", lambda: 8)
-    monkeypatch.setattr(
-        sys.modules["alarms"], "add_alarm_real_time", lambda *_a, **_k: _Handle(), raising=False,
-    )
-    monkeypatch.setattr(
-        sys.modules["clock"], "interval_in_real_seconds", lambda value: value, raising=False,
+    _alarm_runtime(
+        monkeypatch, lambda: 8,
+        lambda *_args, **_kwargs: _Handle(lambda: cancelled.append(True)),
     )
 
     assert heartbeat.start(zone_generation=8) is True
@@ -78,12 +93,10 @@ def test_stale_stop_cannot_cancel_a_newer_heartbeat(monkeypatch):
 def test_cancel_failure_is_reported_without_an_alarm_module_bridge(monkeypatch):
     bridge_calls = []
 
-    class _Handle:
-        @staticmethod
-        def cancel():
-            raise RuntimeError("broken handle")
+    def fail():
+        raise RuntimeError("broken handle")
 
-    heartbeat._HANDLE = _Handle()
+    heartbeat._HANDLE = _Handle(fail)
     heartbeat._OWNER = object()
     heartbeat._GENERATION = 9
     monkeypatch.setattr(

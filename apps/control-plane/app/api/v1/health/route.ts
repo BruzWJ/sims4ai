@@ -1,10 +1,3 @@
-/**
- * GET /v1/health — liveness. The ONLY unauthenticated endpoint.
- *
- * The mod exempts this path from its auth header (see http_client.py `if path != "/v1/health"`)
- * and uses it to tell "server is down" apart from "server rejected me", which are very different
- * things to show a player.
- */
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
 

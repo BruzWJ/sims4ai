@@ -4,13 +4,24 @@
  */
 import { describe, expect, it } from 'vitest'
 import {
-  availableActionSchema, bestAction, countBlocked, interpretAutonomousOutput, isBlocked, needsPct,
-  rankActions, safeActCalls,
+  availableActionsSchema,
+  combinedActionHealth,
+  formatActionMenu,
+  prepareAvailableActions,
 } from '../actions'
+import {
+  bestAction,
+  dynamicActionSchema,
+  isBlocked,
+  prepareDynamicActions,
+} from '../dynamic-actions'
+import { lifeActionSchema, prepareLifeActions } from '../life-actions'
+import { CLAIM_REWARD, EAT, SELL_APPLE } from './game-event.fixture'
 
 const act = (o: Partial<Parameters<typeof isBlocked>[0]> & { id: string }) => ({
-  label: '', target: '', category: '', commodities: [], social: false, ...o,
+  label: '', target: '', category: '', commodities: [], ...o,
 })
+const READY = { status: 'ready' as const, reasons: [] }
 
 describe('safety denylist', () => {
   it.each([
@@ -32,133 +43,6 @@ describe('safety denylist', () => {
     expect(isBlocked(act({ id: 'a', label: 'Woohoo' }), ['woohoo'])).toBe(true)
   })
 
-  it('counts what was withheld', () => {
-    const actions = [act({ id: 'a', label: 'Eat' }), act({ id: 'b', label: 'Reset Sim' })]
-    expect(countBlocked(actions)).toBe(1)
-  })
-})
-
-describe('safeActCalls — the gate on model output', () => {
-  const menu = [act({ id: 'a1', label: 'Eat' })]
-
-  it('keeps an id that was on the menu', () => {
-    expect(safeActCalls([{
-      name: 'act', args: { action_id: 'a1', reason: 'I eat because I am hungry.' },
-    }], menu)).toHaveLength(1)
-  })
-
-  it('owns offered-id safety only and leaves prose interpretation to the output boundary', () => {
-    expect(safeActCalls([{ name: 'act', args: { action_id: 'a1' } }], menu)).toHaveLength(1)
-  })
-
-  it('DROPS an id that was never offered (hallucinated)', () => {
-    expect(safeActCalls([{ name: 'act', args: { action_id: 'nope' } }], menu)).toEqual([])
-  })
-
-  it('drops a blocked id even if the model names it', () => {
-    // Shaping the menu is not enough — this is the layer that actually stops it.
-    expect(safeActCalls([{ name: 'act', args: { action_id: 'blocked' } }], menu)).toEqual([])
-  })
-
-  it('drops non-act tools', () => {
-    expect(safeActCalls([{ name: 'delete_sim', args: { action_id: 'a1' } }], menu)).toEqual([])
-  })
-
-  it('tolerates null/empty', () => {
-    expect(safeActCalls(null, menu)).toEqual([])
-  })
-
-  /**
-   * E4. A body does one thing at a time.
-   *
-   * Until this cap existed every valid act was dispatched, so a model returning three of them told
-   * the Sim to cook, sleep and shower in one tick and let the game resolve the race — while
-   * `research.decision` recorded only the first, so the table disagreed with what the game was
-   * actually sent.
-   */
-  it('dispatches AT MOST ONE act, even when the model returns several valid ones', () => {
-    const bigMenu = [
-      act({ id: 'a1', label: 'Eat' }),
-      act({ id: 'a2', label: 'Sleep' }),
-      act({ id: 'a3', label: 'Shower' }),
-    ]
-    const selection = safeActCalls(
-      [
-        { name: 'act', args: { action_id: 'a1', reason: 'I eat.' } },
-        { name: 'act', args: { action_id: 'a2', reason: 'I sleep.' } },
-        { name: 'act', args: { action_id: 'a3', reason: 'I shower.' } },
-      ],
-      bigMenu,
-    )
-
-    expect(selection).toHaveLength(1)
-    // The FIRST one, not an arbitrary one — the Sim acts on its first impulse.
-    expect(selection[0]?.args?.['action_id']).toBe('a1')
-  })
-
-  it('takes the first VALID act, skipping an invalid one that preceded it', () => {
-    const bigMenu = [act({ id: 'a1', label: 'Eat' }), act({ id: 'a2', label: 'Sleep' })]
-    const selection = safeActCalls(
-      [
-        { name: 'act', args: { action_id: 'hallucinated', reason: 'I vanish.' } },
-        { name: 'act', args: { action_id: 'a2', reason: 'I need sleep.' } },
-      ],
-      bigMenu,
-    )
-
-    // Arity is capped AFTER validity, never before — capping first would have yielded the
-    // hallucinated call and then dropped the only real one, idling a Sim that did choose to act.
-    expect(selection[0]?.args?.['action_id']).toBe('a2')
-  })
-})
-
-describe('autonomous authored-output interpretation', () => {
-  const menu = [act({ id: 'a1', label: 'Eat' })]
-
-  it('uses only the tool reason for an act', () => {
-    expect(interpretAutonomousOutput('unrelated text', [{
-      name: 'act', args: { action_id: 'a1', reason: 'I eat because I am hungry.' },
-    }], menu)).toMatchObject({ kind: 'act', sentence: 'I eat because I am hungry.' })
-  })
-
-  it('rejects an offered act without its authored reason as malformed', () => {
-    expect(interpretAutonomousOutput('I eat.', [{
-      name: 'act', args: { action_id: 'a1' },
-    }], menu)).toEqual({ kind: 'malformed', error: 'act call missing authored reason' })
-  })
-
-  it('requires authored noop text and preserves an authored unoffered attempt', () => {
-    expect(interpretAutonomousOutput('   ', [], menu))
-      .toEqual({ kind: 'malformed', error: 'noop missing authored sentence' })
-    expect(interpretAutonomousOutput(null, [{
-      name: 'act', args: { action_id: 'not-offered', reason: 'I teleport away.' },
-    }], menu)).toEqual({ kind: 'rejected_action', sentence: 'I teleport away.' })
-  })
-
-  it('does not reinterpret an act with no action id as noop prose', () => {
-    expect(interpretAutonomousOutput('I do something.', [{
-      id: 'missing-id', name: 'act', args: { reason: 'I do something.' },
-    }], menu)).toEqual({ kind: 'malformed', error: 'act call missing action id' })
-  })
-
-  it('does not reinterpret an unexpected tool call as noop prose', () => {
-    expect(interpretAutonomousOutput('I do something.', [{
-      id: 'wrong-tool', name: 'dance', args: {},
-    }], menu)).toEqual({ kind: 'malformed', error: 'unexpected tool call' })
-  })
-})
-
-describe('needsPct reads only the current numeric need contract', () => {
-  it('lowercases keys to match commodities', () => {
-    expect(needsPct({ needs: { Hunger: 12, Energy: 80 } })).toEqual({ hunger: 12, energy: 80 })
-  })
-  it('does not throw on a malformed payload', () => {
-    // A pack update making `needs` a list used to end an unattended run.
-    expect(needsPct({ needs: ['hunger'] })).toEqual({})
-    expect(needsPct(null)).toEqual({})
-    expect(needsPct({ needs: { a: 'x' } })).toEqual({})
-    expect(needsPct({ needs: { Hunger: '12' } })).toEqual({})
-  })
 })
 
 describe('ranking and the drive layer', () => {
@@ -168,14 +52,14 @@ describe('ranking and the drive layer', () => {
     act({ id: 'bad', label: 'Reset Sim' }),
   ]
 
-  it('withholds blocked actions from the ranked menu', () => {
-    const ranked = rankActions(menu, { needs: { hunger: 10, fun: 90 } })
-    expect(ranked.map((a) => a.id)).not.toContain('bad')
-  })
-
   it('a critical need hard-wins', () => {
-    const ranked = rankActions(menu, { needs: { hunger: 10, fun: 90 } })
-    expect(ranked[0]?.id).toBe('eat')
+    const prepared = prepareDynamicActions(
+      menu,
+      { hunger: 10, fun: 90 },
+      {},
+      [],
+    )
+    expect(prepared.actions[0]?.id).toBe('eat')
   })
 
   it('matches a critical multiword pack motive to its exact commodity key', () => {
@@ -185,8 +69,7 @@ describe('ranking and the drive layer', () => {
     ]
     expect(bestAction(
       packMenu,
-      { needs: { social: 80, vampire_power: 5 } },
-      { threshold: 20 },
+      { social: 80, vampire_power: 5 },
     )?.id).toBe('plasma')
   })
 
@@ -197,45 +80,124 @@ describe('ranking and the drive layer', () => {
     ]
     expect(bestAction(
       compoundMenu,
-      { needs: { hunger: 0, fun: 19, social: 19 } },
-      { threshold: 20 },
+      { hunger: 0, fun: 19, social: 19 },
     )?.id).toBe('eat')
   })
 
   it('does not let novelty redirect survival to a less-critical motive', () => {
     expect(bestAction(
       menu,
-      { needs: { hunger: 19, fun: 21 } },
-      { threshold: 20, recentIds: ['eat'] },
+      { hunger: 19, fun: 21 },
+      { recentIds: ['eat'] },
     )?.id).toBe('eat')
   })
 
   it('does not substitute another motive when the lowest has no safe action', () => {
     expect(bestAction(
       [act({ id: 'tv', label: 'Watch TV', commodities: ['fun'] })],
-      { needs: { hunger: 0, fun: 10 } },
-      { threshold: 1 },
+      { hunger: 0, fun: 10 },
     )).toBeNull()
   })
 
-  it('idles when nothing clears the threshold', () => {
-    const top = bestAction(menu, { needs: { hunger: 99, fun: 99 } }, { threshold: 20 })
-    expect(top).toBeNull()
+  it('still serves the lowest motive when utility is low and novelty-damped', () => {
+    const top = bestAction(
+      [act({ id: 'eat', label: 'Eat', commodities: ['hunger'] })],
+      { hunger: 60, energy: 61 },
+      { recentIds: ['eat'] },
+    )
+    expect(top?.id).toBe('eat')
   })
 
   it('damps novelty so the Sim does not loop', () => {
-    const ctx = { needs: { hunger: 30, fun: 30 } }
-    const withoutDamping = rankActions(menu, ctx)
-    const withDamping = rankActions(menu, ctx, { recentIds: [withoutDamping[0]!.id] })
-    expect(withDamping[0]?.id).not.toBe(withoutDamping[0]?.id)
+    const needs = { hunger: 30, fun: 30 }
+    const first = prepareDynamicActions(menu, needs, {}, []).actions
+    const next = prepareDynamicActions(
+      menu,
+      needs,
+      { recentIds: [first[0]!.id] },
+      [],
+    ).actions
+    expect(next[0]?.id).not.toBe(first[0]?.id)
+  })
+
+  it('keeps dynamic ranking and life projection inside their owners', () => {
+    const dynamic = prepareDynamicActions([
+      act({ id: 'tv', label: 'Watch TV', commodities: ['fun'] }),
+      act({ id: 'eat', label: 'Eat', commodities: ['hunger'] }),
+    ], { hunger: 5, fun: 90 }, {}, []).actions
+    const life = prepareLifeActions([SELL_APPLE, CLAIM_REWARD])
+
+    expect(dynamic.map((action) => action.id)).toEqual(['eat', 'tv'])
+    expect(life.map((action) => action.id)).toEqual([SELL_APPLE.id, CLAIM_REWARD.id])
   })
 })
 
 describe('available action contract', () => {
-  it('accepts only the exact current descriptor', () => {
-    expect(availableActionSchema.parse(act({ id: 'ok' })).id).toBe('ok')
-    expect(availableActionSchema.safeParse({ id: 'old-minimal-shape' }).success).toBe(false)
-    expect(availableActionSchema.safeParse({ ...act({ id: 'extra' }), alias: 'old' }).success)
+  it('accepts only exact opaque owner entries', () => {
+    const id = 'a'.repeat(64)
+    expect(dynamicActionSchema.parse(act({ id })).id).toBe(id)
+    expect(dynamicActionSchema.safeParse({ id: 'incomplete' }).success).toBe(false)
+    expect(dynamicActionSchema.safeParse({ ...act({ id }), unexpected: true }).success)
       .toBe(false)
+  })
+
+  it('keeps owner contracts in separate wire branches without public owner metadata', () => {
+    const state = availableActionsSchema.parse({
+      dynamic: { entries: [EAT], health: READY },
+      life: { entries: [SELL_APPLE, CLAIM_REWARD], health: READY },
+    })
+    expect(state.dynamic.entries[0]).not.toHaveProperty('owner')
+    expect(state.life.entries[0]).not.toHaveProperty('owner')
+    expect(dynamicActionSchema.safeParse(SELL_APPLE).success).toBe(false)
+    expect(lifeActionSchema.safeParse(EAT).success).toBe(false)
+  })
+
+  it('combines only neutral projections without applying dynamic policy to life actions', () => {
+    const prepared = prepareAvailableActions({
+      dynamic: {
+        entries: [{ ...EAT, label: 'Reset Sim' }],
+        health: READY,
+      },
+      life: {
+        entries: [SELL_APPLE],
+        health: READY,
+      },
+    }, { hunger: 0 }, {}, [])
+
+    expect(prepared.actions).toEqual([{
+      id: SELL_APPLE.id,
+      label: SELL_APPLE.label,
+      target: SELL_APPLE.target,
+    }])
+    expect(prepared.fallback).toBeNull()
+    expect(prepared.blocked).toBe(1)
+  })
+
+  it('keeps one owner usable when the other owner is unavailable', () => {
+    const prepared = prepareAvailableActions({
+      dynamic: {
+        entries: [],
+        health: { status: 'unavailable', reasons: ['dynamic scan failed'] },
+      },
+      life: {
+        entries: [CLAIM_REWARD],
+        health: READY,
+      },
+    }, {}, {}, [])
+
+    expect(prepared.actions).toEqual([{
+      id: CLAIM_REWARD.id,
+      label: CLAIM_REWARD.label,
+      target: CLAIM_REWARD.target,
+    }])
+    expect(prepared.health).toBe('partial')
+    expect(prepared.unavailableReasons).toEqual(['dynamic scan failed'])
+  })
+
+  it('renders its own unavailable health even when its menu is empty', () => {
+    expect(formatActionMenu([], combinedActionHealth(
+      { status: 'unavailable', reasons: ['action_snapshot_failed'] },
+      { status: 'unavailable', reasons: ['action_snapshot_failed'] },
+    ))).toBe('\nYour immediate choices are unavailable right now.')
   })
 })

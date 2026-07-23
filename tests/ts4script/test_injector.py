@@ -12,15 +12,8 @@ No existing test caught it because every other injection target (`Zone.do_zone_s
 implementation happens to be correct. The regression to guard is specifically INSTANCE DISPATCH OF
 A WRAPPED STATICMETHOD.
 """
-import sys
-from pathlib import Path
-
+import ai_sim_mod.injector as injector
 import pytest
-
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "sims4_ai_mod"))
-
-import ai_sim_mod.injector as injector  # noqa: E402
 
 
 class _Target:

@@ -26,16 +26,16 @@ def test_serviced_commodities_come_from_live_interaction_tuning():
     sim = type("Sim", (), {"queue": queue})()
     sim_info = type("SI", (), {"get_sim_instance": staticmethod(lambda: sim)})()
 
-    assert sc._serviced_commodities(sim_info) == ["energy", "hunger"]
+    assert sc.queue_state(sim_info)["serviced_commodities"] == ["energy", "hunger"]
 
 
 def test_serviced_commodities_are_empty_without_a_live_queue():
     sim_info = type("SI", (), {"get_sim_instance": staticmethod(lambda: None)})()
-    assert sc._serviced_commodities(sim_info) == []
+    assert sc.queue_state(sim_info)["serviced_commodities"] == []
 
 
 def test_multiword_motive_key_is_identical_for_needs_and_affordance_flags():
-    from ai_sim_mod import available_actions as aa
+    from ai_sim_mod import dynamic_actions
 
     vampire_power = type("Motive_VampirePower", (), {})
     commodity = types.SimpleNamespace(
@@ -56,8 +56,8 @@ def test_multiword_motive_key_is_identical_for_needs_and_affordance_flags():
     )
 
     assert sc._get_needs(sim_info) == {"vampire_power": 25}
-    assert sc._serviced_commodities(sim_info) == ["vampire_power"]
-    assert aa._commodities_for(interaction.affordance) == ["vampire_power"]
+    assert sc.queue_state(sim_info)["serviced_commodities"] == ["vampire_power"]
+    assert dynamic_actions._commodities_for(interaction.affordance) == ["vampire_power"]
 
 
 def test_visible_motives_are_dynamic_and_hidden_commodities_stay_excluded():
@@ -110,10 +110,9 @@ def test_extra_state_detects_idle_on_lot():
         def get_sim_instance(self):
             return _Sim()
 
-    ex = sc._extra_state(_SI())
+    ex = sc.queue_state(_SI())
     assert ex["on_lot"] is True
     assert ex["is_idle"] is True
-    assert ex["at_work"] is False
 
 
 def test_extra_state_off_lot_when_no_instance():
@@ -123,7 +122,7 @@ def test_extra_state_off_lot_when_no_instance():
         def get_sim_instance(self):
             return None
 
-    ex = sc._extra_state(_SI())
+    ex = sc.queue_state(_SI())
     assert ex["on_lot"] is False
     assert ex["is_idle"] is False
 
@@ -138,7 +137,7 @@ def test_extra_state_at_work_flag():
         def get_sim_instance(self):
             return None
 
-    assert sc._extra_state(_SI())["at_work"] is True
+    assert sc._at_work(_SI()) is True
 
 
 def test_inventory_calls_the_native_stack_count_method():
@@ -147,9 +146,7 @@ def test_inventory_calls_the_native_stack_count_method():
         stack_count=lambda: 7,
         current_value=4,
     )
-    sim = types.SimpleNamespace(inventory_component=[item])
-    info = types.SimpleNamespace(get_sim_instance=lambda: sim)
-    assert sc._inventory(info) == [{"name": "Seed Packet", "count": 7, "value": 4}]
+    assert sc._inventory((item,)) == [{"name": "Seed Packet", "count": 7, "value": 4}]
 
 
 def test_reward_points_use_the_satisfaction_tracker_method():
@@ -230,10 +227,10 @@ def test_location_map_uses_block_polygon_interior_even_for_empty_area(monkeypatc
     sim = types.SimpleNamespace(position=types.SimpleNamespace(x=1, z=1), level=1)
     info = types.SimpleNamespace(get_sim_instance=lambda: sim)
 
-    result = sc.location_map(info)
+    result = sc.capture_decision_sources(info)["location"]
 
-    assert result["current"] == "area 8"
-    assert result["map"] == [{
+    assert result["perception"]["current"] == "area 8"
+    assert result["perception"]["map"] == [{
         "name": "area 8", "notable": [],
     }]
     assert sampled["compound"]
@@ -248,11 +245,13 @@ def test_location_map_uses_block_polygon_interior_even_for_empty_area(monkeypatc
         lambda: types.SimpleNamespace(get_valid_objects_gen=lambda: iter((notable,))),
         raising=False,
     )
-    complete = sc.location_map(info, include_complete=True)
+    complete = sc.capture_decision_sources(info)["location"]
 
-    assert complete["_complete"] is True
-    assert complete["map"] == [{"name": "area 8", "notable": ["Coffee Table"]}]
-    assert complete["_targets"][0] == {
+    assert complete["complete"] is True
+    assert complete["perception"]["map"] == [{
+        "name": "area 8", "notable": ["Coffee Table"],
+    }]
+    assert complete["targets"][0] == {
         "kind": "area",
         "semantic_id": "area:8:1",
         "label": "Go to area 8",
@@ -260,12 +259,11 @@ def test_location_map_uses_block_polygon_interior_even_for_empty_area(monkeypatc
         "position": [2.5, 0.0, 3.5],
         "level": 1,
     }
-    assert complete["_targets"][1] == {
+    assert complete["targets"][1] == {
         "kind": "object",
         "semantic_id": "object:77",
         "label": "Go to Coffee Table",
         "target_label": "Coffee Table",
         "position": [3.0, 0.0, 2.0],
         "level": 1,
-        "object": notable,
     }

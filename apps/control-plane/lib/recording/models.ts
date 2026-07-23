@@ -15,8 +15,8 @@
  * - **Large repeated text is content-addressed.** The system prompt is ~2.5 KB and byte-identical
  *   on every call forever; inline it and it dominates the dataset.
  *
- * Records are plain data — no classes and no parallel compatibility shape. Construction is typed
- * against the one current internal contract; only fact ids and wall time are server-generated.
+ * Records are plain data typed against one internal contract; only fact ids and wall time are
+ * server-generated.
  * DecisionTrace guards the whole construction boundary so a broken recorder can never affect play.
  */
 import { createHash, randomBytes } from 'node:crypto'
@@ -24,6 +24,7 @@ import { createHash, randomBytes } from 'node:crypto'
 // Type-only: erased at runtime, so nothing here pulls in Drizzle or a database connection.
 import type { DecisionOutcome } from '../../../../packages/db/index'
 import type { CallMeta } from '../llm'
+import type { SimClock } from '../sim-clock'
 
 export type { DecisionOutcome }
 
@@ -151,7 +152,11 @@ export interface TextBlob {
 
 export function blobOf(body: string | null | undefined, kind = ''): TextBlob | null {
   if (body === null || body === undefined || body === '') return null
-  return { digest: createHash('sha256').update(body, 'utf8').digest('hex'), body, kind }
+  return {
+    digest: createHash('sha256').update(body, 'utf8').digest('hex'),
+    body,
+    kind,
+  }
 }
 
 /** Blob of a value's deterministic JSON — the form every structured replay input is stored in. */
@@ -201,15 +206,6 @@ const encoder = new TextEncoder()
 /** Stored alongside the body so a size query does not have to read every blob. */
 export function blobByteLength(blob: TextBlob): number {
   return encoder.encode(blob.body).length
-}
-
-/* ─── the sim clock ────────────────────────────────────────────────────────── */
-
-/** In-game time. Non-monotonic by nature — a save reload rewinds it, so never order by it (C4). */
-export interface SimClock {
-  simDay: number | null
-  simHour: number | null
-  absTicks: number | null
 }
 
 /* ─── the facts ────────────────────────────────────────────────────────────── */
@@ -333,7 +329,7 @@ export interface LlmCallRecord extends Fact {
 }
 
 /**
- * An `act` dispatched to the game, and what the game reported back. The two halves arrive on
+ * A tool dispatched to the game, and what the game reported back. The two halves arrive on
  * different requests, correlated by `requestId` and keyed by the wire `dispatchId` (E3).
  */
 export interface ToolCallRecord extends Fact {
@@ -416,7 +412,12 @@ export type ObservationRecordInit = GeneratedRecordInit<ObservationRecord, 'obsU
 export type RuntimeHealthRecordInit = GeneratedRecordInit<RuntimeHealthRecord, 'healthUid'>
 
 export function eventRecord(init: EventRecordInit): EventRecord {
-  return { ...init, kind: 'event', ts: init.ts ?? new Date(), eventUid: init.eventUid ?? uuidv7() }
+  return {
+    ...init,
+    kind: 'event',
+    ts: init.ts ?? new Date(),
+    eventUid: init.eventUid ?? uuidv7(),
+  }
 }
 
 export function decisionRecord(init: DecisionRecordInit): DecisionRecord {
@@ -429,7 +430,12 @@ export function decisionRecord(init: DecisionRecordInit): DecisionRecord {
 }
 
 export function llmCallRecord(init: LlmCallRecordInit): LlmCallRecord {
-  return { ...init, kind: 'llm_call', ts: init.ts ?? new Date(), callUid: init.callUid ?? uuidv7() }
+  return {
+    ...init,
+    kind: 'llm_call',
+    ts: init.ts ?? new Date(),
+    callUid: init.callUid ?? uuidv7(),
+  }
 }
 
 type CallMetaFields =
@@ -451,10 +457,7 @@ type CallMetaFields =
 export type LlmCallFromMetaInit = Omit<LlmCallRecordInit, CallMetaFields>
 
 /** Build a response record from the one metadata contract produced by `llm.ts`. */
-export function llmCallRecordFromMeta(
-  meta: CallMeta,
-  init: LlmCallFromMetaInit,
-): LlmCallRecord {
+export function llmCallRecordFromMeta(meta: CallMeta, init: LlmCallFromMetaInit): LlmCallRecord {
   return llmCallRecord({
     ...init,
     provider: meta.provider,
@@ -477,11 +480,21 @@ export function llmCallRecordFromMeta(
 }
 
 export function toolCallRecord(init: ToolCallRecordInit): ToolCallRecord {
-  return { ...init, kind: 'tool_call', ts: init.ts ?? new Date(), toolUid: init.toolUid ?? uuidv7() }
+  return {
+    ...init,
+    kind: 'tool_call',
+    ts: init.ts ?? new Date(),
+    toolUid: init.toolUid ?? uuidv7(),
+  }
 }
 
 export function observationRecord(init: ObservationRecordInit): ObservationRecord {
-  return { ...init, kind: 'observation', ts: init.ts ?? new Date(), obsUid: init.obsUid ?? uuidv7() }
+  return {
+    ...init,
+    kind: 'observation',
+    ts: init.ts ?? new Date(),
+    obsUid: init.obsUid ?? uuidv7(),
+  }
 }
 
 export function runtimeHealthRecord(init: RuntimeHealthRecordInit): RuntimeHealthRecord {

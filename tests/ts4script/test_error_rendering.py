@@ -1,39 +1,27 @@
-"""Verifies that control-plane error codes are rendered with player-friendly text."""
-from __future__ import annotations
+"""Player-facing rendering of exact control-plane error codes."""
 
-import sys
-import types
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "sims4_ai_mod"))
+import pytest
+from ai_sim_mod import main
 
 
-def test_render_messages_table():
-    # Stub sims4.commands and friends so main.py can import on host Python
-    commands_mod = types.ModuleType("sims4.commands")
-    commands_mod.output = lambda *a, **k: None
-    commands_mod.Command = lambda *a, **k: (lambda fn: fn)
-    commands_mod.CommandType = type("CT", (), {"Live": "live"})
-    sims4_mod = types.ModuleType("sims4")
-    sims4_mod.commands = commands_mod
-    sys.modules["sims4"] = sims4_mod
-    sys.modules["sims4.commands"] = commands_mod
-    sys.modules["services"] = types.ModuleType("services")
-    for n in ("sims", "sims.sim_info", "statistics", "statistics.commodity",
-              "ui", "ui.ui_dialog_notification", "sims4.localization"):
-        if n not in sys.modules:
-            sys.modules[n] = types.ModuleType(n)
-    sys.modules["sims.sim_info"].SimInfo = type("SI", (), {})
-    sys.modules["statistics.commodity"].Commodity = type("C", (), {})
+@pytest.mark.parametrize(("code", "message", "expected"), [
+    ("CONTROL_PLANE_UNREACHABLE", "x", "isn't reachable"),
+    ("AUTH_KEY_MISMATCH", "x", "key rejected"),
+    ("NOT_YOUR_SIM", "x", "another account"),
+    ("WHATEVER", "raw thing", "raw thing"),
+])
+def test_client_error_output_uses_friendly_known_codes_and_raw_unknowns(
+        monkeypatch, code, message, expected):
+    shown = []
+    monkeypatch.setattr(
+        main, "show_cheat_output", lambda text, connection: shown.append((text, connection)),
+    )
 
-    import importlib
+    main._handle_client_error(
+        main.http_client.ControlPlaneError(message, code=code),
+        "connection",
+    )
 
-    import ai_sim_mod.main as m
-    importlib.reload(m)
-
-    assert "isn't reachable" in m.render_friendly_error("CONTROL_PLANE_UNREACHABLE", "x", None)
-    assert "key rejected" in m.render_friendly_error("AUTH_KEY_MISMATCH", "x", None)
-    assert "another account" in m.render_friendly_error("NOT_YOUR_SIM", "x", None)
-    # Unknown code falls back to the raw message
-    assert "raw thing" in m.render_friendly_error("WHATEVER", "raw thing", None)
+    assert len(shown) == 1
+    assert shown[0][1] == "connection"
+    assert expected in shown[0][0]

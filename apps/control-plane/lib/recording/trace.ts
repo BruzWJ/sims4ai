@@ -17,16 +17,17 @@
  * deterministic drive layer, and the record then claimed `used_llm: false`. Recording was
  * silently rewriting the experiment it exists to observe.
  */
-import type { AvailableAction, AvailableActionsHealth } from '../actions'
+import type { AvailableActions } from '../actions'
 import type { CallMeta } from '../llm'
 import type { PromptLayer } from '../prompts'
+import type { SimClock } from '../sim-clock'
+import { simClockFromContext, type SimContext, type WireScope } from '../wire'
 import {
   blobOf,
   jsonBlobOf,
   promptLayerBlobsOf,
   uuidv7,
   type DecisionOutcome,
-  type SimClock,
 } from './models'
 import {
   decisionRecord,
@@ -39,46 +40,16 @@ import {
 import type { RunIdentity } from './models'
 import type { Recorder } from './writer'
 
-export interface TraceGameTime {
-  sim_day: number | null
-  sim_hour: number | null
-  abs_ticks: number | null
-}
-
-export interface TraceWorld extends Record<string, unknown> {
-  game_speed: number
-  household_funds?: number | undefined
-}
-
-export interface TraceSimContext extends Record<string, unknown> {
-  sim_name: string
-  age: string
-  mood: { name: string; intensity: number }
-  needs: Record<string, number>
-  traits: unknown
-  skills: unknown
-  relationships: unknown
-  career: Record<string, unknown> | null
-  location: { current: string | null } & Record<string, unknown>
-  world: TraceWorld
-  on_lot: boolean
-  is_idle: boolean
-}
-
 /** The one current body shared by parsed game events and synthetic action-result turns. */
 export interface TraceBody {
   event_id: string
   type: string
-  dedupe_key?: string | null | undefined
-  scope: { player_id: string; sim_id: string }
-  game_time: TraceGameTime
-  on_lot: boolean
-  game_speed: number
+  dedupe_key?: string | undefined
+  scope: WireScope
   urgent: boolean
   payload: Record<string, unknown>
-  sim_context: TraceSimContext
-  available_actions: readonly AvailableAction[]
-  available_actions_health: AvailableActionsHealth
+  sim_context: SimContext
+  available_actions: AvailableActions
 }
 
 export interface TraceRuntimeHealth extends Record<string, unknown> {
@@ -88,6 +59,8 @@ export interface TraceRuntimeHealth extends Record<string, unknown> {
 
 export interface DecisionTraceOptions {
   sessionId?: string | null | undefined
+  /** Normalized internal clock for synthetic continuations whose fresh game clock is partial. */
+  clock?: SimClock | undefined
   /**
    * Whether to store prompts, menus and full contexts. Off makes the record much smaller and
    * strips the replay inputs (D7) — the shape of the decision survives, the ability to re-pose it
@@ -114,7 +87,7 @@ export class DecisionTrace {
   private offered = 0
   private blocked = 0
   private ranked = 0
-  private pendingError: string | null = null
+  private pendingErrors: string[] = []
   private decided = false
   private begun = false
   private beginningEmitted = false
@@ -139,11 +112,7 @@ export class DecisionTrace {
     this.decisionUid = uuidv7()
     this.playerId = body.scope.player_id
     this.simId = body.scope.sim_id
-    this.clock = {
-      simDay: body.game_time.sim_day,
-      simHour: body.game_time.sim_hour,
-      absTicks: body.game_time.abs_ticks,
-    }
+    this.clock = options.clock ?? simClockFromContext(body.sim_context)
   }
 
   /** True once {@link decision} has recorded an outcome. Exposed so a wrapper can assert D2. */
@@ -162,14 +131,16 @@ export class DecisionTrace {
     this.safely('runtimeHealth', () => {
       if (!this.enabled) return
       this.flushBeginning()
-      this.emit(runtimeHealthRecord({
+      this.emit(
+        runtimeHealthRecord({
         ...this.common(),
         eventUid: this.eventUid,
         eventId: this.body.event_id,
         zoneGeneration: snapshot.zone_generation,
         healthy: snapshot.healthy,
         snapshot,
-      }))
+        }),
+      )
     })
   }
 
@@ -202,14 +173,17 @@ export class DecisionTrace {
           eventId: this.body.event_id,
           type: this.body.type,
           dedupeKey: this.beginDedupeKey ?? this.body.dedupe_key ?? null,
-          onLot: this.body.on_lot,
-          gameSpeed: this.body.game_speed,
+          onLot: this.body.sim_context.on_lot,
+          gameSpeed: this.body.sim_context.world.game_speed,
           urgent: this.body.urgent,
           payload: this.body.payload,
           // D7: the action space verbatim. Without it a recorded decision cannot be re-posed to
           // another model, because the set of things the Sim could even do is gone.
           actions: jsonBlobOf(this.body.available_actions, 'available_actions'),
-          actionsHealth: this.body.available_actions_health,
+          actionsHealth: {
+            dynamic: this.body.available_actions.dynamic.health,
+            life: this.body.available_actions.life.health,
+          },
         }),
       )
       this.emitObservation()
@@ -257,11 +231,7 @@ export class DecisionTrace {
    * was offered a real ranked menu before the provider failed, and the drive layer re-recording
    * `0` would erase it.
    */
-  menu(options: {
-    offered: number
-    blocked: number
-    ranked?: number | undefined
-  }): void {
+  menu(options: { offered: number; blocked: number; ranked?: number | undefined }): void {
     this.safely('menu', () => {
       if (!this.enabled) return
       this.offered = options.offered
@@ -281,7 +251,7 @@ export class DecisionTrace {
   noteError(error: string): void {
     this.safely('noteError', () => {
       if (!this.enabled) return
-      this.pendingError = error
+      this.pendingErrors.push(error)
     })
   }
 
@@ -329,7 +299,9 @@ export class DecisionTrace {
           actionsOffered: this.offered,
           actionsBlocked: this.blocked,
           actionsRanked: this.ranked,
-          error: options.error ?? this.pendingError,
+          error: [...this.pendingErrors, ...(options.error == null ? [] : [options.error])].join(
+            '; ',
+          ) || null,
         }),
       )
     })
@@ -362,7 +334,8 @@ export class DecisionTrace {
     this.safely('llmCall', () => {
       if (!this.enabled) return
       this.flushBeginning()
-      const promptLayers = options.promptLayers === undefined
+      const promptLayers =
+        options.promptLayers === undefined
         ? { manifest: null, bodies: [] }
         : promptLayerBlobsOf(options.promptLayers)
       this.emit(
@@ -373,8 +346,10 @@ export class DecisionTrace {
           error: options.error ?? null,
           promptLayers: promptLayers.manifest,
           promptLayerBodies: promptLayers.bodies,
-          messages: options.messages === undefined ? null : jsonBlobOf(options.messages, 'messages'),
-          rawResponse: options.rawResponse === undefined
+          messages:
+            options.messages === undefined ? null : jsonBlobOf(options.messages, 'messages'),
+          rawResponse:
+            options.rawResponse === undefined
             ? null
             : jsonBlobOf(options.rawResponse, 'raw_response'),
           responseText: blobOf(options.responseText, 'response'),
@@ -383,14 +358,11 @@ export class DecisionTrace {
     })
   }
 
-  /* ─── the dispatched action ──────────────────────────────────────────────── */
+  /* ─── dispatched tools ───────────────────────────────────────────────────── */
 
   /**
-   * Record one dispatched (or completed) tool call.
-   *
-   * E4: call this for EVERY act in the reply. Recording only the first under-counts what the Sim
-   * actually did, and a multi-act reply is exactly the case where the model's behaviour is most
-   * worth measuring.
+   * Record one dispatched (or completed) tool call. A response may carry one body tool plus the
+   * reflection-only aspiration write, each with its own dispatch identity.
    */
   toolCall(
     name: string,

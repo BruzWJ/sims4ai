@@ -21,15 +21,15 @@
 # rolled back and reported in `health()`; gameplay continues through the world hook and heartbeat.
 
 import logging
+import math
 import re
 import threading
-import time
 
 import services
 import sims4.resources
 from objects.components.state_change import StateChange
 
-from . import event_hooks, game_thread
+from . import driven, event_hooks, game_thread, sim_context
 
 _log = logging.getLogger("sims4ai.game_events")
 
@@ -51,38 +51,22 @@ SALIENCE_EVENTS = (
     "SeasonChanged", "SeasonChangedNoSim",
 )
 
-_STATE_LOCK = threading.Lock()
-_registration = [None]       # (zone_generation, manager, sink, tuple(members))
-_health = {
-    "zone_generation": None,
-    "installed": False,
-    "healthy": False,
-    "required_members": list(SALIENCE_EVENTS),
-    "registered_members": [],
-    "missing_members": [],
-    "counters": {"handled": 0, "emitted": 0, "filtered": 0},
-    "errors": [],
-}
-
-# Brief cache of the driven household's sim ids. The manager dispatches EVERY zone event to us (most
-# for Sims we don't drive), so membership is checked on every event — walking the household each time
-# would be the real per-tick cost at a party. The household changes rarely; a 1s cache is plenty.
-_DRIVEN_TTL_S = 1.0
-_driven_cache = {"ts": 0.0, "ids": None}
 _UNSERIALIZABLE = object()
+_JS_MAX_SAFE_INTEGER = 9007199254740991
 
 
 def _fresh_health(zone_generation):
     return {
         "zone_generation": zone_generation,
-        "installed": False,
-        "healthy": False,
-        "required_members": list(SALIENCE_EVENTS),
-        "registered_members": [],
         "missing_members": [],
         "counters": {"handled": 0, "emitted": 0, "filtered": 0},
         "errors": [],
     }
+
+
+_STATE_LOCK = threading.Lock()
+_registration = None       # (zone_generation, manager, sink, tuple(members))
+_health = _fresh_health(None)
 
 
 def _begin_health(zone_generation):
@@ -108,7 +92,6 @@ def _record_error(zone_generation, stage, error, member=None):
     with _STATE_LOCK:
         if not _health_matches(zone_generation):
             return
-        _health["healthy"] = False
         _health["errors"].append(detail)
         del _health["errors"][:-8]
 
@@ -116,12 +99,14 @@ def _record_error(zone_generation, stage, error, member=None):
 def health(zone_generation=None):
     """JSON-safe current state-bus health, fenced to one zone generation."""
     with _STATE_LOCK:
+        registration = _registration
+        installed = registration is not None and registration[0] == _health["zone_generation"]
         snapshot = {
             "zone_generation": _health["zone_generation"],
-            "installed": bool(_health["installed"]),
-            "healthy": bool(_health["healthy"]),
-            "required_members": list(_health["required_members"]),
-            "registered_members": list(_health["registered_members"]),
+            "installed": installed,
+            "healthy": installed and not _health["missing_members"] and not _health["errors"],
+            "required_members": list(SALIENCE_EVENTS),
+            "registered_members": list(SALIENCE_EVENTS) if installed else [],
             "missing_members": list(_health["missing_members"]),
             "counters": dict(_health["counters"]),
             "errors": [dict(item) for item in _health["errors"]],
@@ -145,28 +130,6 @@ def health(zone_generation=None):
     return snapshot
 
 
-def _is_driven(sim_info):
-    """Membership in the driven household, cached briefly. Falls back to a live check if the id set
-    cannot be built. Runs on the sim thread, so no lock is needed."""
-    try:
-        now = time.time()
-    except Exception:
-        now = 0.0
-    c = _driven_cache
-    if c["ids"] is None or now - c["ts"] > _DRIVEN_TTL_S:
-        try:
-            c["ids"] = set(getattr(s, "sim_id", None) for s in (event_hooks.driven() or []))
-            c["ts"] = now
-        except Exception:
-            c["ids"] = None
-    if c["ids"] is None:
-        try:
-            return sim_info in (event_hooks.driven() or [])
-        except Exception:
-            return False
-    return getattr(sim_info, "sim_id", None) in c["ids"]
-
-
 def _event_type_string(event):
     """The game's enum member name, mechanically snake-cased — dynamic, no hand-maintained map.
     BuffBeganEvent -> buff_began ; MoodChange -> mood_change ; CareerPromoted -> career_promoted."""
@@ -178,15 +141,26 @@ def _event_type_string(event):
     return name.lower()
 
 
-def _wire_value(value, depth=0):
-    if isinstance(value, (str, int, float, bool)) or value is None:
+def _wire_value(value, depth=0, key=None):
+    claims_sim_id = key == "sim_id" or (
+        isinstance(key, str) and key.endswith("_sim_id")
+    )
+    if claims_sim_id:
+        return str(value) if type(value) is int and value > 0 else _UNSERIALIZABLE
+    if isinstance(value, bool) or value is None:
         return value
+    if type(value) is int:
+        return str(value) if abs(value) > _JS_MAX_SAFE_INTEGER else value
+    if isinstance(value, str):
+        return value
+    if type(value) is float:
+        return value if math.isfinite(value) else _UNSERIALIZABLE
     if depth >= 2:
         return _UNSERIALIZABLE
     if isinstance(value, dict):
         out = {}
         for key, child in list(value.items())[:12]:
-            encoded = _wire_value(child, depth + 1)
+            encoded = _wire_value(child, depth + 1, str(key))
             if encoded is not _UNSERIALIZABLE:
                 out[str(key)] = encoded
         return out or _UNSERIALIZABLE
@@ -200,9 +174,14 @@ def _wire_value(value, depth=0):
     name = getattr(value, "__name__", None) or getattr(value, "name", None)
     if name:
         return str(name)
-    ident = getattr(value, "sim_id", None) or getattr(value, "id", None)
-    if isinstance(ident, (str, int)):
-        return ident
+    if hasattr(value, "sim_id"):
+        try:
+            return sim_context.wire_sim_id(value)
+        except (TypeError, ValueError):
+            return _UNSERIALIZABLE
+    ident = getattr(value, "id", None)
+    if type(ident) is int and ident > 0:
+        return str(ident)
     return _UNSERIALIZABLE
 
 
@@ -214,7 +193,7 @@ def _translate(event, resolver):
     payload = {}
     # DataResolver keeps the event's actual arguments in this exact field.
     for key, value in list(resolver.event_kwargs.items())[:12]:
-        encoded = _wire_value(value)
+        encoded = _wire_value(value, key=str(key))
         if encoded is not _UNSERIALIZABLE:
             payload[str(key)] = encoded
     return _event_type_string(event), payload or None
@@ -245,7 +224,7 @@ def _motive_emergency(sim_info, resolver):
     return threshold.comparison.function(value, threshold.threshold_value)
 
 
-class _EventSink(object):
+class _EventSink:
     """One long-lived handler registered for every SALIENCE member. The manager registers GLOBALLY,
     so it may hand us any Sim in the zone — we keep only our driven Sims, exactly like the world hook.
     """
@@ -283,7 +262,7 @@ class _EventSink(object):
                 else:
                     _increment(self.zone_generation, "filtered")
                 return
-            if not _is_driven(sim_info):
+            if not driven.contains(sim_info):
                 _increment(self.zone_generation, "filtered")
                 return
             # Let emit() use the same wall clock as every other path; its per-Sim debounce is the
@@ -324,6 +303,7 @@ def _rollback(manager, sink, members, zone_generation, stage):
 
 def install(zone_generation=None):
     """Atomically subscribe every required TestEvent member for one zone generation."""
+    global _registration
     if zone_generation is None:
         zone_generation = game_thread.generation()
     if zone_generation is None:
@@ -332,11 +312,12 @@ def install(zone_generation=None):
         _log.warning("[Sims4AI] game_events: cannot install without an active zone generation")
         return False
 
-    existing = _registration[0]
+    with _STATE_LOCK:
+        existing = _registration
     if existing is not None and existing[0] == zone_generation:
         return health(zone_generation)["healthy"]
-    if existing is not None:
-        teardown(existing[0])
+    if existing is not None and not teardown(existing[0]):
+        return False
 
     _begin_health(zone_generation)
     try:
@@ -375,23 +356,9 @@ def install(zone_generation=None):
         # probes, or single-event fallbacks: a target build without this exact contract is invalid.
         em.register(sink, members)
     except Exception as e:
-        partial_names = []
-        try:
-            partial_names = _registered_names(em, sink, members)
-        except Exception as inspect_error:
-            _record_error(zone_generation, "verify_partial_registration", inspect_error)
-        partial_members = tuple(
-            members[index]
-            for index, name in enumerate(SALIENCE_EVENTS)
-            if name in partial_names
-        )
-        # If verification itself failed, unregister the whole desired tuple. EA's canonical
-        # unregister ignores members this handler does not own, so no unknown partial can remain.
-        rollback_members = partial_members if partial_names else members
-        _rollback(em, sink, rollback_members, zone_generation, "rollback_partial_registration")
-        with _STATE_LOCK:
-            if _health_matches(zone_generation):
-                _health["registered_members"] = list(partial_names)
+        # EA's canonical unregister ignores members this handler does not own, so the exact desired
+        # tuple safely removes any prefix register() installed before raising.
+        _rollback(em, sink, members, zone_generation, "rollback_partial_registration")
         _record_error(zone_generation, "register", e)
         _log.warning("[Sims4AI] game_events: register failed: %s", e)
         return False
@@ -407,15 +374,9 @@ def install(zone_generation=None):
     if registered_names != list(SALIENCE_EVENTS):
         registered_set = set(registered_names)
         missing = [name for name in SALIENCE_EVENTS if name not in registered_set]
-        registered_members = tuple(
-            members[index]
-            for index, name in enumerate(SALIENCE_EVENTS)
-            if name in registered_set
-        )
-        _rollback(em, sink, registered_members, zone_generation, "rollback_incomplete_registration")
+        _rollback(em, sink, members, zone_generation, "rollback_incomplete_registration")
         with _STATE_LOCK:
             if _health_matches(zone_generation):
-                _health["registered_members"] = list(registered_names)
                 _health["missing_members"] = list(missing)
         for name in missing:
             _record_error(zone_generation, "verify_registration", "member was not registered", name)
@@ -424,20 +385,19 @@ def install(zone_generation=None):
         )
         return False
 
-    _registration[0] = (zone_generation, em, sink, members)
     with _STATE_LOCK:
         if _health_matches(zone_generation):
-            _health["installed"] = True
-            _health["healthy"] = True
-            _health["registered_members"] = list(registered_names)
             _health["missing_members"] = []
+            _registration = (zone_generation, em, sink, members)
     _log.info("[Sims4AI] game_events: subscribed to %d game events", len(members))
     return True
 
 
 def teardown(zone_generation=None):
     """Unsubscribe the exact member tuple installed for this generation."""
-    pair = _registration[0]
+    global _registration
+    with _STATE_LOCK:
+        pair = _registration
     if pair is None:
         return True
     registered_generation, em, sink, members = pair
@@ -447,27 +407,20 @@ def teardown(zone_generation=None):
             zone_generation, registered_generation,
         )
         return False
-    _driven_cache["ts"] = 0.0
-    _driven_cache["ids"] = None
     try:
         em.unregister(sink, members)
     except Exception as e:
         _record_error(registered_generation, "unregister", e)
         _log.warning("[Sims4AI] game_events: unregister failed: %s", e)
         return False
-    _registration[0] = None
     with _STATE_LOCK:
-        if _health_matches(registered_generation):
-            _health["installed"] = False
-            _health["healthy"] = False
-            _health["registered_members"] = []
+        if _registration is pair:
+            _registration = None
     return True
 
 
 def reset_for_test():
-    global _health
-    _registration[0] = None
-    _driven_cache["ts"] = 0.0
-    _driven_cache["ids"] = None
+    global _health, _registration
     with _STATE_LOCK:
+        _registration = None
         _health = _fresh_health(None)

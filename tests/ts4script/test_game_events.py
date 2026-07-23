@@ -10,6 +10,7 @@ import pytest
 @pytest.fixture(autouse=True)
 def _reset(monkeypatch):
     ge.reset_for_test()
+    ge.driven.clear()
     eh.reset_for_test()
     ge._begin_health(17)
     monkeypatch.setattr(ge.game_thread, "generation", lambda: 17)
@@ -19,7 +20,7 @@ def _reset(monkeypatch):
 
 class _Info:
     def __init__(self, sim_id):
-        self.sim_id = sim_id
+        self.sim_id = int(sim_id)
 
 
 _TEST_EVENT = types.SimpleNamespace(**{
@@ -30,6 +31,16 @@ _TEST_EVENT = types.SimpleNamespace(**{
 
 def _resolver(custom_keys=(), **event_kwargs):
     return types.SimpleNamespace(event_kwargs=event_kwargs, custom_keys=custom_keys)
+
+
+def _enable(*sim_ids):
+    ge.driven.replace_from_household_response({
+        "player_id": "player-00000000000000000000000000000001",
+        "sims": [
+            {"sim_id": str(sim_id), "status": "enabled", "control_epoch": 17}
+            for sim_id in sim_ids
+        ],
+    })
 
 
 def _capture(monkeypatch, name="emit", result=True, seen=None):
@@ -168,31 +179,28 @@ def test_partial_registration_is_rolled_back(monkeypatch, fail):
     snapshot = ge.health(17)
     assert snapshot["installed"] is False
     if fail:
-        assert snapshot["registered_members"] == [ge.SALIENCE_EVENTS[0]]
+        assert snapshot["registered_members"] == []
         assert any(error["stage"] == "register" for error in snapshot["errors"])
     else:
         assert snapshot["missing_members"] == list(ge.SALIENCE_EVENTS[1:])
 
 
 def test_sink_emits_dynamic_types_only_for_driven_sims(monkeypatch):
-    driven = _Info("1")
-    eh.configure(driven_sims=lambda: [driven])
+    enabled = _Info("1")
+    _enable(1)
     emitted = _capture(monkeypatch)
     sink = ge._EventSink(17)
     event = types.SimpleNamespace(name="MoodChange")
-    sink.handle_event(driven, event, _resolver())
+    sink.handle_event(enabled, event, _resolver())
     sink.handle_event(_Info("999"), event, _resolver())
 
-    assert emitted == [("mood_change", None, driven, None, False)]
+    assert emitted == [("mood_change", None, enabled, None, False)]
     assert ge.health(17)["counters"] == {"handled": 2, "emitted": 1, "filtered": 1}
 
 
 def test_handle_event_lets_emit_use_its_own_wall_clock(monkeypatch):
-    # THE clock bug the review caught: passing a monotonic `now` into emit()'s wall-clock debounce
-    # reads as ~1.75e9 seconds in the past and silently suppresses EVERY state event. handle_event
-    # must not pass `now` at all — emit stamps its own time.time().
     a = _Info("1")
-    eh.configure(driven_sims=lambda: [a])
+    _enable(1)
     seen = _capture(monkeypatch)
     ge._EventSink(17).handle_event(
         a, types.SimpleNamespace(name="MoodChange"), _resolver(urgent=True),
@@ -218,7 +226,7 @@ def test_buff_urgency_uses_the_live_visible_motive_threshold(monkeypatch, motive
 
 def test_native_motive_fire_and_death_events_emit_urgently(monkeypatch):
     a, buff_type, _resolved = _live_motive(monkeypatch, failure=True)
-    eh.configure(driven_sims=lambda: [a])
+    _enable(1)
     seen = _capture(monkeypatch)
     sink = ge._EventSink(17)
     sink.handle_event(a, _TEST_EVENT.BuffBeganEvent, _resolver(buff=buff_type))
@@ -236,7 +244,7 @@ def test_native_motive_fire_and_death_events_emit_urgently(monkeypatch):
 
 def test_handler_never_raises_onto_the_sim_thread(monkeypatch):
     a = _Info("1")
-    eh.configure(driven_sims=lambda: [a])
+    _enable(1)
     monkeypatch.setattr(ge, "_translate", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))
     ge._EventSink(17).handle_event(
         a, types.SimpleNamespace(name="MoodChange"), object()
@@ -249,7 +257,7 @@ def test_handler_never_raises_onto_the_sim_thread(monkeypatch):
 
 def test_urgency_failure_degrades_health_but_still_emits_nonurgent(monkeypatch):
     a = _Info("1")
-    eh.configure(driven_sims=lambda: [a])
+    _enable(1)
     seen = _capture(monkeypatch)
     sink = ge._EventSink(17)
     monkeypatch.setattr(sink, "_urgent", lambda *_a: (_ for _ in ()).throw(RuntimeError("boom")))
@@ -296,7 +304,7 @@ def test_translate_serializes_data_resolver_event_kwargs():
     assert payload["buff"] == "Buff_Starving"
     assert payload["severity"] == 3
     assert payload["cleared"] is None
-    assert payload["targets"] == [42]
+    assert payload["targets"] == ["42"]
     assert "ignored_private" not in payload
 
 
@@ -306,6 +314,30 @@ def test_translate_requires_the_exact_event_kwargs_field():
             types.SimpleNamespace(name="MoodChange"),
             types.SimpleNamespace(urgent=True),
         )
+
+
+def test_wire_values_preserve_identity_and_precision_without_sim_id_aliases():
+    safe = ge._JS_MAX_SAFE_INTEGER
+    assert [
+        ge._wire_value(42, key="sim_id"),
+        ge._wire_value(42, key="target_sim_id"),
+        ge._wire_value(types.SimpleNamespace(sim_id=42)),
+        ge._wire_value(types.SimpleNamespace(id=42)),
+        ge._wire_value(safe),
+        ge._wire_value(-safe),
+        ge._wire_value(safe + 1),
+        ge._wire_value(-safe - 1),
+        ge._wire_value(True),
+    ] == ["42", "42", "42", "42", safe, -safe, str(safe + 1), str(-safe - 1), True]
+    assert ge._wire_value(float("nan")) is ge._UNSERIALIZABLE
+    assert ge._wire_value(float("inf")) is ge._UNSERIALIZABLE
+    assert ge._wire_value(
+        types.SimpleNamespace(sim_id=0, id=999)
+    ) is ge._UNSERIALIZABLE
+    for value in (0, -1, "42", True):
+        assert ge._translate(
+            types.SimpleNamespace(name="MoodChange"), _resolver(sim_id=value),
+        )[1] is None
 
 
 def test_allowset_does_not_claim_nonexistent_current_test_events():

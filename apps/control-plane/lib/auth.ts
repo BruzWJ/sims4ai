@@ -52,11 +52,7 @@ export async function resolveTenant(req: Request): Promise<Tenant | null> {
     const res = await auth.api.verifyApiKey({ body: { key } })
     if (!res.valid || !res.key) return null
 
-    // `referenceId` IS `auth.user.id` — the plugin stores the owner on the key row, in this
-    // database. Under Unkey this was `identity.externalId` on a third system that had to be set
-    // by hand at provisioning; a key minted without it verified fine and resolved to nobody, and
-    // one minted with the wrong value resolved to the wrong tenant. Neither errored. There is now
-    // no second system to disagree with.
+    // `referenceId` is `auth.user.id`; the plugin stores the owner on the key row in this database.
     const userId = res.key.referenceId
     if (!userId) return null
     return { userId, keyId: res.key.id }

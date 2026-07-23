@@ -7,11 +7,8 @@ import type { Db } from '../../../../packages/db/index'
 import { claimOwnership, verifyOwnership } from '../auth'
 import { testDbUrl } from './test-db'
 
-const url = testDbUrl()
-const describeDb = url ? describe : describe.skip
-
-describeDb('player ownership (postgres)', () => {
-  const client = postgres(url ?? '', { max: 4 })
+describe('player ownership (postgres)', () => {
+  const client = postgres(testDbUrl(), { max: 4 })
   const db = drizzle(client) as Db
   const prefix = `ownership-${process.pid}-${Date.now()}`
 
@@ -19,9 +16,7 @@ describeDb('player ownership (postgres)', () => {
     await db.execute(sql`DELETE FROM sim.player_owner WHERE player_id LIKE ${`${prefix}%`}`)
   })
 
-  afterAll(async () => {
-    await client.end()
-  })
+  afterAll(async () => { await client.end() })
 
   it('verification is read-only and cannot reserve an unclaimed install', async () => {
     const playerId = `${prefix}-verify`

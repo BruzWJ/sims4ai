@@ -88,7 +88,7 @@ python37:  ## Build CPython 3.7 into ~/.local/python37 (needed once, for the mod
 
 .PHONY: build-mod
 build-mod:  ## Package sims4_ai_mod/ into Sims4AI.ts4script
-	cd $(MOD_BUILD_DIR) && $(PY) python build.py
+	bun run mod:build
 
 .PHONY: install-mod
 install-mod: build-mod  ## Build + copy Sims4AI.ts4script into the Sims 4 Mods folder
@@ -134,7 +134,7 @@ uninstall-mod:  ## Remove Sims4AI.ts4script from the Sims 4 Mods folder
 
 .PHONY: test-ts4
 test-ts4:  ## Run only the in-game (.ts4script) tests
-	$(PY) pytest tests/ts4script -q
+	bun run mod:test
 
 .PHONY: lint
 lint:  ## Ruff check (no fixes)

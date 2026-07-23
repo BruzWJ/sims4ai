@@ -3,7 +3,7 @@ import { drizzle } from 'drizzle-orm/postgres-js'
 import postgres from 'postgres'
 import { afterAll, describe, expect, it } from 'vitest'
 
-import { lifetimeSpend, type Db } from '../../../../../packages/db/index'
+import type { Db } from '../../../../../packages/db/index'
 import { testDbUrl } from '../../__tests__/test-db'
 import type { CallMeta } from '../../llm'
 import {
@@ -23,7 +23,15 @@ import {
 } from '../models'
 import { configDigest } from '../run'
 import { PostgresSink } from '../sink'
-import { DecisionTrace, type TraceBody, type TraceSimContext } from '../trace'
+import { DecisionTrace, type TraceBody } from '../trace'
+import type { SimContext } from '../../wire'
+import {
+  READY_ACTION_HEALTH,
+  SELL_APPLE,
+  SIM_CONTEXT,
+  availableActions,
+} from '../../__tests__/game-event.fixture'
+import { MemoryRecorder } from '../../__tests__/recorder.fixture'
 
 const url = testDbUrl()
 const identity = (
@@ -52,7 +60,7 @@ describe('PostgresSink run attribution', () => {
     urgent: false,
     payload: {},
     actions: null,
-    actionsHealth: { status: 'ready', reasons: [] },
+    actionsHealth: structuredClone(READY_ACTION_HEALTH),
     ...over,
   })
   const toolFact = (over: Partial<ToolCallRecordInit> = {}) => toolCallRecord({
@@ -107,33 +115,28 @@ describe('PostgresSink run attribution', () => {
   const traceBody = (
     eventId: string,
     traceSimId: string,
-    context: Partial<TraceSimContext> = {},
+    context: Record<string, unknown> = {},
   ): TraceBody => ({
     event_id: eventId,
     type: 'queue_idle',
     scope: { player_id: playerId, sim_id: traceSimId },
-    game_time: { sim_day: 2, sim_hour: 9, abs_ticks: 100 },
-    on_lot: true,
-    game_speed: 1,
     urgent: false,
     payload: {},
     sim_context: {
+      ...structuredClone(SIM_CONTEXT),
       sim_name: 'Location Sim',
+      sim_id: traceSimId,
       age: 'YOUNGADULT',
       mood: { name: 'Neutral', intensity: 0 },
       needs: {},
-      traits: [],
-      skills: {},
-      relationships: [],
-      career: null,
-      location: { current: null, map: [] },
-      world: { game_speed: 1 },
-      on_lot: true,
-      is_idle: true,
       ...context,
+      world: {
+        ...SIM_CONTEXT.world,
+        day: 2, sim_time: '09:00', abs_ticks: 100,
+        ...(context['world'] as Record<string, unknown> | undefined),
+      },
     },
-    available_actions: [],
-    available_actions_health: { status: 'ready', reasons: [] },
+    available_actions: availableActions([]),
   })
 
   afterAll(async () => {
@@ -252,20 +255,14 @@ describe('PostgresSink run attribution', () => {
     const runMeta = identity({
       provider: 'provider-location', model: 'model-location', params: {}, codeVersion: 'code-location',
     })
-    const records: ResearchRecord[] = []
-    const recorder = {
-      enabled: true,
-      emit(record: ResearchRecord) { records.push(record) },
-      stats: () => ({
-        queued: 0, written: 0, dropped: 0, failed: 0, pending: 0, running: false, startError: null,
-      }),
-      start: async () => {},
-      close: async () => {},
-    }
-    const capture = (eventId: string, location: TraceSimContext['location']) => {
+    const recorder = new MemoryRecorder()
+    const capture = (eventId: string, location: SimContext['location']) => {
       const trace = new DecisionTrace(recorder, traceBody(eventId, locationSimId, {
         location,
-        world: { game_speed: 1, household_funds: 42 },
+        world: {
+          day: null, sim_time: null, abs_ticks: null, game_speed: 1,
+          build_mode: false, household_funds: 42,
+        },
       }))
       trace.setRunIdentity(runMeta)
       trace.begin()
@@ -273,16 +270,16 @@ describe('PostgresSink run attribution', () => {
     }
     capture('location-present', {
       current: 'area 8',
-      map: [{ block_id: '8', name: 'area 8', position: [2.5, 0, 3.5] }],
+      map: [{ name: 'area 8', notable: [] }],
     })
     capture('location-null', { current: null, map: [] })
-    for (const record of records) {
+    for (const record of recorder.records) {
       if (record.kind === 'observation' && record.context !== null) {
         ownedBlobDigests.add(record.context.digest)
       }
     }
-    await sink.write(records)
-    const observed = records.find((record) => record.kind === 'observation')!
+    await sink.write(recorder.records)
+    const observed = recorder.records.find((record) => record.kind === 'observation')!
     const named = (simName: string | null, ts: Date): ResearchRecord => ({
       ...observed, obsUid: uuidv7(), eventUid: null, simName, ts,
     })
@@ -321,7 +318,7 @@ describe('PostgresSink run attribution', () => {
       { event: 'location-null', location: null },
     ])
     expect(JSON.parse(rows[0]!.context)).toMatchObject({
-      location: { current: 'area 8', map: [{ block_id: '8' }] },
+      location: { current: 'area 8', map: [{ name: 'area 8', notable: [] }] },
     })
     expect(rows[0]).toMatchObject({ sim_name: 'Current name' })
     expect(rows[0]!.raw_names).toHaveLength(8)
@@ -333,20 +330,12 @@ describe('PostgresSink run attribution', () => {
   it('persists one complete Sim clock on every research fact kind', async () => {
     await sink.connect()
     const clockSimId = 'complete-clock'
-    const records: ResearchRecord[] = []
-    const recorder = {
-      enabled: true,
-      emit(record: ResearchRecord) { records.push(record) },
-      stats: () => ({
-        queued: 0, written: 0, dropped: 0, failed: 0, pending: 0, running: false,
-        startError: null,
-      }),
-      start: async () => {},
-      close: async () => {},
-    }
+    const recorder = new MemoryRecorder()
     const trace = new DecisionTrace(recorder, {
-      ...traceBody('complete-clock-event', clockSimId),
-      game_time: { sim_day: 6, sim_hour: 23, abs_ticks: 987_654 },
+      ...traceBody('complete-clock-event', clockSimId, {
+        world: { day: 6, sim_time: '23:00', abs_ticks: 987_654, game_speed: 1 },
+      }),
+      available_actions: availableActions([], [SELL_APPLE]),
     })
     trace.setRunIdentity(identity({
       provider: 'provider-clock', model: 'model-clock', params: {}, codeVersion: 'code-clock',
@@ -372,9 +361,11 @@ describe('PostgresSink run attribution', () => {
       rawUsage: null,
     }
     trace.llmCall(meta)
-    trace.toolCall('act', { action_id: 'eat' }, { dispatchId: uuidv7() })
-    trace.decision('noop')
-    await sink.write(records)
+    trace.toolCall('act', { action_id: SELL_APPLE.id }, { dispatchId: uuidv7() })
+    trace.decision('act', {
+      actionId: SELL_APPLE.id, actionLabel: 'Sell Apple for §5', reason: 'I sell the apple.',
+    })
+    await sink.write(recorder.records)
 
     const rows = await db.execute(sql`
       SELECT 'event' AS kind, e.ts IS NOT NULL AS has_ts,
@@ -425,6 +416,21 @@ describe('PostgresSink run attribution', () => {
       sim_day: 6, sim_hour: 23, abs_ticks: '987654',
     })))
 
+    const ownerRows = await db.execute(sql`
+      SELECT d.action_id, d.action_label, d.reason, actions.body AS actions,
+             e.actions_health
+      FROM research.decision d
+      JOIN research.sim s ON s.sim_uid = d.sim_uid
+      JOIN research.game_event e ON e.event_uid = d.event_uid
+      LEFT JOIN research.text_blob actions ON actions.digest = e.actions
+      WHERE s.player_id = ${playerId} AND s.sim_id = ${clockSimId}`)
+    expect(ownerRows).toEqual([{
+      action_id: SELL_APPLE.id, action_label: 'Sell Apple for §5',
+      reason: 'I sell the apple.',
+      actions: expect.stringContaining('Sell Apple for §5'),
+      actions_health: READY_ACTION_HEALTH,
+    }])
+
     const constraints = await db.execute(sql`
       SELECT c.conname, pg_get_constraintdef(c.oid) AS definition
       FROM pg_constraint c
@@ -462,20 +468,12 @@ describe('PostgresSink run attribution', () => {
     const runMeta = identity({
       provider: 'provider-health', model: 'model-health', params: {}, codeVersion: 'code-health',
     })
-    const records: ResearchRecord[] = []
-    const recorder = {
-      enabled: true,
-      emit(record: ResearchRecord) { records.push(record) },
-      stats: () => ({
-        queued: 0, written: 0, dropped: 0, failed: 0, pending: 0, running: false, startError: null,
-      }),
-      start: async () => {},
-      close: async () => {},
-    }
+    const recorder = new MemoryRecorder()
     const trace = new DecisionTrace(recorder, {
-      ...traceBody('health-event', healthSimId),
+      ...traceBody('health-event', healthSimId, {
+        world: { day: null, sim_time: null, abs_ticks: 500, game_speed: 1 },
+      }),
       type: 'heartbeat',
-      game_time: { sim_day: null, sim_hour: null, abs_ticks: 500 },
     })
     trace.setRunIdentity(runMeta)
     trace.begin()
@@ -492,7 +490,7 @@ describe('PostgresSink run attribution', () => {
     })
     // A duplicate method call cannot append a second fact for the same received event.
     trace.runtimeHealth({ zone_generation: 7, healthy: true })
-    await sink.write(records)
+    await sink.write(recorder.records)
 
     const rows = await db.execute(sql`
       SELECT h.event_id, h.zone_generation, h.healthy, h.snapshot,
@@ -733,8 +731,6 @@ describe('PostgresSink run attribution', () => {
       params: { temperature: 0 },
       codeVersion: 'prompt-code',
     })
-    const excludedDecisionUid = uuidv7()
-
     await sink.write([
       llmFact({
         playerId,
@@ -758,17 +754,12 @@ describe('PostgresSink run attribution', () => {
         generationId: 'prompt-b',
         provider: 'provider-prompt',
         model: 'model-prompt',
-        decisionUid: excludedDecisionUid,
         costUsd: '0.20',
         promptLayers: secondBundle.manifest,
         promptLayerBodies: secondBundle.bodies,
         messages: secondMessageBlob,
       }),
     ])
-    await expect(lifetimeSpend(
-      db, [playerId, promptSimId], [excludedDecisionUid],
-    )).resolves.toBe('0.30')
-
     const calls = await db.execute(sql`
       SELECT l.generation_id, manifest.body AS manifest, messages.body AS messages
       FROM research.llm_call l

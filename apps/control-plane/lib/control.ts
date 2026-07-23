@@ -1,25 +1,4 @@
-/**
- * The control plane: per-Sim configuration, owned by the UI and read by the server.
- *
- * A Sim is registered only by the household roster sync. It arrives
- * **`unconfigured`** and stays inert until a human picks a model and presses start. That default
- * is the load-bearing one — ARCHITECTURE.md §9: a Sim nobody configured must never spend a token, and
- * a new Sim appearing in a household must not silently start costing money. This is what replaced
- * the old in-game `ai.start` / `ai.stop` cheats.
- *
- *     (roster sync)  unconfigured ──configure──► paused ──start──► enabled
- *                                                   ▲               │
- *                                                   └─────stop──────┘
- *
- * `enabled` is the only state in which the server makes decisions. Stopping is just a row update:
- * nothing is pushed to the game, because the mod asks on every event (ARCHITECTURE.md §1-§2 — the mod is
- * always the client) and the answer simply becomes "disabled" from then on.
- *
- * Written in hand-rolled SQL rather than the query builder, for the same reason db/ledger.ts is:
- * `registerSim` runs on the roster path and depends on the exact
- * `INSERT … ON CONFLICT DO UPDATE … RETURNING` shape (ARCHITECTURE.md §7). A builder that splits it
- * into a read and a write turns two events for one new Sim into two racing registrations.
- */
+/** Per-Sim control: roster sync creates inert rows; only explicitly enabled Sims act. */
 import { sql, type SQL } from 'drizzle-orm'
 
 // Type-only: db/client.ts throws at import time when DATABASE_URL is unset, and this module
@@ -44,6 +23,10 @@ export interface SimConfig {
   householdId: string | null
   householdName: string | null
   status: SimStatus
+  controlEpoch: number
+  admittedCaptureSessionId: string | null
+  admittedCaptureSequence: string | null
+  admittedRequestId: string | null
   provider: string | null
   model: string | null
   maxLlmCallsPerHour: number | null
@@ -64,28 +47,18 @@ export interface SimConfig {
   params: Record<string, unknown>
 }
 
-/**
- * NO in-process cache, deliberately. The UI route that writes
- * `status = 'paused'` and the event route that reads it can execute in different workers or
- * instances, so the write that matters could not invalidate the reader's copy. The failure mode is
- * exactly the one this module exists to prevent — a Sim a human just stopped keeps spending for
- * the length of the TTL. `registerSim` is a single indexed upsert on the primary key; pay for it.
- */
+/** Never cache control state across workers; a stop must take effect on the next event. */
 
-const COLUMNS = sql`user_id, player_id, sim_id, sim_name, household_id, household_name, status, provider, model,
+const COLUMNS = sql`user_id, player_id, sim_id, sim_name, household_id, household_name, status, control_epoch,
+                    admitted_capture_session_id, admitted_capture_sequence, admitted_request_id,
+                    provider, model,
                     max_llm_calls_per_hour, min_response_interval_s, budget_usd, params, soul,
                     memory_flush_interval_days, soul_reflection_interval_days,
                     memory_flush_period, soul_reflection_period,
                     memory_window_start_ticks, memory_cursor_id, soul_reflection_at_ticks,
                     memory_stage, stage_start_ticks`
 
-/**
- * Resolve this household-roster member's config, creating an `unconfigured` row on first sight.
- *
- * ONE statement on the roster path. Not a read-then-write: every statement is an `await`, a
- * genuine yield point, so overlapping roster syncs would otherwise both observe "absent" and both
- * insert (ARCHITECTURE.md §7).
- */
+/** Atomically upsert a roster member as unconfigured and return its current config. */
 export async function registerSim(
   db: Pick<Db, 'execute'>,
   userId: string,
@@ -119,6 +92,104 @@ export async function registerSim(
   return config
 }
 
+export class InactiveCaptureSessionError extends Error {
+  constructor() {
+    super('capture session was already superseded')
+    this.name = 'InactiveCaptureSessionError'
+  }
+}
+
+/**
+ * Activate one exact zone session and revoke every older zone execution for this player.
+ * Historical session rows remain as permanent causal tombstones.
+ */
+export async function registerCaptureSession(
+  db: Db,
+  userId: string,
+  playerId: string,
+  captureSessionId: string,
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    const lockKey = `capture-session:${userId}:${playerId}`
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`)
+    const rows = await tx.execute(sql`
+      SELECT user_id, player_id, active
+      FROM sim.capture_session
+      WHERE session_id = ${captureSessionId}::uuid
+      FOR UPDATE`) as {
+      user_id: string
+      player_id: string
+      active: boolean
+    }[]
+    const existing = rows[0]
+    if (existing !== undefined) {
+      if (existing.user_id !== userId || existing.player_id !== playerId) {
+        throw new InactiveCaptureSessionError()
+      }
+      if (!existing.active) throw new InactiveCaptureSessionError()
+      return
+    }
+
+    await tx.execute(sql`
+      UPDATE sim.capture_session SET active = false
+      WHERE user_id = ${userId} AND player_id = ${playerId} AND active`)
+    const inserted = await tx.execute(sql`
+      INSERT INTO sim.capture_session (session_id, user_id, player_id, active)
+      VALUES (${captureSessionId}::uuid, ${userId}, ${playerId}, true)
+      ON CONFLICT (session_id) DO NOTHING
+      RETURNING 1`)
+    if (inserted.length !== 1) throw new InactiveCaptureSessionError()
+
+    await tx.execute(sql`
+      SELECT sim_id
+      FROM sim.config
+      WHERE user_id = ${userId} AND player_id = ${playerId}
+      ORDER BY sim_id
+      FOR UPDATE`)
+    await tx.execute(sql`
+      UPDATE sim.config SET
+        admitted_capture_session_id = NULL,
+        admitted_capture_sequence = NULL,
+        admitted_request_id = NULL,
+        updated_at = now()
+      WHERE user_id = ${userId} AND player_id = ${playerId}`)
+    await tx.execute(sql`
+      DELETE FROM sim.ingress_receipt
+      WHERE user_id = ${userId} AND player_id = ${playerId}`)
+    await tx.execute(sql`
+      DELETE FROM sim.pending
+      WHERE user_id = ${userId} AND player_id = ${playerId}`)
+    await tx.execute(sql`
+      DELETE FROM sim.dedupe
+      WHERE scope IN (
+        SELECT player_id || chr(31) || sim_id
+        FROM sim.config
+        WHERE user_id = ${userId} AND player_id = ${playerId}
+      )`)
+    await tx.execute(sql`
+      DELETE FROM sim.lease
+      WHERE scope IN (
+        SELECT player_id || chr(31) || sim_id
+        FROM sim.config
+        WHERE user_id = ${userId} AND player_id = ${playerId}
+      )`)
+    await tx.execute(sql`
+      DELETE FROM sim.mod_health
+      WHERE player_id = ${playerId}
+        AND scope IN (
+          SELECT player_id || chr(31) || sim_id
+          FROM sim.config
+          WHERE user_id = ${userId} AND player_id = ${playerId}
+        )`)
+    await tx.execute(sql`
+      UPDATE sim.scheduled_work SET
+        claim_token = NULL, claim_owner = NULL, claim_control_epoch = NULL,
+        claim_capture_session_id = NULL, claim_capture_sequence = NULL,
+        claim_expires_at = NULL, updated_at = now()
+      WHERE player_id = ${playerId} AND state = 'pending'`)
+  })
+}
+
 /** Every row visible to one verified tenant. There is no unscoped storage API. */
 export async function listSims(db: Db, userId: string): Promise<SimConfig[]> {
   const rows = await db.execute(sql`
@@ -134,24 +205,13 @@ export async function getSim(db: Db, userId: string, scope: SimScope): Promise<S
     LIMIT 1`))
 }
 
-export type SimConfigChanges = Partial<Omit<
+export type SimConfigChanges = Partial<Pick<
   SimConfig,
-  | 'userId' | 'playerId' | 'simId' | 'status' | 'memoryFlushPeriod'
-  | 'soulReflectionPeriod' | 'memoryWindowStartTicks' | 'memoryCursorId'
-  | 'soulReflectionAtTicks' | 'memoryStage' | 'stageStartTicks' | 'soul'
+  | 'simName' | 'provider' | 'model' | 'maxLlmCallsPerHour' | 'minResponseIntervalS'
+  | 'memoryFlushIntervalDays' | 'soulReflectionIntervalDays' | 'budgetUsd' | 'params'
 >>
 
-/**
- * Apply a settings change from the UI.
- *
- * Choosing a model promotes `unconfigured` → `paused` in the same statement, so the UI does not
- * have to model that transition itself. A Sim already `enabled` stays enabled.
- *
- * `status` is NOT writable here even though it is part of `SimConfig`: routing it through this
- * function would let `{status: 'enabled'}` start a Sim with no model, walking straight around the
- * refusal in `setSimStatus` and defeating ARCHITECTURE.md §9. `playerId`/`simId` are not writable
- * either — they are the primary key, and setting them moves the row rather than editing it.
- */
+/** Apply settings; model selection promotes unconfigured to paused, never directly to enabled. */
 export async function configureSim(
   db: Db,
   userId: string,
@@ -177,20 +237,10 @@ export async function configureSim(
   // Cast, and keep the value a string the whole way down. Never Number() it — ARCHITECTURE.md §7.
   if ('budgetUsd' in fields) sets.push(sql`budget_usd = ${fields.budgetUsd ?? null}::numeric`)
   if ('params' in fields) sets.push(sql`params = ${toJson(fields.params)}::jsonb`)
-  // NOTE: `soul` is NOT set here — scheduled reflection commits it atomically in the ledger.
-  // Life goals are not ours to store at all: they are the game's aspiration system, which the Sim
-  // steers by calling set_aspiration during reflection. A human configures the model, budget and
-  // tempo; the Sim authors who it is, and the game tracks what it is working towards.
+  // Soul is committed by reflection; aspirations remain game-owned.
 
-  /**
-   * The promotion is expressed against the model the row will HAVE, not the one it has.
-   * `CASE WHEN model IS NOT NULL` inside an UPDATE reads the OLD column value, so it would fail to
-   * promote on the one call that matters — the one where the model arrives. When `model` is not
-   * part of this change the old column *is* the effective value, so the bare reference is right.
-   *
-   * The `::text` is required, not decorative: Postgres cannot infer a type for a bare parameter
-   * whose only use is `$n IS NOT NULL`, and rejects the statement with 42P18.
-   */
+  // Test the effective model (new parameter or old column); ::text gives the IS NOT NULL parameter
+  // an inferable PostgreSQL type.
   const effectiveModel = 'model' in fields ? sql`${fields.model ?? null}::text` : sql`model`
   const clearGate = 'model' in fields && fields.model === null
     ? sql`AND status <> ${ENABLED}`
@@ -208,33 +258,54 @@ export async function configureSim(
   return firstConfig(await db.execute(update))
 }
 
-/**
- * Start or stop a Sim. This is what replaced `ai.start` / `ai.stop`.
- *
- * Returns null when nothing was updated: either the Sim does not exist, or the caller asked to
- * start one with no model. Refusing in the WHERE clause rather than reporting success is the
- * point — a Sim that looks started in the UI and then fails silently on every event is worse than
- * a visible refusal.
- */
+/** Start or stop; each accepted transition atomically revokes the preceding execution epoch. */
 export async function setSimStatus(
   db: Db,
   userId: string,
   scope: SimScope,
-  status: SimStatus,
+  status: 'enabled' | 'paused',
 ): Promise<SimConfig | null> {
-  const rows = await db.execute(
-    status === ENABLED
-      ? sql`
-        UPDATE sim.config SET status = ${ENABLED}, updated_at = now()
-        WHERE user_id = ${userId} AND player_id = ${scope.playerId}
-          AND sim_id = ${scope.simId} AND model IS NOT NULL
-        RETURNING ${COLUMNS}`
-      : sql`
-        UPDATE sim.config SET status = ${status}, updated_at = now()
-        WHERE user_id = ${userId} AND player_id = ${scope.playerId} AND sim_id = ${scope.simId}
-        RETURNING ${COLUMNS}`,
-  )
-  return firstConfig(rows)
+  return db.transaction(async (tx) => {
+    const locked = await tx.execute(sql`
+      SELECT ${COLUMNS} FROM sim.config
+      WHERE user_id = ${userId}
+        AND player_id = ${scope.playerId} AND sim_id = ${scope.simId}
+      FOR UPDATE`)
+    const current = firstConfig(locked)
+    if (current === null || (status === ENABLED && current.model === null)) return null
+    if (current.status === status) return current
+
+    const key = `${scope.playerId}\u001F${scope.simId}`
+    await tx.execute(sql`DELETE FROM sim.dedupe WHERE scope = ${key}`)
+    await tx.execute(sql`DELETE FROM sim.lease WHERE scope = ${key}`)
+    await tx.execute(sql`
+      DELETE FROM sim.ingress_receipt
+      WHERE user_id = ${userId}
+        AND player_id = ${scope.playerId} AND sim_id = ${scope.simId}`)
+    await tx.execute(sql`
+      DELETE FROM sim.pending
+      WHERE user_id = ${userId}
+        AND player_id = ${scope.playerId} AND sim_id = ${scope.simId}`)
+    await tx.execute(sql`
+      UPDATE sim.scheduled_work SET
+        claim_token = NULL, claim_owner = NULL, claim_control_epoch = NULL,
+        claim_capture_session_id = NULL, claim_capture_sequence = NULL,
+        claim_expires_at = NULL, updated_at = now()
+      WHERE player_id = ${scope.playerId} AND sim_id = ${scope.simId}
+        AND state = 'pending'`)
+
+    return firstConfig(await tx.execute(sql`
+      UPDATE sim.config SET
+        control_epoch = control_epoch + 1,
+        admitted_capture_session_id = NULL,
+        admitted_capture_sequence = NULL,
+        admitted_request_id = NULL,
+        status = ${status},
+        updated_at = now()
+      WHERE user_id = ${userId}
+        AND player_id = ${scope.playerId} AND sim_id = ${scope.simId}
+      RETURNING ${COLUMNS}`))
+  })
 }
 
 /* ─── row mapping ──────────────────────────────────────────────────────────── */
@@ -247,6 +318,10 @@ interface ConfigRow {
   household_id: string | null
   household_name: string | null
   status: string
+  control_epoch: number
+  admitted_capture_session_id: string | null
+  admitted_capture_sequence: string | null
+  admitted_request_id: string | null
   provider: string | null
   model: string | null
   max_llm_calls_per_hour: number | null
@@ -273,10 +348,7 @@ function firstConfig(rows: unknown): SimConfig | null {
   return row === undefined ? null : toConfig(row)
 }
 
-/**
- * `NaN`/`Infinity` are valid JS and invalid JSON, and Postgres rejects them from `jsonb` —
- * ARCHITECTURE.md §7. One non-finite number in `params` would abort the whole UPDATE.
- */
+/** Normalize non-finite values before writing jsonb. */
 function toJson(value: unknown): string {
   return (
     JSON.stringify(value ?? {}, (_k, x: unknown) =>
@@ -294,6 +366,10 @@ function toConfig(row: ConfigRow): SimConfig {
     householdId: row.household_id,
     householdName: row.household_name,
     status: row.status as SimStatus,
+    controlEpoch: Number(row.control_epoch),
+    admittedCaptureSessionId: row.admitted_capture_session_id,
+    admittedCaptureSequence: row.admitted_capture_sequence,
+    admittedRequestId: row.admitted_request_id,
     provider: row.provider,
     model: row.model,
     maxLlmCallsPerHour: row.max_llm_calls_per_hour == null

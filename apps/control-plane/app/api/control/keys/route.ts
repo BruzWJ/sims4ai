@@ -2,26 +2,14 @@
  * POST /api/control/keys — mint the API key the in-game mod authenticates with.
  * GET  /api/control/keys — list this user's keys (never the plaintext; it does not exist here).
  *
- * The missing half of the setup flow. Sims are scoped to a tenant, and until now there was no way
- * to obtain the credential that proves one.
+ * `@better-auth/api-key` stores the owning user directly on each key row in this database.
  *
- * ─── WHY THIS IS SHORT ──────────────────────────────────────────────────────
- * It used to mint through Unkey, and most of it was the join: the key had to carry
- * `identity.externalId = auth.user.id` so that `resolveTenant()` could recover the tenant from a
- * third system. That join could be wrong in two directions and errored in neither — a key with no
- * identity resolved to nobody, a key with the wrong one resolved to the wrong tenant, and in both
- * cases the UI wrote `sim.config` under one id while the mod drove Sims under another.
- *
- * `@better-auth/api-key` stores the owner ON the key row, in this database. `referenceId` is the
- * user id. There is nothing left to keep in step.
- *
- * Human-authenticated (better-auth session), never the mod's own key: a key must not be able to
+ * Human-authenticated by session, never by the mod's own key: a key must not be able to
  * mint further keys for its tenant.
  */
 import { headers } from 'next/headers'
 
-import { auth } from '../../../../lib/better-auth'
-import { getSessionUser } from '../../../../lib/better-auth'
+import { auth, getSessionUser } from '../../../../lib/better-auth'
 import { InstallFailed, installKey } from '../../../../lib/install-key'
 
 export const dynamic = 'force-dynamic'
@@ -29,9 +17,6 @@ export const runtime = 'nodejs'
 
 const json = (body: unknown, status: number): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
-
-
-
 export async function GET(req: Request): Promise<Response> {
   const userId = await getSessionUser(req)
   if (userId === null) {

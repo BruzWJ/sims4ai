@@ -1,19 +1,35 @@
-"""Dynamic action executor: enumerate available actions, then run the chosen one via `act`."""
+"""Action-owner and tool-settlement contracts."""
 from __future__ import annotations
 
 import importlib
+import json
 import sys
 import threading
 import time
 import types
-from pathlib import Path
 
 import pytest
+from ai_sim_mod import (
+    driven,
+    dynamic_actions,
+    game_thread,
+    life_actions,
+    queued_actions,
+    sim_context,
+)
 
-from ai_sim_mod import dispatch_coordinator
+_DYNAMIC_WIRE_ID = "a" * 64
+_LIFE_WIRE_ID = "b" * 64
+_COOK_WIRE_ID = "c" * 64
+_NAP_WIRE_ID = "d" * 64
+_EAT_WIRE_ID = "e" * 64
+_MISSING_WIRE_ID = "f" * 64
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "sims4_ai_mod"))
+
+@pytest.fixture(autouse=True)
+def _restore_shared_sim_context_module():
+    yield
+    importlib.reload(sim_context)
 
 
 class MakeEspressoSuperInteraction:   # real affordances are tuned classes; __name__ is the label source
@@ -22,7 +38,7 @@ class MakeEspressoSuperInteraction:   # real affordances are tuned classes; __na
 
 class _AOP:
     """The exact public AffordanceObjectPair fields used by the target EA build."""
-    def __init__(self, aff, target, *, parameters=None, super_affordance=None):
+    def __init__(self, aff, target, *, parameters=None):
         if not hasattr(aff, "potential_pie_menu_sub_interactions_gen"):
             aff.potential_pie_menu_sub_interactions_gen = classmethod(
                 lambda _cls, _target, _context, _scoring_gsi_handler=None, **_kwargs: (),
@@ -30,34 +46,18 @@ class _AOP:
         aff.allow_user_directed = True
         self.affordance = aff
         self.target = target
-        self.super_affordance = super_affordance or aff
-        self.super_interaction = None
         self.interaction_parameters = parameters or {}
-        self.executions = []
-
-    def test(self, context):
-        return context.sim._test_aop(self, context)
-
-    def test_and_execute(self, context):
-        test_result = self.test(context)
-        if not test_result:
-            return types.SimpleNamespace(
-                test_result=False, execute_result=False, interaction=None,
-            )
-        interaction = context.sim._execute_aop(self, context)
-        self.executions.append((context, interaction))
-        return types.SimpleNamespace(
-            test_result=True, execute_result=True, interaction=interaction,
-        )
 
 
 class _SimInstance:
     def __init__(self, pushed, *, tests=None):
         self.id = 1234
         self.inventory_component = None
+        self.queue = []
         self._pushed = pushed
         self._tests = list(tests or (True,))
         self.test_calls = []
+        self.queued = []
 
     def _test_aop(self, aop, ctx):
         self.test_calls.append((
@@ -71,32 +71,57 @@ class _SimInstance:
         ))
         return types.SimpleNamespace()
 
-    def test_super_affordance(self, *_args, **_kwargs):
-        raise AssertionError("the cached AOP, not Sim.test_super_affordance, owns testing")
+    def test_super_affordance(self, affordance, target, context, **parameters):
+        aop = types.SimpleNamespace(
+            affordance=affordance,
+            target=target,
+            interaction_parameters=parameters,
+        )
+        return self._test_aop(aop, context)
 
-    def push_super_affordance(self, *_args, **_kwargs):
-        raise AssertionError("the cached AOP, not Sim.push_super_affordance, owns execution")
+    def push_super_affordance(self, affordance, target, context, **parameters):
+        aop = types.SimpleNamespace(
+            affordance=affordance,
+            target=target,
+            interaction_parameters=parameters,
+        )
+        test_result = self._test_aop(aop, context)
+        if not test_result:
+            return types.SimpleNamespace(
+                test_result=False, execute_result=False, interaction=None,
+            )
+        self._execute_aop(aop, context)
+        base = sys.modules[
+            "interactions.base.super_interaction"
+        ].SuperInteraction
+        try:
+            is_capability = issubclass(affordance, base)
+        except TypeError:
+            is_capability = False
+        interaction = (
+            affordance(None, context, **parameters)
+            if is_capability else base(None, context)
+        )
+        self.queued.append(interaction)
+        return types.SimpleNamespace(
+            test_result=True, execute_result=True, interaction=interaction,
+        )
 
     def potential_phone_interactions(self, ctx):
         return iter(())
 
+    def potential_interactions(self, ctx):
+        return iter(())
 
-def _wire_response(request_id, tool_calls, settled_results=None):
-    response = {
+
+def _wire_response(request_id, tool_calls):
+    return {
         "request_id": request_id,
         "reply": "",
         "provider": "drive",
         "tool_calls": tool_calls,
         "decision": "act" if tool_calls else "noop",
     }
-    if settled_results is not None:
-        response["settlement_receipt"] = {
-            "receipt_id": "10000000-0000-4000-8000-000000000201",
-            "request_id": request_id,
-            "result_fingerprint": dispatch_coordinator.result_fingerprint(settled_results),
-            "dispatch_ids": list(settled_results),
-        }
-    return response
 
 
 def _stub_game(monkeypatch, *, objects):
@@ -105,6 +130,7 @@ def _stub_game(monkeypatch, *, objects):
     services.object_manager = staticmethod(lambda: type(
         "M", (), {"get_valid_objects_gen": lambda self: iter(objects)}
     )())
+    services.get_club_service = staticmethod(lambda: None)
     monkeypatch.setitem(sys.modules, "services", services)
     monkeypatch.setitem(sys.modules, "sims", types.ModuleType("sims"))
     ssi = types.ModuleType("sims.sim_info")
@@ -115,9 +141,6 @@ def _stub_game(monkeypatch, *, objects):
     # members, never locally invented integer layouts.
     ic = types.ModuleType("interactions.context")
     class Ctx:
-        SOURCE_PIE_MENU = object()
-        SOURCE_AUTONOMY = object()
-        SOURCE_SCRIPT = object()
         SOURCE_SCRIPT_WITH_USER_INTENT = object()
 
         def __init__(self, sim, source, priority, **kwargs):
@@ -130,25 +153,84 @@ def _stub_game(monkeypatch, *, objects):
             self.group_id = kwargs.get("group_id")
 
     ic.InteractionContext = Ctx
-    ic.QueueInsertStrategy = type(
-        "QIS", (), {"LAST": object(), "NEXT": object(), "FIRST": object()}
-    )
-    ic.InteractionSource = type("Src", (), {
-        "AUTONOMY": Ctx.SOURCE_AUTONOMY,
-        "SCRIPT_WITH_USER_INTENT": Ctx.SOURCE_SCRIPT_WITH_USER_INTENT,
-    })
+    ic.QueueInsertStrategy = type("QIS", (), {"NEXT": object()})
     monkeypatch.setitem(sys.modules, "interactions", types.ModuleType("interactions"))
     monkeypatch.setitem(sys.modules, "interactions.context", ic)
     pr = types.ModuleType("interactions.priority")
-    pr.Priority = type("P", (), {
-        "Low": object(), "Normal": object(), "High": object(), "Critical": object(),
-    })
+    pr.Priority = type("P", (), {"High": object(), "Critical": object()})
     monkeypatch.setitem(sys.modules, "interactions.priority", pr)
     finisher = types.ModuleType("interactions.interaction_finisher")
     finisher.FinishingType = type(
         "FinishingType", (), {"NATURAL": object(), "CANCELED": object()}
     )
     monkeypatch.setitem(sys.modules, "interactions.interaction_finisher", finisher)
+
+    base_package = types.ModuleType("interactions.base")
+    super_module = types.ModuleType("interactions.base.super_interaction")
+
+    class SuperInteraction:
+        def __init__(self, _aop=None, _context=None, **parameters):
+            self.interaction_parameters = parameters
+            self.finishing_type = None
+            self._finishing_callbacks = []
+
+        def register_on_finishing_callback(self, callback):
+            self._finishing_callbacks.append(callback)
+
+        def unregister_on_finishing_callback(self, callback):
+            self._finishing_callbacks.remove(callback)
+
+        def _exited_pipeline(self, *_args, **_kwargs):
+            return None
+
+        def kill(self):
+            self.killed = True
+            return True
+
+        def run(self):
+            result = True
+            run = getattr(self, "_run_interaction_gen", None)
+            if callable(run):
+                generator = run(None)
+                try:
+                    while True:
+                        next(generator)
+                except StopIteration as stopped:
+                    result = stopped.value
+            self._exited_pipeline()
+            self.finishing_type = (
+                finisher.FinishingType.NATURAL
+                if result else finisher.FinishingType.CANCELED
+            )
+            for callback in tuple(self._finishing_callbacks):
+                callback(self)
+            return result
+
+    super_module.SuperInteraction = SuperInteraction
+    tuningless = types.ModuleType("interactions.base.tuningless_interaction")
+    tuningless.create_tuningless_superinteraction = lambda _affordance: None
+    base_package.super_interaction = super_module
+    base_package.tuningless_interaction = tuningless
+    monkeypatch.setitem(sys.modules, "interactions.base", base_package)
+    monkeypatch.setitem(sys.modules, "interactions.base.super_interaction", super_module)
+    monkeypatch.setitem(
+        sys.modules, "interactions.base.tuningless_interaction", tuningless,
+    )
+
+    sims4 = sys.modules.get("sims4") or types.ModuleType("sims4")
+    sims4_tuning = types.ModuleType("sims4.tuning")
+    tuning_instances = types.ModuleType("sims4.tuning.instances")
+
+    def lock_instance_tunables(affordance, **fields):
+        for name, value in fields.items():
+            setattr(affordance, name, value)
+
+    tuning_instances.lock_instance_tunables = lock_instance_tunables
+    sims4.tuning = sims4_tuning
+    sims4_tuning.instances = tuning_instances
+    monkeypatch.setitem(sys.modules, "sims4", sims4)
+    monkeypatch.setitem(sys.modules, "sims4.tuning", sims4_tuning)
+    monkeypatch.setitem(sys.modules, "sims4.tuning.instances", tuning_instances)
 
 
 def _sim_info(sim_instance):
@@ -159,126 +241,547 @@ def _sim_info(sim_instance):
     })()
 
 
-def _drain(gt):
-    stop = threading.Event()
-
-    def _loop():
-        while not stop.is_set():
-            gt._drain()
-            time.sleep(0.002)
-
-    t = threading.Thread(target=_loop, daemon=True)
-    t.start()
-    return stop, t
-
-
-def _fresh_modules():
+def _runtime(monkeypatch, *, objects=()):
+    _stub_game(monkeypatch, objects=objects)
     import ai_sim_mod.available_actions as aa
+    import ai_sim_mod.dispatch_coordinator as coordinator
     import ai_sim_mod.game_thread as gt
     import ai_sim_mod.tool_executor as te
+    te.clear_runtime_state()
     gt.stop()
     gt._GENERATION += 1
     gt._ACTIVE = True
     gt._SIM_THREAD_IDENT = threading.get_ident()
+    coordinator.clear()
+    importlib.reload(sim_context)
+    sim_context._capture_location = lambda *_args: {
+        "perception": {"current": None, "map": []},
+        "complete": True,
+        "targets": (),
+    }
+    importlib.reload(queued_actions)
+    importlib.reload(dynamic_actions)
+    importlib.reload(life_actions)
+    life_actions.calendar_actions.enumerate_plans = lambda _info: ([], [])
     importlib.reload(aa)
     importlib.reload(te)
+    te.driven.clear()
+    te.capture.reset_for_test()
+    capture_session_id = te.capture.begin(gt.generation())
+    te.capture.activate(gt.generation(), capture_session_id)
     return aa, te, gt
 
 
-def _execute_with_pump(gt, te, name, args, sim_info):
+def _execute_tool(te, name, args, sim_info):
     dispatch_id = "00000000-0000-4000-8000-000000000201"
-    stop, thread = _drain(gt)
-    try:
-        return te.execute_batch([
-            {"id": dispatch_id, "name": name, "args": args},
-        ], sim_info=sim_info)[dispatch_id]
-    finally:
-        stop.set()
-        thread.join(timeout=1)
+    envelope = _execute_batch(te, [
+        {"id": dispatch_id, "name": name, "args": args},
+    ], sim_info=sim_info)
+    return envelope["results"][dispatch_id]
 
 
-def _execute_action(aa, sim_info, action_id, dispatch_id, preempt=False):
-    resolver = aa.resolve_on_thread(sim_info, action_id)
-    return aa.execute_resolved_on_thread(
-        sim_info, action_id, resolver, dispatch_id=dispatch_id, preempt=preempt,
+def _publish(te, sim_info, generation, request_id):
+    return te.capture.publish(
+        te.sim_context.wire_sim_id(sim_info),
+        generation,
+        request_id,
+        lambda _identity, _committed: True,
     )
 
 
-@pytest.mark.parametrize(("call", "message"), [
-    ({"id": "00000000-0000-4000-8000-000000000201", "name": "nope", "args": {}},
-     "unknown tool"),
-    ({"id": "00000000-0000-4000-8000-000000000201", "name": "act", "args": {}},
-     "invalid act arguments"),
-    ({"id": None, "name": "act",
-      "args": {"action_id": "valid-action", "reason": "", "preempt": False}},
-     "non-UUID dispatch id"),
-])
-def test_invalid_tool_call_is_rejected_by_response_validation(monkeypatch, call, message):
-    _stub_game(monkeypatch, objects=[])
-    _aa, te, _gt = _fresh_modules()
-    with pytest.raises(te.http_client.ControlPlaneError, match=message) as error:
-        te._validate_tool_call(call)
-    assert error.value.code == "INVALID_RESPONSE"
+def _execute_batch(
+        te, calls, sim_info,
+        request_id="00000000-0000-4000-8000-000000000001"):
+    validated = te._validate_tool_calls(calls)
+    generation = te.game_thread.generation()
+    control_epoch = _enable_response_loop(te, sim_info)
+    capture_identity = _publish(te, sim_info, generation, request_id)
+    batch = te._start_validated_batch(
+        validated,
+        sim_info=sim_info,
+        generation=generation,
+        control_epoch=control_epoch,
+        request_id=request_id,
+        **capture_identity,
+    )
+    if (not batch["body_deferred"] and not any(
+            isinstance(result, queued_actions.DeferredResult)
+            for result in batch["results"].values())):
+        batch.pop("body_deferred")
+        return batch
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        te.game_thread._drain()
+        _drain(sim_info)
+        if te._poll_validated_batch(
+                batch, sim_info, generation, control_epoch,
+                capture_identity["capture_session_id"],
+                capture_identity["capture_sequence"],
+                request_id):
+            batch.pop("body_deferred")
+            return batch
+        time.sleep(0.001)
+    raise AssertionError("tool execution did not cross the fake game queue")
 
 
-def test_act_rejects_every_noncanonical_argument_shape_before_execution(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    _aa, te, _gt = _fresh_modules()
+def _enable_response_loop(te, sim_info, control_epoch=7):
+    te.driven.replace_from_household_response({
+        "player_id": "player-" + "1" * 32,
+        "sims": [{
+            "sim_id": str(sim_info.sim_id),
+            "status": "enabled",
+            "control_epoch": control_epoch,
+        }],
+    })
+    return control_epoch
 
-    invalid = [
-        {"action_id": "valid-action", "reason": ""},
-        {"action_id": "valid-action", "reason": "", "preempt": 1},
-        {
-            "action_id": "valid-action",
-            "reason": "",
-            "preempt": False,
-            "priority": "high",
+
+def _run_response_loop(te, response, request_id, **kwargs):
+    if "capture_session_id" not in kwargs:
+        kwargs.update(_publish(
+            te,
+            kwargs["sim_info"],
+            kwargs["generation"],
+            request_id,
+        ))
+    completed = threading.Event()
+    outcome = {}
+
+    def _run():
+        try:
+            outcome["value"] = te.run_response_loop(
+                response, request_id, **kwargs,
+            )
+        except BaseException as exc:
+            outcome["error"] = exc
+        finally:
+            completed.set()
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    sim_info = kwargs.get("sim_info")
+    deadline = time.monotonic() + 3.0
+    while not completed.is_set() and time.monotonic() < deadline:
+        te.game_thread._drain()
+        _drain(sim_info)
+        completed.wait(0.001)
+    worker.join(0.1)
+    assert completed.is_set(), "response settlement did not complete"
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+def _submit_deferred_batch(
+        monkeypatch, te, response, sim_info, generation, control_epoch, deferred,
+        completed=None, capture_identity=None):
+    started = threading.Event()
+    monkeypatch.setattr(
+        te,
+        "_start_validated_batch",
+        lambda calls, **_kwargs: started.set() or {
+            "results": {calls[0]["id"]: deferred},
+            "idle_state": None,
+            "body_deferred": True,
         },
-        {
-            "action_id": "valid-action",
-            "reason": "",
-            "preempt": False,
-            "interrupt": True,
-        },
+    )
+    capture_identity = (
+        _publish(te, sim_info, generation, response["request_id"])
+        if capture_identity is None else capture_identity
+    )
+    handle = te.submit_response(
+        response, response["request_id"], sim_info=sim_info,
+        generation=generation, control_epoch=control_epoch, completed=completed,
+        **capture_identity,
+    )
+    assert started.wait(1.0)
+    return handle
+
+
+def _execute_action(aa, sim_info, action_id, dispatch_id, preempt=False):
+    args = {"action_id": action_id, "reason": "test", "preempt": preempt}
+    resolver = aa.prepare(sim_info, args)
+    generation, control_epoch = _current_fence(sim_info)
+    result = aa.execute(
+        sim_info, resolver, dispatch_id, args, generation, control_epoch,
+        lambda operation: operation(),
+    )
+    _drain(sim_info)
+    if isinstance(result, queued_actions.DeferredResult):
+        return result.poll()
+    return result
+
+
+def _execute_owned_action(owner, sim_info, resolver, dispatch_id, preempt=False):
+    args = {"action_id": "owner-test", "reason": "test", "preempt": preempt}
+    generation, control_epoch = _current_fence(sim_info)
+    result = owner.execute(
+        sim_info,
+        resolver,
+        dispatch_id,
+        args,
+        generation,
+        control_epoch,
+        lambda operation: operation(),
+    )
+    _drain(sim_info)
+    if isinstance(result, queued_actions.DeferredResult):
+        return result.poll()
+    return result
+
+
+def _current_fence(sim_info, control_epoch=7):
+    driven.replace_from_household_response({
+        "player_id": "player-" + "1" * 32,
+        "sims": [{
+            "sim_id": str(sim_info.sim_id),
+            "status": "enabled",
+            "control_epoch": control_epoch,
+        }],
+    })
+    return game_thread.generation(), control_epoch
+
+
+def _drain(sim_info):
+    if sim_info is None:
+        return
+    sim = sim_info.get_sim_instance()
+    for interaction in tuple(getattr(sim, "queued", ())):
+        interaction.run()
+        sim.queued.remove(interaction)
+
+
+def _snapshot(aa, sim_info, fresh=False, sources=None):
+    sources = sources or sim_context.capture_decision_sources(sim_info)
+    return aa.snapshot(sim_info, sources, fresh=fresh)
+
+
+def _entries(snapshot, owner):
+    return snapshot["available_actions"][owner]["entries"]
+
+
+def _all_entries(snapshot):
+    return [
+        entry
+        for owner in ("dynamic", "life")
+        for entry in _entries(snapshot, owner)
     ]
 
-    for args in invalid:
-        with pytest.raises(te.http_client.ControlPlaneError, match="invalid act arguments"):
-            te._validate_tool_call({
-                "id": "00000000-0000-4000-8000-000000000201",
-                "name": "act",
-                "args": args,
-            })
+
+def _owner_snapshot(owner, sim_info, sources=None):
+    sources = sources or sim_context.capture_decision_sources(sim_info)
+    state = owner.snapshot(sim_info, sources)
+    actions = [entry for entry, _resolver in state["entries"]]
+    resolvers = {
+        entry["id"]: resolver
+        for entry, resolver in state["entries"]
+    }
+    return actions, resolvers, state["health"]
+
+
+def _offered_action(aa, sim_info, kind):
+    actions = _all_entries(_snapshot(aa, sim_info, fresh=True))
+    for action in actions:
+        prepared = aa.prepare(sim_info, {"action_id": action["id"]})
+        if prepared is None:
+            continue
+        _owner, resolver = prepared
+        if resolver["kind"] == kind:
+            return action, resolver
+    raise AssertionError(f"action kind was not offered: {kind}")
+
+
+def _body_call(dispatch_id, action_id=_DYNAMIC_WIRE_ID):
+    return {
+        "id": dispatch_id, "name": "act",
+        "args": {"action_id": action_id, "reason": "", "preempt": False},
+    }
+
+
+def test_dispatch_contract_rejects_invalid_batches_before_execution(monkeypatch):
+    _aa, te, _gt = _runtime(monkeypatch)
+    request_id = "00000000-0000-4000-8000-000000000200"
+    first = "00000000-0000-4000-8000-000000000211"
+    second = "00000000-0000-4000-8000-000000000212"
+    valid = _body_call(first)
+    te._validate_tool_call(valid)
+    te._validate_tool_call(_body_call(first, _LIFE_WIRE_ID))
+    def aspiration(dispatch_id, name):
+        return {
+            "id": dispatch_id, "name": "set_aspiration", "args": {"aspiration": name},
+        }
+    duplicate_aspirations = _wire_response(request_id, [])
+    duplicate_aspirations["tool_calls"] = [
+        aspiration(first, "creative"), aspiration(second, "athletic"),
+    ]
+    mismatched = _wire_response(request_id, [_body_call(first)])
+    mismatched["decision"] = "noop"
+    no_sim = _wire_response(request_id, [])
+    no_sim["decision"] = "no_sim"
+    assert te._validate_response(no_sim, request_id) is no_sim
+    no_sim["tool_calls"] = [_body_call(first)]
+    bad_first = _body_call(first)
+    bad_first["args"].pop("action_id")
+    cases = [
+        (lambda: te._validate_tool_call({"id": first, "name": "nope", "args": {}}),
+         "unknown tool"),
+        (lambda: te._validate_tool_call({**valid, "args": {}}), "invalid act arguments"),
+        (lambda: te._validate_tool_call({**valid, "id": None}), "non-UUID dispatch id"),
+        (lambda: te._validate_tool_call({
+            **valid, "args": {**valid["args"], "priority": "high"},
+        }), "invalid act arguments"),
+        (lambda: te._validate_tool_call(
+            _body_call(first, "A" * 64)
+        ), "invalid act arguments"),
+        (lambda: te._validate_tool_calls([_body_call(first), _body_call(second)]),
+         "more than one body tool call"),
+        (lambda: te._validate_response(duplicate_aspirations, request_id),
+         "more than one set_aspiration"),
+        (lambda: te._validate_tool_calls([
+            _body_call(first), aspiration(second, "creative"),
+        ]), "non-body tool after the body tool"),
+        (lambda: te._validate_response(mismatched, request_id), "decision"),
+        (lambda: te._validate_response(no_sim, request_id), "decision"),
+        (lambda: te._validate_tool_calls([bad_first, _body_call(second)]),
+         "invalid act arguments"),
+    ]
+    for invoke, message in cases:
+        with pytest.raises(te.http_client.ControlPlaneError, match=message) as error:
+            invoke()
+        assert error.value.code == "INVALID_RESPONSE"
+
+
+def test_batch_reproves_epoch_before_owner_execution(monkeypatch):
+    aa, te, gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+    checks = iter((True, True, False))
+    prepared = []
+    executed = []
+    monkeypatch.setattr(te.driven, "is_current", lambda *_args: next(checks))
+    monkeypatch.setattr(
+        aa, "prepare", lambda *_args: prepared.append(True) or {},
+    )
+    monkeypatch.setattr(
+        aa, "execute", lambda *_args: executed.append(True) or {"status": "acted"},
+    )
+    request_id = "00000000-0000-4000-8000-000000000214"
+    capture_identity = _publish(te, info, gt.generation(), request_id)
+
+    with pytest.raises(te.http_client.ControlPlaneError) as revoked:
+        te._start_validated_batch(
+            [_body_call("00000000-0000-4000-8000-000000000213")],
+            info, gt.generation(), control_epoch,
+            capture_identity["capture_session_id"],
+            capture_identity["capture_sequence"],
+            request_id,
+        )
+
+    assert revoked.value.code == "CONTROL_REVOKED"
+    assert prepared == [True]
+    assert executed == []
+
+
+def test_non_body_deferred_evidence_does_not_defer_the_body_idle_snapshot(
+        monkeypatch):
+    aa, te, gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+    request_id = "00000000-0000-4000-8000-000000000215"
+    aspiration_id = "00000000-0000-4000-8000-000000000216"
+    body_id = "00000000-0000-4000-8000-000000000217"
+    deferred = queued_actions.DeferredResult(gt.generation())
+    idle_state = {
+        "sim_context": {"sim_id": str(info.sim_id)},
+        "available_actions": {
+            "dynamic": {
+                "entries": [],
+                "health": {"status": "ready", "reasons": []},
+            },
+            "life": {
+                "entries": [],
+                "health": {"status": "ready", "reasons": []},
+            },
+        },
+    }
+    monkeypatch.setattr(te.aspiration_tool, "prepare", lambda *_args: object())
+    monkeypatch.setattr(
+        te.aspiration_tool,
+        "execute",
+        lambda *_args: deferred,
+    )
+    monkeypatch.setattr(aa, "prepare", lambda *_args: object())
+    monkeypatch.setattr(
+        aa,
+        "execute",
+        lambda *_args: {"status": "acted"},
+    )
+    monkeypatch.setattr(
+        te.sim_context, "queue_state", lambda _info: {"is_idle": True},
+    )
+    monkeypatch.setattr(
+        te.decision_snapshot,
+        "capture",
+        lambda _info, fresh=False, continuation_id=None: idle_state,
+    )
+    capture_identity = _publish(te, info, gt.generation(), request_id)
+    batch = te._start_validated_batch(
+        te._validate_tool_calls([
+            {
+                "id": aspiration_id,
+                "name": "set_aspiration",
+                "args": {"aspiration": "Creative"},
+            },
+            _body_call(body_id),
+        ]),
+        info,
+        gt.generation(),
+        control_epoch,
+        capture_identity["capture_session_id"],
+        capture_identity["capture_sequence"],
+        request_id,
+    )
+
+    assert batch["body_deferred"] is False
+    assert batch["idle_state"] == idle_state
+    monkeypatch.setattr(
+        te.sim_context,
+        "queue_state",
+        lambda _info: pytest.fail(
+            "a non-body capability triggered a second body-idle wait"
+        ),
+    )
+    assert not te._poll_validated_batch(
+        batch,
+        info,
+        gt.generation(),
+        control_epoch,
+        capture_identity["capture_session_id"],
+        capture_identity["capture_sequence"],
+        request_id,
+    )
+    deferred.settle({"status": "acted"})
+    assert te._poll_validated_batch(
+        batch,
+        info,
+        gt.generation(),
+        control_epoch,
+        capture_identity["capture_session_id"],
+        capture_identity["capture_sequence"],
+        request_id,
+    )
+    assert batch["results"][aspiration_id] == {"status": "acted"}
+
+
+def test_decision_snapshot_materializes_shared_live_sources_once(monkeypatch):
+    class UseApple:
+        guid64 = 301
+
+    item = types.SimpleNamespace(
+        id=7, catalog_name="Apple", current_value=3, non_deletable_by_user=False,
+        stack_count=lambda: 1,
+    )
+    item.potential_interactions = lambda _context: iter((_AOP(UseApple, item),))
+    nearby = type("Table", (), {"id": 8})()
+    nearby.potential_interactions = lambda _context: iter((_AOP(UseApple, nearby),))
+    calls = {"inventory": 0, "objects": 0}
+
+    class Inventory:
+        def __iter__(self):
+            calls["inventory"] += 1
+            if calls["inventory"] > 1:
+                raise AssertionError("inventory was materialized twice")
+            return iter((item,))
+
+    _aa, te, _gt = _runtime(monkeypatch)
+    sim = _SimInstance([])
+    sim.inventory_component = Inventory()
+    manager = types.SimpleNamespace(get_valid_objects_gen=lambda: (
+        calls.__setitem__("objects", calls["objects"] + 1) or iter((nearby,))
+    ))
+    monkeypatch.setattr(sim_context.services, "object_manager", lambda: manager, raising=False)
+    monkeypatch.setattr(sim_context, "_get_needs", lambda _info: {})
+    seen = []
+    monkeypatch.setattr(sim_context, "_capture_location", lambda _sim, objects, complete: (
+        seen.append((objects, complete)) or {
+            "perception": {"current": None, "map": []}, "complete": complete, "targets": (),
+        }
+    ))
+
+    state = te.decision_snapshot.capture(_sim_info(sim), fresh=True)
+
+    assert calls == {"inventory": 1, "objects": 1}
+    assert seen == [((nearby,), True)]
+    assert state["sim_context"]["inventory"] == [{"name": "Apple", "count": 1, "value": 3}]
+    assert set(state["available_actions"]) == {"dynamic", "life"}
+    assert _entries(state, "dynamic")
+    assert any(action["category"] == "inventory" for action in _entries(state, "life"))
+    assert all("owner" not in action for action in _all_entries(state))
+
+
+def test_dynamic_scan_orders_phone_then_self_then_other_objects_once(monkeypatch):
+    calls = []
+
+    class Phone:
+        guid64 = 311
+
+    class SelfAction:
+        guid64 = 312
+
+    class ObjectAction:
+        guid64 = 313
+
+    class Sim(_SimInstance):
+        def potential_phone_interactions(self, context):
+            calls.append("phone")
+            return iter((_AOP(Phone, self),))
+
+        def potential_interactions(self, context):
+            calls.append("self")
+            return iter((_AOP(SelfAction, self),))
+
+    class Target:
+        id = 99
+
+        def potential_interactions(self, context):
+            calls.append("object")
+            return iter((_AOP(ObjectAction, self),))
+
+    sim = Sim([])
+    target = Target()
+    aa, _te, _gt = _runtime(monkeypatch, objects=[sim, target, sim])
+
+    labels = [
+        action["label"]
+        for action in _entries(_snapshot(aa, _sim_info(sim)), "dynamic")
+    ]
+
+    assert calls == ["phone", "self", "object"]
+    assert labels == ["Phone", "Self Action", "Object Action"]
 
 
 def test_snapshot_omits_objects_without_the_exact_menu_contract(monkeypatch):
     sim = _SimInstance([])
     obj = type("EspressoMachine", (), {"_super_affordances": (MakeEspressoSuperInteraction,)})()
-    _stub_game(monkeypatch, objects=[obj])
-    aa, _te, gt = _fresh_modules()
+    aa, _te, _gt = _runtime(monkeypatch, objects=[obj])
 
-    stop, t = _drain(gt)
-    try:
-        snapshot = aa.snapshot(_sim_info(sim))
-    finally:
-        stop.set()
-        t.join(timeout=1)
+    snapshot = _snapshot(aa, _sim_info(sim))
 
-    actions = snapshot["available_actions"]
+    actions = _entries(snapshot, "dynamic")
     # Private super-affordances lose AOP parameters and SI relationships. They must not be guessed.
-    assert snapshot["available_actions_health"]["status"] == "partial"
-    assert "potential_interactions_unavailable" in snapshot["available_actions_health"]["reasons"]
+    health = snapshot["available_actions"]["dynamic"]["health"]
+    assert health["status"] == "partial"
+    assert "potential_interactions_unavailable" in health["reasons"]
     assert actions == []
 
 
 def test_act_unavailable_when_id_not_in_menu(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    _aa, te, gt = _fresh_modules()
-    out = _execute_with_pump(
-        gt,
+    _aa, te, _gt = _runtime(monkeypatch)
+    out = _execute_tool(
         te,
         "act",
-        {"action_id": "does-not-exist", "reason": "", "preempt": False},
+        {"action_id": _MISSING_WIRE_ID, "reason": "", "preempt": False},
         _sim_info(_SimInstance([])),
     )
     assert out["status"] == "unavailable", out
@@ -291,24 +794,11 @@ def test_action_id_stays_stable_and_resolvable_across_snapshots(monkeypatch):
         def potential_interactions(self, _context):
             return iter((_AOP(MakeEspressoSuperInteraction, self),))
     obj = EspressoMachine()
-    _stub_game(monkeypatch, objects=[obj])
-    aa, te, gt = _fresh_modules()
-    stop, t = _drain(gt)
-    try:
-        first = aa.snapshot(_sim_info(sim))["available_actions"]
-        time.sleep(2.1)
-        second = aa.snapshot(_sim_info(sim))["available_actions"]
-        aid = first[0]["id"]
-        out = te.execute_batch([{
-            "id": "00000000-0000-4000-8000-000000000202",
-            "name": "act",
-            "args": {"action_id": aid, "reason": "drink coffee", "preempt": False},
-        }], sim_info=_sim_info(sim))["00000000-0000-4000-8000-000000000202"]
-    finally:
-        stop.set()
-        t.join(timeout=1)
-    assert aid == second[0]["id"]
-    assert out["status"] == "acted"
+    aa, _te, _gt = _runtime(monkeypatch, objects=[obj])
+    first = _entries(_snapshot(aa, _sim_info(sim)), "dynamic")
+    second = _entries(_snapshot(aa, _sim_info(sim), fresh=True), "dynamic")
+    assert first[0]["id"] == second[0]["id"]
+    assert aa.prepare(_sim_info(sim), {"action_id": first[0]["id"]}) is not None
 
 
 def test_act_reports_gone_when_revalidation_fails(monkeypatch):
@@ -317,130 +807,113 @@ def test_act_reports_gone_when_revalidation_fails(monkeypatch):
     class EspressoMachine:
         id = 42
         def __init__(self):
+            self.inventory_component = None
             self.aop = _AOP(MakeEspressoSuperInteraction, self)
         def potential_interactions(self, _context):
             return iter((self.aop,))
     obj = EspressoMachine()
-    _stub_game(monkeypatch, objects=[obj])
-    aa, te, gt = _fresh_modules()
-    stop, t = _drain(gt)
-    try:
-        actions = aa.snapshot(_sim_info(sim))["available_actions"]
-        out = te.execute_batch([{
-            "id": "00000000-0000-4000-8000-000000000203",
-            "name": "act",
-            "args": {
-                "action_id": actions[0]["id"], "reason": "drink coffee", "preempt": False,
-            },
-        }], sim_info=_sim_info(sim))["00000000-0000-4000-8000-000000000203"]
-    finally:
-        stop.set()
-        t.join(timeout=1)
+    aa, te, _gt = _runtime(monkeypatch, objects=[obj])
+    actions = _entries(_snapshot(aa, _sim_info(sim)), "dynamic")
+    out = _execute_batch(te, [{
+        "id": "00000000-0000-4000-8000-000000000203",
+        "name": "act",
+        "args": {
+            "action_id": actions[0]["id"], "reason": "drink coffee", "preempt": False,
+        },
+    }], sim_info=_sim_info(sim))["results"][
+        "00000000-0000-4000-8000-000000000203"
+    ]
     assert out["status"] == "gone"
     assert sim._pushed == []                   # never pushed an affordance that failed revalidation
 
 
-# ── ONE derivation for actions and events ────────────────────────────────────
-
-
 def test_describe_is_the_same_derivation_the_action_menu_uses(monkeypatch):
-    """`describe()` is what makes "what I can do" and "what I noticed" one vocabulary.
-
-    The event hook used to build its own description and emit a hard-coded `social_incoming`,
-    so a Sim could witness an interaction under one name and be offered the same interaction
-    under another, with nothing to reveal they were the same thing in the world. Two derivations
-    drift, and the drift is silent.
-    """
+    """The menu and observed interaction must share one exact description."""
     sim = _SimInstance([])
-    class EspressoMachine:
+    parameters = {"recipe_id": 314}
+
+    class PetTheDinosaurSuperInteraction:
+        guid64 = 99123
+
+    class Dinosaur:
         id = 42
-        def potential_interactions(self, _context):
-            return iter((_AOP(MakeEspressoSuperInteraction, self),))
-    obj = EspressoMachine()
-    _stub_game(monkeypatch, objects=[obj])
-    aa, _te, gt = _fresh_modules()
 
-    stop, t = _drain(gt)
-    try:
-        from_menu = aa.snapshot(_sim_info(sim))["available_actions"][0]
-        directly = aa.describe(MakeEspressoSuperInteraction, obj, action_id=from_menu["id"])
-    finally:
-        stop.set()
-        t.join(timeout=1)
+        def potential_interactions(self, context):
+            self.context = context
+            self.aop = _AOP(
+                PetTheDinosaurSuperInteraction,
+                self,
+                parameters=parameters,
+            )
+            return iter((self.aop,))
 
-    # Byte-identical: the menu entry IS a describe() call.
+    obj = Dinosaur()
+    aa, _te, _gt = _runtime(monkeypatch, objects=[obj])
+
+    from_menu = _entries(_snapshot(aa, _sim_info(sim)), "dynamic")[0]
+    directly = dynamic_actions.describe(
+        PetTheDinosaurSuperInteraction,
+        obj,
+        parameters,
+        obj.context,
+    )
+    executed = dynamic_actions.describe_executed(types.SimpleNamespace(
+        aop=obj.aop,
+        affordance=PetTheDinosaurSuperInteraction,
+        target=obj,
+        context=obj.context,
+        interaction_parameters=dict(parameters),
+    ))
+
     assert directly == from_menu
+    assert executed == from_menu
+    assert from_menu["label"] == "Pet The Dinosaur"
+    assert from_menu["target"] == "Dinosaur"
+    assert dynamic_actions.describe_executed(types.SimpleNamespace(
+        aop=obj.aop,
+        affordance=PetTheDinosaurSuperInteraction,
+        target=obj,
+        context=obj.context,
+        interaction_parameters={"recipe_id": 315},
+    )) is None
 
-
-def test_describe_names_an_affordance_it_has_never_seen(monkeypatch):
-    """No catalogue. An interaction from a pack this mod has never heard of must describe itself
-    correctly the first time it occurs — which is the whole reason event types are derived rather
-    than enumerated."""
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-
-    invented = type("PetTheDinosaurSuperInteraction", (), {"guid64": 99123})
-    target = type("Dinosaur", (), {"id": 7788})()
-    out = aa.describe(invented, target)
-
-    assert out["label"] == "Pet The Dinosaur"     # cleaned from the class name, no table consulted
-    assert out["target"] == "Dinosaur"
-    assert out["id"]
-
-
-@pytest.mark.parametrize("preempt", [False, True])
-def test_actions_use_the_exact_user_directed_context(monkeypatch, preempt):
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-    captured = {}
-    import interactions.context as ic
-    from interactions.priority import Priority
-    def _capture(self, sim, source, priority, **kw):
-        captured['source'] = source
-        captured['priority'] = priority
-        captured['insert'] = kw.get('insert_strategy')
-        captured['run_priority'] = kw.get('run_priority')
-    monkeypatch.setattr(ic.InteractionContext, '__init__', _capture)
-    ctx = aa._autonomy_context(object(), preempt)
-
-    assert ctx is not None, 'a None context crashes every caller'
-    assert captured['source'] == ic.InteractionContext.SOURCE_SCRIPT_WITH_USER_INTENT
-    assert captured['source'] != ic.InteractionContext.SOURCE_AUTONOMY
-    assert captured['priority'] is (Priority.Critical if preempt else Priority.High)
-    assert captured['run_priority'] is Priority.High
-    assert captured['insert'] == ic.QueueInsertStrategy.NEXT
-
-
-# ── set_aspiration: the one sanctioned game write ───────────────────────────
 
 def _stub_aspiration_manager(monkeypatch, tracks):
     """Stub services.get_instance_manager for ASPIRATION_TRACK, returning `tracks` (name -> track)."""
     services = sys.modules["services"]
     class _Mgr:
-        types = {i: t for i, t in enumerate(tracks)}  # noqa: RUF012
+        def __init__(self):
+            self.types = {i: track for i, track in enumerate(tracks)}
     services.get_instance_manager = staticmethod(lambda _t: _Mgr())
-    res = types.ModuleType("sims4.resources")
-    res.Types = types.SimpleNamespace(ASPIRATION_TRACK=1)
+    res = sys.modules.get("sims4.resources") or types.ModuleType("sims4.resources")
+    resource_types = getattr(res, "Types", types.SimpleNamespace())
+    resource_types.ASPIRATION_TRACK = 1
+    res.Types = resource_types
     sims4 = sys.modules.get("sims4") or types.ModuleType("sims4")
     sims4.resources = res
     monkeypatch.setitem(sys.modules, "sims4", sims4)
     monkeypatch.setitem(sys.modules, "sims4.resources", res)
+    import ai_sim_mod.sim_context as sim_context
+    monkeypatch.setattr(sim_context, "services", services)
+    monkeypatch.setattr(sim_context.sims4, "resources", res, raising=False)
 
 
 def test_set_aspiration_writes_primary_aspiration(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    _aa, te, gt = _fresh_modules()
+    _aa, te, gt = _runtime(monkeypatch)
     track = type("AspirationTrack_Author", (), {"is_valid_for_sim": staticmethod(lambda _s: True)})
     _stub_aspiration_manager(monkeypatch, [track])
+    sim = _SimInstance([])
 
     class SI:
+        sim_id = 1234
+
         def __init__(self):
             self._primary_aspiration = None
             self.write_thread = None
 
         @staticmethod
         def get_sim_instance():
-            return None
+            return sim
 
         @property
         def primary_aspiration(self):
@@ -452,44 +925,47 @@ def test_set_aspiration_writes_primary_aspiration(monkeypatch):
             self._primary_aspiration = value
 
     si = SI()
-    out = _execute_with_pump(
-        gt, te, "set_aspiration", {"aspiration": "AspirationTrack_Author"}, si
+    out = _execute_tool(
+        te, "set_aspiration", {"aspiration": "AspirationTrack_Author"}, si
     )
     assert out["status"] == "acted"
-    assert si.primary_aspiration is track   # THE write happened, to the verified attribute
+    assert si.primary_aspiration is track
     assert si.write_thread == gt.sim_thread_ident()
 
 
 @pytest.mark.parametrize("known", [True, False])
 def test_set_aspiration_rejects_invalid_or_unknown_track(monkeypatch, known):
-    _stub_game(monkeypatch, objects=[])
-    _aa, te, gt = _fresh_modules()
+    _aa, te, _gt = _runtime(monkeypatch)
     track = type("AspirationTrack_Adult", (), {"is_valid_for_sim": staticmethod(lambda _s: False)})
     _stub_aspiration_manager(monkeypatch, [track] if known else [])
 
     class SI:
+        sim_id = 1234
         primary_aspiration = "unchanged"
         get_sim_instance = staticmethod(lambda: None)
     si = SI()
-    out = _execute_with_pump(
-        gt, te, "set_aspiration",
+    out = _execute_tool(
+        te, "set_aspiration",
         {"aspiration": "AspirationTrack_Adult" if known else "Nope"}, si,
     )
     assert out["status"] == "failed"
     assert si.primary_aspiration == "unchanged"
 
 
-# ─── the full pie menu, the always-available phone, and nearest-first scanning ───
-
-
 def _vec(x):
     return type("V", (), {"x": float(x), "z": 0.0})()
 
 
-def test_component_pie_leaves_use_the_exact_aop_pipeline(monkeypatch):
+def test_submenu_uses_immediate_dispatch_scoped_idle_continuations(monkeypatch):
+    soup_category = type("PieMenuCategory_Soup", (), {})
+    cake_category = type("PieMenuCategory_Cake", (), {})
+
     class Recipe:
         guid64 = 2101
-        get_name = staticmethod(lambda _target, _context, recipe=None: "Cook %s" % recipe)
+        get_name = staticmethod(lambda _target, _context, recipe=None: f"Cook {recipe}")
+        get_pie_menu_category = staticmethod(
+            lambda recipe=None: soup_category if recipe == "soup" else cake_category
+        )
 
     class Choice:
         guid64 = 2100
@@ -521,158 +997,180 @@ def test_component_pie_leaves_use_the_exact_aop_pipeline(monkeypatch):
     station = Station(56, Choice)
     objects = [station]
     sim = _SimInstance([])
-    _stub_game(monkeypatch, objects=objects)
-    aa, _te, gt = _fresh_modules()
-    stop, thread = _drain(gt)
-    try:
-        snapshot = aa.snapshot(_sim_info(sim))
-        labels = {action["label"]: action for action in snapshot["available_actions"]}
-        assert {"Choice", "Cook soup", "Cook cake"} == set(labels)
-        assert labels["Cook soup"]["id"] != labels["Cook cake"]["id"]
-        assert station.expansion == {"surface": "object"}
-        out = _execute_action(
-            aa, _sim_info(sim), labels["Cook cake"]["id"],
-            dispatch_id="00000000-0000-4000-8000-000000000206", preempt=False,
-        )
-        assert out["status"] == "acted"
-        assert sim._pushed[0][0:2] == (Recipe, station)
-        assert sim._pushed[0][3] == {"recipe": "cake"}
-
-        objects[:] = [Station(57, BrokenChoice)]
-        aa._last_snapshot.clear()
-        broken = aa.snapshot(_sim_info(sim))
-    finally:
-        stop.set(); thread.join(timeout=1)
-
-    assert any(action["label"] == "Broken Choice" for action in broken["available_actions"])
-    assert "pie_menu_sub_interactions_failed" in broken["available_actions_health"]["reasons"]
-
-
-def test_aop_identity_covers_tuning_target_super_relationship_and_canonical_parameters(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-    target_a = type("Target", (), {"id": 11})()
-    target_b = type("Target", (), {"id": 12})()
-    affordance = type("ParameterizedMixer", (), {"guid64": 101})
-    super_a = type("SocialSuper", (), {"guid64": 201})
-    super_b = type("OtherSocialSuper", (), {"guid64": 202})
-
-    first = _AOP(
-        affordance, target_a, super_affordance=super_a,
-        parameters={"picked_item_ids": {9, 3}, "recipe": ["tea", 2]},
+    aa, _te, _gt = _runtime(monkeypatch, objects=objects)
+    monkeypatch.setattr(
+        _te.decision_snapshot,
+        "capture",
+        lambda info, fresh=False, continuation_id=None: {
+            "sim_context": {"sim_id": str(info.sim_id)},
+            **aa.snapshot(
+                info,
+                sim_context.capture_decision_sources(info),
+                fresh=fresh,
+                continuation_id=continuation_id,
+            ),
+        },
     )
-    reordered = _AOP(
-        affordance, target_a, super_affordance=super_a,
-        parameters={"recipe": ["tea", 2], "picked_item_ids": {3, 9}},
+    snapshot = _snapshot(aa, _sim_info(sim))
+    labels = {
+        action["label"]: action
+        for action in _entries(snapshot, "dynamic")
+    }
+    assert set(labels) == {"Choice"}
+    assert not hasattr(station, "expansion")
+
+    dispatch_id = "00000000-0000-4000-8000-000000000206"
+    opened = _execute_batch(_te, [{
+        "id": dispatch_id,
+        "name": "act",
+        "args": {
+            "action_id": labels["Choice"]["id"],
+            "reason": "choose a recipe",
+            "preempt": False,
+        },
+    }],
+        sim_info=_sim_info(sim),
+        request_id="00000000-0000-4000-8000-000000000002",
     )
-    changed_parameter = _AOP(
-        affordance, target_a, super_affordance=super_a,
-        parameters={"picked_item_ids": {3, 10}, "recipe": ["tea", 2]},
+    leaves = {
+        action["label"]: action
+        for action in _entries(opened["idle_state"], "dynamic")
+    }
+
+    assert opened["results"] == {dispatch_id: {"status": "acted"}}
+    assert set(leaves) == {"Cook soup", "Cook cake"}
+    assert sim._pushed == []
+    assert dispatch_id not in aa._receipt_callbacks
+    assert leaves["Cook soup"]["id"] != leaves["Cook cake"]["id"]
+    assert leaves["Cook soup"]["category"] == "soup"
+    assert leaves["Cook cake"]["category"] == "cake"
+    assert station.expansion == {"surface": "object"}
+    out = _execute_action(
+        aa, _sim_info(sim), leaves["Cook cake"]["id"],
+        dispatch_id="00000000-0000-4000-8000-000000000207", preempt=False,
     )
-    changed_super = _AOP(
-        affordance, target_a, super_affordance=super_b,
-        parameters={"picked_item_ids": {3, 9}, "recipe": ["tea", 2]},
+    assert out["status"] == "acted"
+    assert sim._pushed[0][0:2] == (Recipe, station)
+    assert sim._pushed[0][3] == {"recipe": "cake"}
+
+    objects[:] = [Station(57, BrokenChoice)]
+    aa._last_snapshot.clear()
+    broken = _snapshot(aa, _sim_info(sim))
+    broken_action = next(
+        action for action in _entries(broken, "dynamic")
+        if action["label"] == "Broken Choice"
     )
-    changed_target = _AOP(
-        affordance, target_b, super_affordance=super_a,
-        parameters={"picked_item_ids": {3, 9}, "recipe": ["tea", 2]},
+    failed_id = "00000000-0000-4000-8000-000000000208"
+    failed = _execute_batch(_te, [{
+        "id": failed_id,
+        "name": "act",
+        "args": {
+            "action_id": broken_action["id"],
+            "reason": "open the broken picker",
+            "preempt": False,
+        },
+    }], sim_info=_sim_info(sim))
+    assert failed["results"][failed_id]["status"] == "failed"
+    assert any(
+        action["label"] == "Broken Choice"
+        for action in _entries(failed["idle_state"], "dynamic")
     )
-    class OtherAOP(_AOP):
-        pass
-    changed_aop_type = OtherAOP(
-        affordance, target_a, super_affordance=super_a,
-        parameters={"picked_item_ids": {3, 9}, "recipe": ["tea", 2]},
-    )
-
-    identity = aa._aop_identity(first)
-    assert identity == aa._aop_identity(reordered)
-    assert all(identity != aa._aop_identity(changed) for changed in (
-        changed_parameter, changed_super, changed_target, changed_aop_type,
-    ))
+    assert failed_id not in aa._receipt_callbacks
 
 
-def test_parameterized_aops_use_the_native_parameter_aware_name_and_category(monkeypatch):
-    coffee_category = type("PieMenuCategory_Coffee", (), {})
-    tea_category = type("PieMenuCategory_Tea", (), {})
+def test_nested_submenus_reuse_the_ordinary_immediate_result_path(monkeypatch):
+    class Final:
+        guid64 = 2203
 
-    class MakeDrink:
-        guid64 = 707
+    class Middle:
+        guid64 = 2202
 
-        @staticmethod
-        def get_name(_target, _context, recipe=None):
-            return "Make %s" % recipe
+        @classmethod
+        def potential_pie_menu_sub_interactions_gen(
+                cls, target, context, _gsi=None, **parameters):
+            return ((_AOP(Final, target), object()),)
 
-        @staticmethod
-        def get_pie_menu_category(recipe=None):
-            return coffee_category if recipe == "coffee" else tea_category
+    class Root:
+        guid64 = 2201
 
-    class Kettle:
-        id = 808
+        @classmethod
+        def potential_pie_menu_sub_interactions_gen(
+                cls, target, context, _gsi=None, **parameters):
+            return ((_AOP(Middle, target), object()),)
 
-        def potential_interactions(self, _context):
-            return iter((
-                _AOP(MakeDrink, self, parameters={"recipe": "coffee"}),
-                _AOP(MakeDrink, self, parameters={"recipe": "tea"}),
-            ))
+    class Target:
+        id = 2200
+
+        def potential_interactions(self, context):
+            return iter((_AOP(Root, self),))
 
     sim = _SimInstance([])
-    _stub_game(monkeypatch, objects=[Kettle()])
-    aa, _te, gt = _fresh_modules()
-    stop, thread = _drain(gt)
-    try:
-        actions = aa.snapshot(_sim_info(sim))["available_actions"]
-    finally:
-        stop.set(); thread.join(timeout=1)
+    aa, te, _gt = _runtime(monkeypatch, objects=[Target()])
+    monkeypatch.setattr(
+        te.decision_snapshot,
+        "capture",
+        lambda info, fresh=False, continuation_id=None: {
+            "sim_context": {"sim_id": str(info.sim_id)},
+            **aa.snapshot(
+                info,
+                sim_context.capture_decision_sources(info),
+                fresh=fresh,
+                continuation_id=continuation_id,
+            ),
+        },
+    )
+    info = _sim_info(sim)
+    root = _entries(_snapshot(aa, info), "dynamic")[0]
+    first_dispatch = "00000000-0000-4000-8000-000000000221"
+    first = _execute_batch(
+        te,
+        [{
+            "id": first_dispatch,
+            "name": "act",
+            "args": {
+                "action_id": root["id"],
+                "reason": "open root",
+                "preempt": False,
+            },
+        }],
+        info,
+        request_id="00000000-0000-4000-8000-000000000021",
+    )
+    middle = _entries(first["idle_state"], "dynamic")[0]
+    assert middle["label"] == "Middle"
+    assert sim._pushed == []
 
-    drinks = {action["label"]: action for action in actions if action["label"].startswith("Make ")}
-    assert set(drinks) == {"Make coffee", "Make tea"}
-    assert drinks["Make coffee"]["category"] == "coffee"
-    assert drinks["Make tea"]["category"] == "tea"
-    assert drinks["Make coffee"]["id"] != drinks["Make tea"]["id"]
+    second_dispatch = "00000000-0000-4000-8000-000000000222"
+    second = _execute_batch(
+        te,
+        [{
+            "id": second_dispatch,
+            "name": "act",
+            "args": {
+                "action_id": middle["id"],
+                "reason": "open nested menu",
+                "preempt": False,
+            },
+        }],
+        info,
+        request_id="00000000-0000-4000-8000-000000000022",
+    )
+    final = _entries(second["idle_state"], "dynamic")[0]
+    assert final["label"] == "Final"
+    assert sim._pushed == []
+    assert dynamic_actions._continuations == {}
+
+    assert _execute_action(
+        aa,
+        info,
+        final["id"],
+        "00000000-0000-4000-8000-000000000223",
+    )["status"] == "acted"
+    assert sim._pushed[0][0] is Final
 
 
-def test_category_rejects_attribute_aliases_without_the_exact_method(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-    category = type("PieMenuCategory_Social", (), {})
-    affordance = type("Talk", (), {
-        "category": category,
-        "pie_menu_category": category,
-    })
-
-    assert aa._category_for(affordance) == ""
-
-
-def test_inventory_rejects_private_object_collections_when_not_iterable(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-    hidden_item = object()
-
-    class Inventory:
-        _objects = {1: hidden_item}
-        objects = {1: hidden_item}
-
-    state = {"complete": True, "reasons": []}
-    sim = types.SimpleNamespace(inventory_component=Inventory())
-
-    assert aa._inventory_objects(sim, state) == []
-    assert state == {"complete": False, "reasons": ["inventory_scan_failed"]}
-
-
-def test_object_manager_rejects_values_alias_without_exact_generator(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-    state = {"complete": True, "reasons": []}
-    manager = types.SimpleNamespace(values=lambda: [object()])
-
-    assert aa._valid_objects(manager, state) == []
-    assert state == {"complete": False, "reasons": ["scan_incomplete"]}
-
-
-def test_sim_detection_requires_sim_info_identity_not_a_class_name(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-    named_sim = type("Sim", (), {"id": 41})()
+def test_sim_identity_requires_a_positive_sim_info_identity(monkeypatch):
+    _aa, _te, _gt = _runtime(monkeypatch)
     actual_sim = types.SimpleNamespace(
         id=42,
         sim_info=types.SimpleNamespace(sim_id=99),
@@ -681,22 +1179,14 @@ def test_sim_detection_requires_sim_info_identity_not_a_class_name(monkeypatch):
         sim_id=88,
         sim_info=types.SimpleNamespace(id=99),
     )
+    zero_sim = types.SimpleNamespace(sim_info=types.SimpleNamespace(sim_id=0))
 
-    assert aa._is_sim(named_sim) is False
-    assert aa._is_sim(actual_sim) is True
-    assert aa._persistent_ident(actual_sim) == ["sim", 99]
-    assert aa._is_sim(malformed_sim) is False
-    assert aa._persistent_ident(malformed_sim) is None
-
-
-def test_snapshot_key_requires_the_canonical_sim_info_id(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-
-    for value in (None, 0, -1, "1234", True):
-        with pytest.raises(ValueError):
-            aa._sim_key(types.SimpleNamespace(sim_id=value))
-    assert aa._sim_key(types.SimpleNamespace(sim_id=1234)) == "1234"
+    assert dynamic_actions._persistent_ident(actual_sim) == ["sim", 99]
+    assert dynamic_actions._persistent_ident(malformed_sim) is None
+    assert dynamic_actions._persistent_ident(zero_sim) is None
+    for invalid in (-1, "99", True):
+        claimed_sim = types.SimpleNamespace(sim_id=invalid, id=999)
+        assert dynamic_actions._persistent_ident(claimed_sim) is None
 
 
 def test_unencodable_aop_is_omitted_and_menu_reports_partial(monkeypatch):
@@ -709,128 +1199,154 @@ def test_unencodable_aop_is_omitted_and_menu_reports_partial(monkeypatch):
             return iter((_AOP(Affordance, self, parameters={"opaque": object()}),))
 
     sim = _SimInstance([])
-    _stub_game(monkeypatch, objects=[Target()])
-    aa, _te, gt = _fresh_modules()
-    stop, thread = _drain(gt)
-    try:
-        snapshot = aa.snapshot(_sim_info(sim))
-    finally:
-        stop.set(); thread.join(timeout=1)
+    aa, _te, _gt = _runtime(monkeypatch, objects=[Target()])
+    snapshot = _snapshot(aa, _sim_info(sim))
 
-    assert snapshot["available_actions"] == []
-    assert snapshot["available_actions_health"]["status"] == "partial"
-    assert "aop_identity_unencodable" in snapshot["available_actions_health"]["reasons"]
+    assert _entries(snapshot, "dynamic") == []
+    health = snapshot["available_actions"]["dynamic"]["health"]
+    assert health["status"] == "partial"
+    assert "affordance_identity_unencodable" in health["reasons"]
 
 
-def test_aop_that_changes_while_being_tested_is_not_published_under_a_stale_id(monkeypatch):
-    class Affordance:
-        guid64 = 505
+def test_life_owner_survives_an_unavailable_dynamic_context(monkeypatch):
+    class Item:
+        id = 77
+        current_value = 4
+        non_deletable_by_user = False
+        catalog_name = "Apple"
 
-    class Target:
-        id = 606
+        @staticmethod
+        def stack_count():
+            return 1
 
-        def __init__(self):
-            self.aop = _AOP(Affordance, self, parameters={"choice": "offered"})
+        @staticmethod
+        def potential_interactions(_context):
+            return iter(())
+
+    sim = _SimInstance([])
+    item = Item()
+    sim.inventory_component = [item]
+    aa, _te, _gt = _runtime(monkeypatch)
+    native_context = queued_actions.interaction_context
+    contexts = iter((None, native_context(sim, False)))
+    monkeypatch.setattr(
+        queued_actions,
+        "interaction_context",
+        lambda _sim, _preempt: next(contexts),
+    )
+
+    snapshot = _snapshot(aa, _sim_info(sim), fresh=True)
+
+    assert _entries(snapshot, "dynamic") == []
+    assert len(_entries(snapshot, "life")) == 1
+    sale = _entries(snapshot, "life")[0]
+    assert set(sale["id"]) <= set("0123456789abcdef")
+    assert len(sale["id"]) == 64
+    assert "owner" not in sale
+    assert sale["category"] == "inventory"
+    assert snapshot["available_actions"] == {
+        "dynamic": {
+            "entries": [],
+            "health": {
+                "status": "partial", "reasons": ["interaction_context_unavailable"],
+            },
+        },
+        "life": {
+            "entries": [sale],
+            "health": {"status": "ready", "reasons": []},
+        },
+    }
+
+
+def test_dynamic_owner_keeps_native_actions_when_sale_envelope_is_not_viable(monkeypatch):
+    class EspressoMachine:
+        id = 42
 
         def potential_interactions(self, _context):
-            return iter((self.aop,))
+            return iter((_AOP(MakeEspressoSuperInteraction, self),))
 
-    target = Target()
-
-    class MutatingSim(_SimInstance):
-        def _test_aop(self, aop, context):
-            result = super()._test_aop(aop, context)
-            target.aop.interaction_parameters["choice"] = "changed"
-            return result
-
-    sim = MutatingSim([])
-    _stub_game(monkeypatch, objects=[target])
-    aa, _te, gt = _fresh_modules()
-    stop, thread = _drain(gt)
-    try:
-        snapshot = aa.snapshot(_sim_info(sim))
-    finally:
-        stop.set(); thread.join(timeout=1)
-
-    assert snapshot["available_actions"] == []
-    assert snapshot["available_actions_health"]["status"] == "partial"
-    assert "aop_changed_during_test" in snapshot["available_actions_health"]["reasons"]
-
-
-def test_context_does_not_fall_back_when_user_intent_contract_is_missing(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-    import interactions.context as context_module
-    monkeypatch.delattr(context_module.InteractionContext, "SOURCE_SCRIPT_WITH_USER_INTENT")
-
-    assert aa._autonomy_context(object(), False) is None
-
-
-def test_aop_contract_does_not_require_sim_level_test_or_push_methods(monkeypatch):
-    class HiddenAffordance:
-        guid64 = 304
-
-    class ExactAopSim:
-        id = 10
-
-        def __init__(self):
-            self.aop = _AOP(MakeEspressoSuperInteraction, self)
-            self.hidden = _AOP(HiddenAffordance, self)
-            self.hidden.affordance.allow_user_directed = False
-            self.test_calls = []
-            self.executed = []
-
-        def potential_phone_interactions(self, _context):
-            return iter((self.aop, self.hidden))
-
-        def _test_aop(self, aop, context):
-            self.test_calls.append((aop, context))
-            return True
-
-        def _execute_aop(self, aop, context):
-            self.executed.append((aop, context))
-            return types.SimpleNamespace()
-
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-    sim = ExactAopSim()
-    aa._reward_actions = lambda *_args, **_kwargs: []
-    aa._club_actions = lambda *_args, **_kwargs: []
-    aa._calendar_actions = lambda *_args, **_kwargs: []
-    aa._map_navigation_targets = lambda *_args, **_kwargs: []
-
-    actions, cache, health = aa._gather(_sim_info(sim), 40)
-    assert len(actions) == len(cache) == 1
-    assert health == {"status": "ready", "reasons": []}
-    aa._cache[aa._sim_key(_sim_info(sim))] = cache
-    assert _execute_action(
-        aa, _sim_info(sim), actions[0]["id"],
-        dispatch_id="00000000-0000-4000-8000-000000000205", preempt=False,
-    )["status"] == "acted"
-    assert sim.executed[0][0] is sim.aop
-    assert not hasattr(sim, "test_super_affordance")
-    assert not hasattr(sim, "push_super_affordance")
-
-
-def test_menu_health_distinguishes_ready_empty_from_unavailable(monkeypatch):
     sim = _SimInstance([])
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-    monkeypatch.setattr(aa, "_calendar_actions", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr(aa, "_club_actions", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr(aa, "_map_navigation_targets", lambda *_args, **_kwargs: [])
+    item = types.SimpleNamespace(
+        id=77, current_value=4, non_deletable_by_user=False,
+        catalog_name="Apple", stack_count=lambda: 1,
+        potential_interactions=lambda _context: iter(()),
+    )
+    sim.inventory_component = [item]
+    aa, _te, _gt = _runtime(monkeypatch, objects=[EspressoMachine()])
+    monkeypatch.setattr(
+        queued_actions, "capability_viable", lambda _sim, _context: False,
+    )
 
-    actions, _cache, health = aa._gather(_sim_info(sim), 40)
-    assert actions == []
-    assert health == {"status": "ready", "reasons": []}
+    snapshot = _snapshot(aa, _sim_info(sim), fresh=True)
 
-    monkeypatch.setattr(aa, "_autonomy_context", lambda _sim, _preempt: None)
-    actions, _cache, health = aa._gather(_sim_info(sim), 40)
-    assert actions == []
-    assert health == {"status": "unavailable", "reasons": ["interaction_context_unavailable"]}
+    assert [action["label"] for action in _entries(snapshot, "dynamic")] == [
+        "Make Espresso",
+    ]
+    assert snapshot["available_actions"]["dynamic"]["health"] == {
+        "status": "ready", "reasons": [],
+    }
+    assert snapshot["available_actions"]["life"]["health"] == {
+        "status": "unavailable",
+        "reasons": ["queued_capability_unavailable"],
+    }
 
 
-def test_inventory_sale_uses_stack_remove_currency_telemetry_and_destroy(monkeypatch):
+def test_act_receipts_return_only_to_the_owner_that_registered_them(monkeypatch):
+    aa, _te, _gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    calls = []
+    monkeypatch.setattr(
+        dynamic_actions, "after_receipt",
+        lambda dispatch_id, idle: calls.append((dispatch_id, idle)),
+    )
+    monkeypatch.setattr(
+        dynamic_actions, "execute", lambda *_args: {"status": "acted"},
+    )
+    monkeypatch.setattr(
+        life_actions, "execute", lambda *_args: {"status": "acted"},
+    )
+    args = {"action_id": _DYNAMIC_WIRE_ID, "reason": "test", "preempt": False}
+    generation, control_epoch = _current_fence(info)
+    aa.execute(
+        info, (dynamic_actions, {}), "native", args, generation, control_epoch,
+        lambda operation: operation(),
+    )
+    aa.execute(
+        info, (life_actions, {}), "synthetic", args, generation, control_epoch,
+        lambda operation: operation(),
+    )
+    aa.execute(
+        info, (dynamic_actions, {}), "revoked", args, generation, control_epoch,
+        lambda operation: operation(),
+    )
+    monkeypatch.setattr(
+        dynamic_actions, "abandon_receipt",
+        lambda dispatch_id: calls.append((dispatch_id, "abandoned")),
+    )
+    aa.abandon_receipt("revoked")
+
+    aa.after_receipt("native", True)
+    aa.after_receipt("synthetic", True)
+
+    assert calls == [("revoked", "abandoned"), ("native", True)]
+
+@pytest.mark.parametrize(
+    ("zero_stack", "credit_delta", "stale", "expected"),
+    [
+        (True, 36, False, {"status": "acted"}),
+        (False, 36, False, {
+            "status": "failed",
+            "error": "inventory sale did not commit its exact postcondition",
+        }),
+        (True, 35, False, {
+            "status": "failed",
+            "error": "inventory sale did not commit its exact postcondition",
+        }),
+        (True, 36, True, {"status": "gone"}),
+    ],
+)
+def test_inventory_sale_respects_the_irreversible_native_boundary(
+        monkeypatch, zero_stack, credit_delta, stale, expected):
     calls = {}
 
     class Item:
@@ -838,98 +1354,118 @@ def test_inventory_sale_uses_stack_remove_currency_telemetry_and_destroy(monkeyp
         current_value = 12
         non_deletable_by_user = False
         catalog_name = "Wild Mushroom"
-        definition = types.SimpleNamespace(tuning_file_id=9001)
 
-        @staticmethod
-        def stack_count():
-            return 3
+        def __init__(self):
+            self.count = 3
 
-        def potential_interactions(self, _ctx):
-            return iter(())
-
-        @staticmethod
-        def get_tags():
-            return {"collectible", "plant"}
+        def stack_count(self):
+            return self.count
 
     item = Item()
-
-    class Inventory(list):
-        def try_remove_object_by_id(self, item_id, count=1, sold=False):
-            calls["remove"] = (item_id, count, sold)
-            if sold:
-                # SimInventoryComponent performs this hook internally when `sold=True`.
-                self.publish_sell_from_inventory_telemetry(item.definition.tuning_file_id)
-            return True
-
-        def publish_sell_from_inventory_telemetry(self, tuning_id):
-            calls["telemetry"] = tuning_id
-
-    inventory = Inventory((item,))
+    inventory = [item]
     sim = _SimInstance([])
     sim.inventory_component = inventory
 
     class Household:
-        def add_currency_amount(self, *args, **kwargs):
-            calls["currency"] = (args, kwargs)
+        def __init__(self):
+            self.balance = 100
 
+        def get_currency_amount(self, currency):
+            calls.setdefault("funds", []).append(currency)
+            return self.balance
+
+    household = Household()
     info = _sim_info(sim)
-    info.household = Household()
-    _stub_game(monkeypatch, objects=[])
+    info.household = household
+    _runtime(monkeypatch)
     services = sys.modules["services"]
-    services.get_reset_and_delete_service = lambda: types.SimpleNamespace(
-        trigger_batch_destroy=lambda objects: calls.setdefault("destroy", objects)
-    )
+    services.active_household = lambda: household
 
-    bucks = types.ModuleType("bucks")
     bucks_enums = types.ModuleType("bucks.bucks_enums")
     bucks_enums.BucksType = types.SimpleNamespace(INVALID=0)
-    monkeypatch.setitem(sys.modules, "bucks", bucks)
+    monkeypatch.setitem(sys.modules, "bucks", types.ModuleType("bucks"))
     monkeypatch.setitem(sys.modules, "bucks.bucks_enums", bucks_enums)
+
+    class RepeatedItems(list):
+        def __init__(self):
+            super().__init__()
+
+        def add(self):
+            row = types.SimpleNamespace(id=None, count=None)
+            self.append(row)
+            return row
+
+    class InventorySellRequest:
+        def __init__(self):
+            self.sim_id = None
+            self.currency_type = None
+            self.items = RepeatedItems()
+
     protocolbuffers = types.ModuleType("protocolbuffers")
-    consts = types.ModuleType("protocolbuffers.Consts_pb2")
-    consts.TELEMETRY_OBJECT_SELL = 123
-    protocolbuffers.Consts_pb2 = consts
+    ui = types.ModuleType("protocolbuffers.UI_pb2")
+    ui.InventorySellRequest = InventorySellRequest
+    protocolbuffers.UI_pb2 = ui
     monkeypatch.setitem(sys.modules, "protocolbuffers", protocolbuffers)
-    monkeypatch.setitem(sys.modules, "protocolbuffers.Consts_pb2", consts)
+    monkeypatch.setitem(sys.modules, "protocolbuffers.UI_pb2", ui)
 
-    aa, _te, gt = _fresh_modules()
-    stop, thread = _drain(gt)
-    try:
-        sale = next(a for a in aa.snapshot(info)["available_actions"]
-                    if a["category"] == "inventory" and a["label"].startswith("Sell"))
-    finally:
-        stop.set(); thread.join(timeout=1)
+    text_format = types.ModuleType("google.protobuf.text_format")
+    def serialize(request):
+        calls["request"] = request
+        return "sale"
+    text_format.MessageToString = serialize
+    google = types.ModuleType("google")
+    google.protobuf = types.ModuleType("google.protobuf")
+    google.protobuf.text_format = text_format
+    monkeypatch.setitem(sys.modules, "google", google)
+    monkeypatch.setitem(sys.modules, "google.protobuf", google.protobuf)
+    monkeypatch.setitem(sys.modules, "google.protobuf.text_format", text_format)
 
-    assert "§36" in sale["label"]
-    out = _execute_action(
-        aa, info, sale["id"],
-        dispatch_id="00000000-0000-4000-8000-000000000205", preempt=False,
+    def sell_multiple(message):
+        calls["sell"] = message
+        if zero_stack:
+            item.count = 0
+        household.balance += credit_delta
+
+    inventory_commands = types.ModuleType("server_commands.inventory_commands")
+    inventory_commands.sim_inventory_sell_multiple = sell_multiple
+    monkeypatch.setitem(sys.modules, "server_commands", types.ModuleType("server_commands"))
+    monkeypatch.setitem(
+        sys.modules,
+        "server_commands.inventory_commands",
+        inventory_commands,
     )
-    assert out["status"] == "acted"
-    assert calls["remove"] == (77, 3, True)
-    assert calls["currency"][0][1:3] == (36, 123)
-    assert calls["currency"][1]["tags"] == frozenset(("collectible", "plant"))
-    assert calls["telemetry"] == 9001
-    assert calls["destroy"] == [item]
+
+    action, resolver = life_actions._sell_choice(item, [])
+    assert "owner" not in action
+    assert action["label"] == "Sell Wild Mushroom for §36"
+    if stale:
+        inventory.clear()
+    assert life_actions._execute_inventory_sale(info, sim, resolver) == expected
+    if stale:
+        assert "sell" not in calls
+        assert item.count == 3
+        assert household.balance == 100
+        return
+    request = calls["request"]
+    assert (request.sim_id, request.currency_type) == (1234, 0)
+    assert (request.items[0].id, request.items[0].count) == (77, 3)
+    assert calls["sell"] == "sale"
+    assert item.count == (0 if zero_stack else 3)
+    assert household.balance == 100 + credit_delta
+    assert calls["funds"] == [0, 0]
 
 
 def test_reward_is_revalidated_at_execution_and_refreshes_native_store(monkeypatch):
     class Reward:
         guid64 = 5150
         __name__ = "Reward_EnergizedPotion"
-
-        def __init__(self):
-            self.valid = True
-
-        def is_valid(self, _sim_info):
-            return self.valid
+        is_valid = staticmethod(lambda _sim_info: True)
 
     reward = Reward()
 
     class Tracker:
-        SATISFACTION_STORE_ITEMS = {reward: types.SimpleNamespace(cost=25)}
-
         def __init__(self):
+            self.SATISFACTION_STORE_ITEMS = {reward: types.SimpleNamespace(cost=25)}
             self.points = 100
             self.purchases = []
             self.sent = 0
@@ -948,126 +1484,138 @@ def test_reward_is_revalidated_at_execution_and_refreshes_native_store(monkeypat
     sim = _SimInstance([])
     info = _sim_info(sim)
     info.satisfaction_tracker = tracker
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-    action, resolver = aa._reward_actions(info)[0]
-    aa._cache[aa._sim_key(info)] = {action["id"]: resolver}
+    aa, _te, _gt = _runtime(monkeypatch)
+    action, _resolver = _offered_action(aa, info, "reward")
 
-    reward.valid = False
-    assert _execute_action(
-        aa, info, action["id"],
-        dispatch_id="00000000-0000-4000-8000-000000000206", preempt=False,
-    )["status"] == "gone"
-    assert tracker.purchases == []
-
-    reward.valid = True
-    assert _execute_action(
-        aa, info, action["id"],
-        dispatch_id="00000000-0000-4000-8000-000000000207", preempt=False,
-    )["status"] == "acted"
+    reward.guid64 = 5151
+    assert _execute_action(aa, info, action["id"], "reward-drift")["status"] == "gone"
+    reward.guid64 = 5150
+    assert _execute_action(aa, info, action["id"], "reward-2")["status"] == "acted"
     assert tracker.purchases == [5150]
     assert tracker.sent == 1
 
 
-def test_calendar_action_executes_a_fully_bound_plan_without_opening_ui(monkeypatch):
-    sim = _SimInstance([])
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-    info = _sim_info(sim)
-    plan = {
-        "kind": "calendar_schedule",
-        "identity": (7001, 1234, ((1234, 8001),), 9001, 123456, True, ()),
-        "zone_id": 9001,
-        "label": "Schedule Birthday Party in one hour",
-    }
-    monkeypatch.setattr(aa.calendar_actions, "enumerate_plans", lambda _info: ([plan], []))
-    action, resolver = aa._calendar_actions(info)[0]
-    aa._cache[aa._sim_key(info)] = {action["id"]: resolver}
-    calls = []
-    monkeypatch.setattr(
-        aa.calendar_actions,
-        "execute_plan",
-        lambda bound, selected: calls.append((bound, selected)) or {
-            "status": "acted", "action_id": bound["action_id"], "calendar_entry_id": 33,
-        },
-    )
+def _club_runtime(monkeypatch):
+    aa, _te, _gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    required, conflict = object(), object()
 
-    assert _execute_action(
-        aa, info, action["id"],
-        dispatch_id="00000000-0000-4000-8000-000000000208", preempt=False,
-    )["status"] == "acted"
-    assert calls == [(resolver, info)]
-    assert action["label"] == "Schedule Birthday Party in one hour"
-    assert action["target"] == "calendar"
-    authored_descriptor = "%s %s" % (action["label"], action["target"])
-    assert "Sim-hour" not in authored_descriptor
-    assert "9001" not in authored_descriptor
-
-
-def test_club_perk_gate_enforces_cost_prerequisites_conflicts_and_tests(monkeypatch):
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, _gt = _fresh_modules()
-    resolver_module = types.ModuleType("event_testing.resolver")
-    resolver_module.SingleSimResolver = lambda owner: ("resolver", owner)
-    event_testing = types.ModuleType("event_testing")
-    event_testing.resolver = resolver_module
-    monkeypatch.setitem(sys.modules, "event_testing", event_testing)
-    monkeypatch.setitem(sys.modules, "event_testing.resolver", resolver_module)
-
-    required = object()
-    conflict = object()
-
-    class Tests:
+    class Gate:
         allowed = True
-
         def run_tests(self, resolver=None):
-            assert resolver == ("resolver", "club")
             return self.allowed
 
-    tests = Tests()
+    gate = Gate()
     class Perk:
+        guid64, __name__, unlock_cost = 88, "FriendlyPerk", 10
+        display_name = staticmethod(lambda: "Friendly")
         associated_bucks_type = "club_bucks"
-        unlock_cost = 100
-        required_unlocks = (required,)
-        conflicting_perks = (conflict,)
-        available_for_puchase_tests = tests
+        required_unlocks, conflicting_perks = (required,), (conflict,)
+        available_for_puchase_tests = gate
 
     perk = Perk()
-
     class Tracker:
-        balance = 100
-        unlocked = {required}
-
+        def __init__(self, balance=10, unlocked=None, error=False):
+            self.balance = balance
+            self.unlocked = {required} if unlocked is None else set(unlocked)
+            self.error, self.purchases = error, 0
+        def all_perks_of_type_gen(self, _bucks_type):
+            return iter((perk,))
         def is_perk_unlocked(self, candidate):
+            if self.error:
+                raise RuntimeError("tracker unavailable")
             return candidate in self.unlocked
-
         def get_bucks_amount_for_type(self, _bucks_type):
             return self.balance
+        def pay_for_and_unlock_perk(self, _perk):
+            self.purchases += 1
+            return True
 
-    tracker = Tracker()
-    assert aa._club_perk_available(tracker, perk, "club") is True
-    tracker.balance = 99
-    assert aa._club_perk_available(tracker, perk, "club") is False
-    tracker.balance = 100
-    tracker.unlocked.clear()
-    assert aa._club_perk_available(tracker, perk, "club") is False
-    tracker.unlocked.update((required, conflict))
-    assert aa._club_perk_available(tracker, perk, "club") is False
-    tracker.unlocked.remove(conflict)
-    tests.allowed = False
-    assert aa._club_perk_available(tracker, perk, "club") is False
+    class Club:
+        pass
+    club = Club()
+    club.club_id, club.name, club.leader = 44, "Garden Club", info
+    club.bucks_tracker = Tracker()
+    club.is_zone_valid_for_gathering = lambda zone_id: zone_id == 101
+    state = {"members": [club], "zone_id": 101}
+    class Service:
+        def __init__(self):
+            self.clubs_to_gatherings_map = {}
+
+        def get_clubs_for_sim_info(self, selected):
+            assert selected is info
+            return tuple(state["members"])
+        def start_gathering(self, selected, invited_sims):
+            self.clubs_to_gatherings_map[selected] = (selected, invited_sims)
+    service = Service()
+    services = sys.modules["services"]
+    services.get_club_service = lambda: service
+    services.current_zone_id = lambda: state["zone_id"]
+    club_tuning = types.ModuleType("clubs.club_tuning")
+    club_tuning.ClubTunables = types.SimpleNamespace(CLUB_BUCKS_TYPE="club_bucks")
+    clubs = types.ModuleType("clubs")
+    clubs.club_tuning = club_tuning
+    monkeypatch.setitem(sys.modules, "clubs", clubs)
+    monkeypatch.setitem(sys.modules, "clubs.club_tuning", club_tuning)
+    resolver = types.ModuleType("event_testing.resolver")
+    resolver.SingleSimResolver = lambda owner: owner
+    monkeypatch.setitem(sys.modules, "event_testing.resolver", resolver)
+    return types.SimpleNamespace(
+        actions=aa, info=info, club=club, service=service,
+        state=state, perk=perk, Tracker=Tracker, required=required,
+        conflict=conflict, gate=gate,
+    )
+
+
+def test_club_start_revalidates_membership_gathering_and_zone(monkeypatch):
+    rt = _club_runtime(monkeypatch)
+    action, _entry = _offered_action(rt.actions, rt.info, "club_start")
+    def execute():
+        return _execute_action(
+            rt.actions, rt.info, action["id"], "club-start",
+        )["status"]
+    assert execute() == "acted"
+    rt.service.clubs_to_gatherings_map.clear()
+    rt.state["members"] = []
+    assert execute() == "gone"
+    rt.state["members"] = [rt.club]
+    rt.service.clubs_to_gatherings_map[rt.club] = object()
+    assert execute() == "gone"
+    rt.service.clubs_to_gatherings_map.clear()
+    rt.state["zone_id"] = 999
+    assert execute() == "gone"
+
+
+def test_club_perk_revalidates_current_tracker_and_every_purchase_gate(monkeypatch):
+    rt = _club_runtime(monkeypatch)
+    action, _entry = _offered_action(rt.actions, rt.info, "club_perk")
+    previous = rt.club.bucks_tracker
+    def execute(tracker):
+        rt.club.bucks_tracker = tracker
+        return _execute_action(rt.actions, rt.info, action["id"], "club-perk")["status"]
+    current = rt.Tracker()
+    assert execute(current) == "acted" and current.purchases == 1
+    assert previous.purchases == 0
+    rt.state["members"] = []
+    assert execute(rt.Tracker()) == "gone"
+    rt.state["members"] = [rt.club]
+    for tracker in (
+        rt.Tracker(balance=9), rt.Tracker(unlocked=(rt.required, rt.perk)),
+        rt.Tracker(unlocked=()), rt.Tracker(unlocked=(rt.required, rt.conflict)),
+    ):
+        assert execute(tracker) == "gone" and tracker.purchases == 0
+    rt.gate.allowed = False
+    assert execute(rt.Tracker()) == "gone"
+    rt.gate.allowed = True
+    assert execute(rt.Tracker(error=True)) == "failed"
 
 
 def test_navigation_is_tested_in_snapshot_and_executes_the_cached_exact_aop(monkeypatch):
     calls = {"build": [], "generated": []}
     sim = _SimInstance([])
     info = _sim_info(sim)
-    _stub_game(monkeypatch, objects=[])
+    _aa, _te, _gt = _runtime(monkeypatch)
     sys.modules["services"].current_zone_id = lambda: 101
-    aa, _te, _gt = _fresh_modules()
-    monkeypatch.setattr(aa, "_reward_actions", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr(aa, "_club_actions", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr(aa, "_calendar_actions", lambda *_args, **_kwargs: [])
 
     routing = types.ModuleType("routing")
     routing.SurfaceType = types.SimpleNamespace(SURFACETYPE_WORLD="world")
@@ -1090,7 +1638,7 @@ def test_navigation_is_tested_in_snapshot_and_executes_the_cached_exact_aop(monk
     monkeypatch.setitem(sys.modules, "server.pick_info", pick_info)
 
     sims4_math = types.ModuleType("sims4.math")
-    sims4_math.Vector3 = lambda *xyz: ("vector",) + xyz
+    sims4_math.Vector3 = lambda *xyz: ("vector", *xyz)
     monkeypatch.setitem(sys.modules, "sims4.math", sims4_math)
 
     terrain = types.ModuleType("objects.terrain")
@@ -1143,119 +1691,53 @@ def test_navigation_is_tested_in_snapshot_and_executes_the_cached_exact_aop(monk
         "position": [1.0, 2.0, 3.0],
         "level": 4,
     }
-    monkeypatch.setattr(
-        aa, "_map_navigation_targets", lambda *_args, **_kwargs: [destination]
+    sources = sim_context.capture_decision_sources(info)
+    sources["location"]["targets"] = (destination,)
+    actions, resolvers, _health = _owner_snapshot(
+        dynamic_actions, info, sources
     )
-    actions, cache, health = aa._gather(info, 40)
     action = next(item for item in actions if item["category"] == "navigation")
-    aa._cache[aa._sim_key(info)] = cache
 
-    assert health == {"status": "ready", "reasons": []}
-    assert action["id"] == aa._stable_id("navigate", "area:8:4")
-    assert len(sim.test_calls) == 1
     assert calls["build"] == [(
         sim, ("vector", 1.0, 2.0, 3.0), (101, 4, "world"), "terrain-pick",
         terrain.TerrainPoint,
     )]
-    snapshot_context = calls["generated"][0][1]
-    assert calls["generated"] == [(target, built["context"])]
-    assert snapshot_context is built["context"]
-    assert snapshot_context.pick is built["pick"]
-    assert snapshot_context.pick.target is target
-    assert snapshot_context.group_id == 1
+    snapshot_context = sim.test_calls[0][2]
     assert sim.test_calls[0] == (
         GoHere, target, snapshot_context, {"routing": "exact"},
     )
-    resolver = cache[action["id"]]
-    assert resolver["aop"].target is target
-    assert resolver["target"] is target
-    assert resolver["pick"] is built["pick"]
-    assert resolver["group_id"] == 1
+    resolver = resolvers[action["id"]]
 
-    assert _execute_action(
-        aa, info, action["id"],
+    assert _execute_owned_action(
+        dynamic_actions, info, resolver,
         dispatch_id="00000000-0000-4000-8000-000000000209", preempt=False,
     )["status"] == "acted"
     assert len(calls["build"]) == 1
     assert len(calls["generated"]) == 1
     execution_context = sim.test_calls[-1][2]
-    assert execution_context is not snapshot_context
     context_type = sys.modules["interactions.context"].InteractionContext
     priority_type = sys.modules["interactions.priority"].Priority
     insert_strategy = sys.modules["interactions.context"].QueueInsertStrategy
-    assert execution_context.source is context_type.SOURCE_SCRIPT_WITH_USER_INTENT
-    assert execution_context.priority is priority_type.High
-    assert execution_context.run_priority is priority_type.High
-    assert execution_context.insert_strategy is insert_strategy.NEXT
-    assert execution_context.pick is built["pick"]
-    assert execution_context.group_id == 1
-    assert sim.test_calls[-1] == (
-        GoHere, target, execution_context, {"routing": "exact"},
+    assert (
+        execution_context.sim,
+        execution_context.source,
+        execution_context.priority,
+        execution_context.run_priority,
+        execution_context.insert_strategy,
+        execution_context.pick,
+        execution_context.group_id,
+    ) == (
+        sim,
+        context_type.SOURCE_SCRIPT_WITH_USER_INTENT,
+        priority_type.High,
+        priority_type.High,
+        insert_strategy.NEXT,
+        built["pick"],
+        1,
     )
     assert sim._pushed == [(
         GoHere, target, execution_context, {"routing": "exact"},
     )]
-    assert resolver["aop"].executions[0][0] is execution_context
-    sim._tests = [False]
-    scan_state = {"complete": True, "reasons": []}
-    assert aa._terrain_navigation_choice(
-        sim, destination, scan_state
-    ) is None
-    assert scan_state == {"complete": True, "reasons": []}
-
-    sim_commands._build_terrain_interaction_target_and_context = (
-        lambda *_args: (target, object())
-    )
-    scan_state = {"complete": True, "reasons": []}
-    assert aa._terrain_navigation_choice(sim, destination, scan_state) is None
-    assert scan_state == {
-        "complete": False, "reasons": ["navigation_aop_unavailable"],
-    }
-
-
-def test_snapshot_offers_the_always_available_phone_in_an_empty_room(monkeypatch):
-    class CallSomeone:
-        __name__ = "CallSomeone"
-        guid64 = 3001
-
-    class _SimWithPhone(_SimInstance):
-        def potential_phone_interactions(self, ctx):
-            return iter([_AOP(CallSomeone, self)])
-
-    sim = _SimWithPhone([])
-    _stub_game(monkeypatch, objects=[])          # NOTHING nearby
-    aa, _te, gt = _fresh_modules()
-    stop, t = _drain(gt)
-    try:
-        actions = aa.snapshot(_sim_info(sim))["available_actions"]
-    finally:
-        stop.set(); t.join(timeout=1)
-    # The phone travels with the Sim: an empty room still offers phone actions.
-    assert any("Call" in a["label"] for a in actions)
-
-
-def test_partial_phone_generator_marks_action_health_partial(monkeypatch):
-    class CallSomeone:
-        __name__ = "CallSomeone"
-        guid64 = 3001
-
-    class _BrokenPhone(_SimInstance):
-        def potential_phone_interactions(self, _ctx):
-            yield _AOP(CallSomeone, self)
-            raise RuntimeError("pack interaction generator failed halfway")
-
-    sim = _BrokenPhone([])
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, gt = _fresh_modules()
-    stop, thread = _drain(gt)
-    try:
-        snapshot = aa.snapshot(_sim_info(sim))
-    finally:
-        stop.set(); thread.join(timeout=1)
-
-    assert any("Call" in a["label"] for a in snapshot["available_actions"])
-    assert snapshot["available_actions_health"]["status"] == "partial"
-    assert "phone_menu_failed" in snapshot["available_actions_health"]["reasons"]
 
 
 def test_snapshot_keeps_distant_mapped_object_navigation_beyond_nearby_scan_cap(monkeypatch):
@@ -1273,49 +1755,58 @@ def test_snapshot_keeps_distant_mapped_object_navigation_beyond_nearby_scan_cap(
     near, far = _obj(1, 1.0), _obj(2, 500.0)
     sim = _SimInstance([])
     sim.position = _vec(0.0)
-    _stub_game(monkeypatch, objects=[far, near])  # far is FIRST in manager order
-    aa, _te, gt = _fresh_modules()
-    monkeypatch.setattr(aa, "_MAX_OBJECTS", 1)     # only one object survives the cap
-    far_navigation_id = aa._stable_id("navigate", "object:2")
-    monkeypatch.setattr(aa, "_map_navigation_targets", lambda *_args, **_kwargs: [{
+    _aa, _te, _gt = _runtime(monkeypatch, objects=[far, near])
+    monkeypatch.setattr(
+        dynamic_actions, "_MAX_OBJECTS", 1
+    )  # only one object survives the cap
+    identity = dynamic_actions._choice_identity(Poke, far, {})
+    far_navigation_id = dynamic_actions._stable_id(
+        "navigate",
+        dynamic_actions._canonical_json(["object:2", identity]),
+    )
+    sources = sim_context.capture_decision_sources(_sim_info(sim))
+    sources["location"]["targets"] = ({
         "kind": "object", "semantic_id": "object:2", "label": "Go to Far Object",
         "target_label": "Far Object", "position": [500.0, 0.0, 0.0], "level": 0,
-        "object": far,
-    }])
+    },)
     monkeypatch.setattr(
-        aa,
+        dynamic_actions,
         "_terrain_navigation_choice",
         lambda _sim, _destination, _scan_state=None: (
-            {
-                "id": far_navigation_id, "label": "Go to Far Object",
+                {
+                    "id": far_navigation_id, "label": "Go to Far Object",
                 "target": "Far Object", "category": "navigation",
-                "commodities": [], "social": False,
+                "commodities": [],
             },
-            {"kind": "navigate", "label": "Go to Far Object", "mapped_object": far},
-        ),
+                {
+                    "kind": "navigate",
+                    "target": far,
+                    "affordance": Poke,
+                    "parameters": {},
+                    "identity": identity,
+                    "pick": types.SimpleNamespace(target=far),
+                    "group_id": 1,
+                    "label": "Go to Far Object",
+                },
+            ),
     )
-    stop, t = _drain(gt)
-    try:
-        snapshot = aa.snapshot(_sim_info(sim))
-    finally:
-        stop.set(); t.join(timeout=1)
-    sim_cache = aa._cache[aa._sim_key(_sim_info(sim))]
+    actions, sim_cache, health = _owner_snapshot(
+        dynamic_actions, _sim_info(sim), sources=sources
+    )
     scanned = {
         getattr(c["target"], "id", None)
         for c in sim_cache.values()
-        if c.get("kind") == "aop"
+        if c.get("kind") == "affordance"
     }
     assert 1 in scanned          # the NEAR object was scanned despite being second in manager order
     assert 2 not in scanned      # the far one was dropped by the cap
-    assert any(item["id"] == far_navigation_id for item in snapshot["available_actions"])
-    assert sim_cache[far_navigation_id]["mapped_object"] is far
-    assert snapshot["available_actions_health"]["status"] == "partial"
-    assert "nearby_object_cap" in snapshot["available_actions_health"]["reasons"]
+    assert any(item["id"] == far_navigation_id for item in actions)
+    assert sim_cache[far_navigation_id]["target"] is far
+    assert health["status"] == "partial"
+    assert "nearby_object_cap" in health["reasons"]
 
 
 def test_snapshot_is_cached_per_sim_never_served_across_sims(monkeypatch):
-    # THE high-severity bug the review caught: a time-only snapshot cache handed Sim B the menu
-    # enumerated for Sim A when both were driven inside the 2s TTL window. Each Sim must get its OWN.
     class CallAlice:
         __name__ = "CallAlice"
         guid64 = 5001
@@ -1324,9 +1815,14 @@ def test_snapshot_is_cached_per_sim_never_served_across_sims(monkeypatch):
         __name__ = "CallBob"
         guid64 = 5002
 
+    class Hidden:
+        guid64 = 5003
+
     class _SimA(_SimInstance):
         def potential_phone_interactions(self, ctx):
-            return iter([_AOP(CallAlice, self)])
+            visible, hidden = _AOP(CallAlice, self), _AOP(Hidden, self)
+            hidden.affordance.allow_user_directed = False
+            return iter([visible, hidden])
 
     class _SimB(_SimInstance):
         def potential_phone_interactions(self, ctx):
@@ -1337,153 +1833,841 @@ def test_snapshot_is_cached_per_sim_never_served_across_sims(monkeypatch):
                                "career_tracker": None,
                                "get_sim_instance": staticmethod(lambda: sim)})()
 
-    _stub_game(monkeypatch, objects=[])
-    aa, _te, gt = _fresh_modules()
-    stop, t = _drain(gt)
-    try:
-        menu_a = aa.snapshot(_info(1, _SimA([])))["available_actions"]
-        menu_b = aa.snapshot(_info(2, _SimB([])))["available_actions"]  # same TTL window
-    finally:
-        stop.set(); t.join(timeout=1)
-    assert any("Alice" in a["label"] for a in menu_a)
-    assert any("Bob" in a["label"] for a in menu_b)   # B got ITS OWN phone menu...
-    assert not any("Alice" in a["label"] for a in menu_b)  # ...not A's cached one
+    aa, _te, _gt = _runtime(monkeypatch)
+    sim_a = _SimA([])
+    info_a = _info(1, sim_a)
+    menu_a = _entries(_snapshot(aa, info_a), "dynamic")
+    menu_b = _entries(
+        _snapshot(aa, _info(2, _SimB([]))),
+        "dynamic",
+    )  # same TTL window
+    alice = next(action for action in menu_a if "Alice" in action["label"])
+    assert any("Bob" in a["label"] for a in menu_b)
+    assert not any("Hidden" in a["label"] for a in menu_a)
+    assert not any("Alice" in a["label"] for a in menu_b)
+    assert _execute_action(aa, info_a, alice["id"], "phone-aop")["status"] == "acted"
+    assert sim_a._pushed[0][:2] == (CallAlice, sim_a)
 
 
-@pytest.mark.parametrize("failure", ["prepare", "execute"])
-def test_response_loop_batches_in_order_and_keeps_dispatch_failures_independent(monkeypatch, failure):
-    _stub_game(monkeypatch, objects=[])
-    aa, te, gt = _fresh_modules()
+def test_response_loop_batches_in_order_and_keeps_dispatch_failures_independent(monkeypatch):
+    aa, te, gt = _runtime(monkeypatch)
     request_id = "00000000-0000-4000-8000-000000000403"
     aspiration_id = "00000000-0000-4000-8000-000000000201"
     act_id = "00000000-0000-4000-8000-000000000202"
     next_id = "00000000-0000-4000-8000-000000000203"
-    old_plan = {"kind": "calendar_schedule", "scheduled_ticks": 100}
-    plans = {"calendar-old": old_plan, "nap": {"kind": "aop"}}
-    order = []
-    jobs = []
+    first_action = {"kind": "aop", "version": 100}
+    plans = {_COOK_WIRE_ID: first_action, _NAP_WIRE_ID: {"kind": "aop"}}
+    acted = []
     posted = []
-    original_run = gt.run_on_sim_thread_sync
     monkeypatch.setattr(
-        gt, "run_on_sim_thread_sync",
-        lambda job, **kwargs: jobs.append(job) or original_run(job, **kwargs),
+        te.sim_context, "resolve_aspiration_track", lambda *_args: object(),
     )
-    def resolve_aspiration(_aspiration):
-        order.append("resolve aspiration")
-        if failure == "prepare":
-            raise RuntimeError("aspiration preparation failed")
-        return object()
-    def set_aspiration(*_args):
-        order.append("aspiration")
+    def fail_aspiration(*_args):
         raise RuntimeError("aspiration write failed")
-    monkeypatch.setattr(te, "_resolve_aspiration_track", resolve_aspiration)
-    monkeypatch.setattr(te, "_set_aspiration", set_aspiration)
+    monkeypatch.setattr(te.aspiration_tool, "execute", fail_aspiration)
     monkeypatch.setattr(
-        aa, "resolve_on_thread",
-        lambda _info, action_id: order.append(("resolve", action_id)) or plans[action_id],
+        aa, "prepare",
+        lambda _info, args: plans[args["action_id"]],
     )
     monkeypatch.setattr(
-        aa, "execute_resolved_on_thread",
-        lambda _info, action_id, resolver, _dispatch, _preempt:
-        order.append(("act", action_id, resolver))
-        or {"status": "acted", "action_id": action_id},
+        aa, "execute",
+        lambda _info, resolver, _dispatch, _args, _generation, _control_epoch,
+        _execute_current:
+        acted.append(resolver) or {"status": "acted"},
     )
     monkeypatch.setattr(
-        te.sim_context, "build_context_dict",
-        lambda _info: order.append("context") or {"name": "Bella"},
+        te.decision_snapshot, "capture",
+        lambda _info, fresh=False, continuation_id=None: {
+            "sim_context": {"name": "Bella"},
+            "available_actions": {
+                "dynamic": {
+                    "entries": [],
+                    "health": {"status": "ready", "reasons": []},
+                },
+                "life": {
+                    "entries": [],
+                    "health": {"status": "ready", "reasons": []},
+                },
+            },
+        },
     )
-    def refresh(_info):
-        order.append("refresh")
-        plans["calendar-old"] = {"kind": "calendar_schedule", "scheduled_ticks": 101}
-        return {"available_actions": []}
-    monkeypatch.setattr(aa, "fresh_state_on_thread", refresh)
 
-    def post_tools_result(body):
+    def post_tools_result(frozen):
+        body = json.loads(frozen.decode("utf-8"))
         posted.append(body)
         next_calls = [] if len(posted) == 2 else [
             {
                 "id": next_id,
                 "name": "act",
-                "args": {"action_id": "nap", "reason": "tired", "preempt": False},
+                "args": {
+                    "action_id": _NAP_WIRE_ID,
+                    "reason": "tired",
+                    "preempt": False,
+                },
             },
         ]
-        return _wire_response(request_id, next_calls, body["results"])
+        return _wire_response(request_id, next_calls)
 
     monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
-    final = te.run_response_loop(_wire_response(
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+    final = _run_response_loop(te, _wire_response(
         request_id,
         [
             {"id": aspiration_id, "name": "set_aspiration", "args": {"aspiration": "Creative"}},
             {
                 "id": act_id,
                 "name": "act",
-                "args": {"action_id": "calendar-old", "reason": "plan", "preempt": False},
+                "args": {
+                    "action_id": _COOK_WIRE_ID,
+                    "reason": "plan",
+                    "preempt": False,
+                },
             },
         ],
-    ), request_id, sim_info=_sim_info(_SimInstance([])), generation=gt.generation())
+    ), request_id, sim_info=info, generation=gt.generation(),
+        control_epoch=control_epoch)
 
-    expected = ["resolve aspiration", ("resolve", "calendar-old")]
-    if failure == "execute":
-        expected.append("aspiration")
-    assert order == expected + [
-        ("act", "calendar-old", old_plan), "context", "refresh",
-        ("resolve", "nap"), ("act", "nap", plans["nap"]), "context", "refresh",
-    ]
-    assert len(jobs) == 2
+    assert acted == [first_action, plans[_NAP_WIRE_ID]]
     assert posted[0]["results"][aspiration_id]["status"] == "failed"
     assert posted[0]["results"][act_id]["status"] == "acted"
     assert posted[1]["results"][next_id]["status"] == "acted"
+    assert [body["control_epoch"] for body in posted] == [control_epoch, control_epoch]
     assert final["tool_calls"] == []
 
 
-@pytest.mark.parametrize("failure", ["context", "menu"])
-def test_enrichment_failure_preserves_acted_result_through_ambiguous_delivery(monkeypatch, failure):
-    _stub_game(monkeypatch, objects=[])
-    aa, te, _gt = _fresh_modules()
+def test_context_failure_preserves_one_acted_result_through_ambiguous_delivery(
+        monkeypatch):
+    aa, te, gt = _runtime(monkeypatch)
     executed = []
     posted = []
-    monkeypatch.setattr(aa, "resolve_on_thread", lambda *_args: {"kind": "exact"})
+    monkeypatch.setattr(aa, "prepare", lambda *_args: {"kind": "exact"})
     monkeypatch.setattr(
-        aa, "execute_resolved_on_thread",
-        lambda _info, action_id, _resolver, _dispatch, _preempt:
-        executed.append(action_id) or {"status": "acted", "action_id": action_id},
+        aa, "execute",
+        lambda _info, _resolver, _dispatch, _args, _generation, _control_epoch,
+        _execute_current:
+        executed.append("eat") or {"status": "acted"},
     )
-    if failure == "context":
-        monkeypatch.setattr(
-            te.sim_context, "build_context_dict",
-            lambda _info: (_ for _ in ()).throw(RuntimeError("context failed")),
+    monkeypatch.setattr(
+        te.decision_snapshot, "capture",
+        lambda _info, fresh=False, continuation_id=None:
+        (_ for _ in ()).throw(RuntimeError("context failed")),
+    )
+    def post_tools_result(frozen):
+        posted.append(frozen)
+        if len(posted) < 3:
+            raise te.http_client.ControlPlaneUnreachableError("response lost")
+        return _wire_response(
+            "00000000-0000-4000-8000-000000000403", [],
         )
-        monkeypatch.setattr(
-            aa, "fresh_state_on_thread",
-            lambda _info: (_ for _ in ()).throw(AssertionError("menu ran after failed context")),
+
+    monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
+    monkeypatch.setattr(te.http_client, "retry_delay", lambda _attempt: 0.0)
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+
+    _run_response_loop(te, _wire_response(
+        "00000000-0000-4000-8000-000000000403",
+        [
+            {
+                "id": "00000000-0000-4000-8000-000000000201",
+                "name": "act",
+                "args": {
+                    "action_id": _EAT_WIRE_ID,
+                    "reason": "hungry",
+                    "preempt": False,
+                },
+            },
+        ],
+    ), "00000000-0000-4000-8000-000000000403", sim_info=info,
+        generation=gt.generation(), control_epoch=control_epoch)
+
+    assert executed == ["eat"]
+    assert posted == [posted[0]] * 3
+    body = json.loads(posted[0].decode("utf-8"))
+    assert body["results"] == {
+        "00000000-0000-4000-8000-000000000201": {"status": "acted"},
+    }
+    assert body["control_epoch"] == control_epoch
+
+
+def test_response_loop_rejects_a_second_body_without_fresh_idle_state(monkeypatch):
+    _aa, te, gt = _runtime(monkeypatch)
+    request_id = "00000000-0000-4000-8000-000000000403"
+    first_id = "00000000-0000-4000-8000-000000000201"
+    second_id = "00000000-0000-4000-8000-000000000202"
+    executed = []
+    monkeypatch.setattr(te, "_start_validated_batch", lambda calls, **_kwargs: (
+        executed.append(calls) or {
+            "results": {calls[0]["id"]: {"status": "acted"}},
+            "idle_state": None,
+            "body_deferred": False,
+        }
+    ))
+    monkeypatch.setattr(te.http_client, "post_tools_result", lambda _body: _wire_response(
+        request_id,
+        [_body_call(second_id)],
+    ))
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+
+    with pytest.raises(te.http_client.ControlPlaneError, match="fresh idle snapshot"):
+        _run_response_loop(
+            te,
+            _wire_response(request_id, [_body_call(first_id)]),
+            request_id,
+            sim_info=info,
+            generation=gt.generation(),
+            control_epoch=control_epoch,
         )
-    else:
-        monkeypatch.setattr(te.sim_context, "build_context_dict", lambda _info: {})
-        monkeypatch.setattr(
-            aa, "fresh_state_on_thread",
-            lambda _info: (_ for _ in ()).throw(RuntimeError("menu failed")),
+
+    assert len(executed) == 1
+
+
+def test_coordinator_waits_for_authoritative_capability_then_captures_idle(
+        monkeypatch):
+    _aa, te, gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+    generation = gt.generation()
+    request_id = "00000000-0000-4000-8000-000000000403"
+    dispatch_id = "00000000-0000-4000-8000-000000000201"
+    deferred = queued_actions.DeferredResult(gt.generation())
+    posted = []
+    idle_state = {
+        "sim_context": {"sim_id": str(info.sim_id)},
+        "available_actions": {
+            "dynamic": {
+                "entries": [],
+                "health": {"status": "ready", "reasons": []},
+            },
+            "life": {
+                "entries": [],
+                "health": {"status": "ready", "reasons": []},
+            },
+        },
+    }
+
+    monkeypatch.setattr(
+        te.sim_context, "queue_state", lambda _info: {"is_idle": True},
+    )
+    monkeypatch.setattr(
+        te.decision_snapshot,
+        "capture",
+        lambda _info, fresh=False, continuation_id=None: idle_state,
+    )
+
+    def post_tools_result(frozen):
+        posted.append(frozen)
+        return _wire_response(request_id, [])
+
+    monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
+    response = _wire_response(request_id, [_body_call(dispatch_id)])
+    handle = _submit_deferred_batch(
+        monkeypatch, te, response, info, generation, control_epoch, deferred,
+    )
+
+    assert posted == []
+    assert te.submit_response(
+        response, request_id, sim_info=info, generation=generation,
+        control_epoch=control_epoch,
+        capture_session_id=handle.capture_session_id,
+        capture_sequence=handle.capture_sequence,
+    ) is handle
+    for stale_generation, stale_epoch in (
+            (generation + 1, control_epoch),
+            (generation, control_epoch + 1)):
+        with pytest.raises(te.http_client.ControlPlaneError) as revoked:
+            te.submit_response(
+                response, request_id, sim_info=info,
+                generation=stale_generation, control_epoch=stale_epoch,
+                capture_session_id=handle.capture_session_id,
+                capture_sequence=handle.capture_sequence,
+            )
+        assert revoked.value.code == "CONTROL_REVOKED"
+    deferred.settle({"status": "failed", "error": "reward was already spent"})
+    deadline = time.monotonic() + 2.0
+    while not handle.done.is_set() and time.monotonic() < deadline:
+        gt._drain()
+        time.sleep(0.001)
+
+    assert handle.wait()["tool_calls"] == []
+    assert len(posted) == 1
+    body = json.loads(posted[0].decode("utf-8"))
+    assert body["results"] == {
+        dispatch_id: {
+            "status": "failed",
+            "error": "reward was already spent",
+        },
+    }
+    assert body["idle_state"] == idle_state
+
+
+def test_settlement_retains_stale_evidence_but_only_one_minimal_tombstone(
+        monkeypatch):
+    _aa, te, gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+    older_request = "00000000-0000-4000-8000-000000000471"
+    newer_request = "00000000-0000-4000-8000-000000000472"
+    terminal_request = "00000000-0000-4000-8000-000000000473"
+    older_dispatch = "00000000-0000-4000-8000-000000000474"
+    newer_dispatch = "00000000-0000-4000-8000-000000000475"
+    older_entered = threading.Event()
+    release_older = threading.Event()
+    started = []
+    posted = []
+
+    def start(calls, **_kwargs):
+        started.append(calls[0]["id"])
+        return {
+            "results": {calls[0]["id"]: {"status": "acted"}},
+            "idle_state": None,
+            "body_deferred": False,
+        }
+
+    def post(frozen):
+        request = json.loads(frozen.decode("utf-8"))["request_id"]
+        posted.append(request)
+        if request == older_request:
+            older_entered.set()
+            assert release_older.wait(1)
+        return _wire_response(request, [])
+
+    monkeypatch.setattr(te, "_start_validated_batch", start)
+    monkeypatch.setattr(te.http_client, "post_tools_result", post)
+    monkeypatch.setattr(
+        te.available_actions, "after_receipt", lambda *_args: None,
+    )
+    older_identity = _publish(te, info, gt.generation(), older_request)
+    older_response = _wire_response(
+        older_request, [_body_call(older_dispatch)],
+    )
+    older = te.submit_response(
+        older_response,
+        older_request,
+        sim_info=info,
+        generation=gt.generation(),
+        control_epoch=control_epoch,
+        **older_identity,
+    )
+    assert older_entered.wait(1)
+
+    newer_identity = _publish(te, info, gt.generation(), newer_request)
+    newer_response = _wire_response(
+        newer_request, [_body_call(newer_dispatch)],
+    )
+    newer = te.submit_response(
+        newer_response,
+        newer_request,
+        sim_info=info,
+        generation=gt.generation(),
+        control_epoch=control_epoch,
+        **newer_identity,
+    )
+    assert newer.wait()["tool_calls"] == []
+
+    coordinator = te._SETTLEMENT_COORDINATOR
+    assert coordinator._active_by_identity == {older.identity: older}
+    assert list(coordinator._completed_by_sim) == [str(info.sim_id)]
+    tombstone = coordinator._completed_by_sim[str(info.sim_id)]
+    assert isinstance(tombstone, te._CompletedSettlement)
+    assert tombstone.identity == newer.identity
+    assert not hasattr(tombstone, "batch")
+    assert not hasattr(tombstone, "sim_info")
+
+    callback_done = threading.Event()
+    duplicate = te.submit_response(
+        newer_response,
+        newer_request,
+        sim_info=info,
+        generation=gt.generation(),
+        control_epoch=control_epoch,
+        completed=lambda _value, _error: (
+            coordinator.retire_completed("unrelated"),
+            callback_done.set(),
+        ),
+        **newer_identity,
+    )
+    assert duplicate is tombstone
+    assert callback_done.wait(1)
+    assert started == [older_dispatch, newer_dispatch]
+
+    release_older.set()
+    assert older.wait()["tool_calls"] == []
+    assert coordinator._active_by_identity == {}
+    assert coordinator._completed_by_sim[str(info.sim_id)] is tombstone
+
+    terminal_identity = _publish(
+        te, info, gt.generation(), terminal_request,
+    )
+    terminal = _wire_response(terminal_request, [])
+    assert te.submit_response(
+        terminal,
+        terminal_request,
+        sim_info=info,
+        generation=gt.generation(),
+        control_epoch=control_epoch,
+        **terminal_identity,
+    ).wait() == terminal
+    assert coordinator._completed_by_sim == {}
+    with pytest.raises(te.http_client.ControlPlaneError) as stale:
+        te.submit_response(
+            newer_response,
+            newer_request,
+            sim_info=info,
+            generation=gt.generation(),
+            control_epoch=control_epoch,
+            **newer_identity,
         )
+    assert stale.value.code == "CONTROL_REVOKED"
+    assert posted == [older_request, newer_request]
+
+
+def test_coordinator_reset_completes_each_pending_callback_once(monkeypatch):
+    _aa, te, gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+    request_id = "00000000-0000-4000-8000-000000000403"
+    deferred = queued_actions.DeferredResult(gt.generation())
+    callback_done = threading.Event()
+    callbacks = []
+
+    def completed(value, error):
+        callbacks.append((value, error))
+        callback_done.set()
+
+    handle = _submit_deferred_batch(
+        monkeypatch,
+        te,
+        _wire_response(
+            request_id,
+            [_body_call("00000000-0000-4000-8000-000000000201")],
+        ),
+        info,
+        gt.generation(),
+        control_epoch,
+        deferred,
+        completed=completed,
+    )
+
+    te.clear_runtime_state()
+
+    assert callback_done.wait(1.0)
+    assert handle.done.is_set()
+    assert len(callbacks) == 1
+    assert callbacks[0][0] is None
+    assert callbacks[0][1].code == "LOCAL_SETTLEMENT_CLOSED"
+    te.clear_runtime_state()
+    assert len(callbacks) == 1
+
+
+def test_no_tool_response_bypasses_the_tool_settlement_coordinator(monkeypatch):
+    _aa, te, gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+    monkeypatch.setattr(
+        te._SETTLEMENT_COORDINATOR,
+        "submit",
+        lambda *_args, **_kwargs: pytest.fail(
+            "a terminal no-tool response entered the tool coordinator"
+        ),
+    )
+    request_id = "00000000-0000-4000-8000-000000000405"
+    response = _wire_response(request_id, [])
+    capture_identity = _publish(te, info, gt.generation(), request_id)
+    handle = te.submit_response(
+        response, request_id, sim_info=info,
+        generation=gt.generation(), control_epoch=control_epoch,
+        **capture_identity,
+    )
+
+    assert handle.done.is_set()
+    assert handle.wait() == response
+
+
+def test_reverse_delivery_is_rejected_by_the_tool_settlement_coordinator(
+        monkeypatch):
+    _aa, te, gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+    older_request = "00000000-0000-4000-8000-000000000405"
+    newer_request = "00000000-0000-4000-8000-000000000406"
+    older_identity = _publish(te, info, gt.generation(), older_request)
+    newer_identity = _publish(te, info, gt.generation(), newer_request)
+    started = []
+    deferred = queued_actions.DeferredResult(gt.generation())
+    monkeypatch.setattr(
+        te,
+        "_start_validated_batch",
+        lambda calls, **_kwargs: (
+            started.append(calls[0]["id"])
+            or {
+                "results": {calls[0]["id"]: deferred},
+                "idle_state": None,
+                "body_deferred": True,
+            }
+        ),
+    )
+    newer = te.submit_response(
+        _wire_response(
+            newer_request,
+            [_body_call("00000000-0000-4000-8000-000000000211")],
+        ),
+        newer_request,
+        sim_info=info,
+        generation=gt.generation(),
+        control_epoch=control_epoch,
+        **newer_identity,
+    )
+    with pytest.raises(te.http_client.ControlPlaneError) as stale:
+        te.submit_response(
+            _wire_response(
+                older_request,
+                [_body_call("00000000-0000-4000-8000-000000000212")],
+            ),
+            older_request,
+            sim_info=info,
+            generation=gt.generation(),
+            control_epoch=control_epoch,
+            **older_identity,
+        )
+
+    deadline = time.monotonic() + 1.0
+    while not started and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert newer.identity[-1] == newer_request
+    assert started == ["00000000-0000-4000-8000-000000000211"]
+    assert stale.value.code == "CONTROL_REVOKED"
+    te.clear_runtime_state()
+
+
+def test_executed_result_settles_after_a_newer_capture_is_published(monkeypatch):
+    _aa, te, gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+    request_id = "00000000-0000-4000-8000-000000000421"
+    dispatch_id = "00000000-0000-4000-8000-000000000422"
+    entered = threading.Event()
+    release = threading.Event()
+    receipts = []
+    posted = []
+    monkeypatch.setattr(
+        te,
+        "_start_validated_batch",
+        lambda calls, **_kwargs: {
+            "results": {calls[0]["id"]: {"status": "acted"}},
+            "idle_state": None,
+            "body_deferred": False,
+        },
+    )
+    monkeypatch.setattr(
+        te.available_actions,
+        "after_receipt",
+        lambda dispatch, idle: receipts.append((dispatch, idle)),
+    )
+
+    def post_tools_result(frozen):
+        posted.append(json.loads(frozen.decode("utf-8")))
+        entered.set()
+        assert release.wait(1)
+        return _wire_response(request_id, [])
+
+    monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
+    identity = _publish(te, info, gt.generation(), request_id)
+    handle = te.submit_response(
+        _wire_response(request_id, [_body_call(dispatch_id)]),
+        request_id,
+        sim_info=info,
+        generation=gt.generation(),
+        control_epoch=control_epoch,
+        **identity,
+    )
+    assert entered.wait(1)
+    _publish(
+        te,
+        info,
+        gt.generation(),
+        "00000000-0000-4000-8000-000000000423",
+    )
+    release.set()
+
+    assert handle.wait()["tool_calls"] == []
+    assert posted[0]["results"] == {dispatch_id: {"status": "acted"}}
+    assert receipts == [(dispatch_id, False)]
+
+
+def test_superseded_settlement_receipts_result_but_never_runs_next_hop(monkeypatch):
+    _aa, te, gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+    request_id = "00000000-0000-4000-8000-000000000431"
+    dispatch_id = "00000000-0000-4000-8000-000000000432"
+    next_id = "00000000-0000-4000-8000-000000000433"
+    entered = threading.Event()
+    release = threading.Event()
+    batches = []
+    receipts = []
+
+    def start(calls, **_kwargs):
+        batches.append(calls)
+        return {
+            "results": {calls[0]["id"]: {"status": "acted"}},
+            "idle_state": None,
+            "body_deferred": False,
+        }
+
+    monkeypatch.setattr(te, "_start_validated_batch", start)
+    monkeypatch.setattr(
+        te.available_actions,
+        "after_receipt",
+        lambda dispatch, idle: receipts.append((dispatch, idle)),
+    )
+
+    def post_tools_result(_frozen):
+        entered.set()
+        assert release.wait(1)
+        return _wire_response(request_id, [_body_call(next_id)])
+
+    monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
+    identity = _publish(te, info, gt.generation(), request_id)
+    handle = te.submit_response(
+        _wire_response(request_id, [_body_call(dispatch_id)]),
+        request_id,
+        sim_info=info,
+        generation=gt.generation(),
+        control_epoch=control_epoch,
+        **identity,
+    )
+    assert entered.wait(1)
+    _publish(
+        te,
+        info,
+        gt.generation(),
+        "00000000-0000-4000-8000-000000000434",
+    )
+    release.set()
+
+    with pytest.raises(te.http_client.ControlPlaneError) as stale:
+        handle.wait()
+    assert stale.value.code == "CONTROL_REVOKED"
+    assert len(batches) == 1
+    assert receipts == [(dispatch_id, False)]
+
+
+def test_server_stale_result_is_terminal_after_dynamic_receipt(monkeypatch):
+    _aa, te, gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+    request_id = "00000000-0000-4000-8000-000000000435"
+    dispatch_id = "00000000-0000-4000-8000-000000000436"
+    receipts = []
+    attempts = []
+    monkeypatch.setattr(
+        te,
+        "_start_validated_batch",
+        lambda calls, **_kwargs: {
+            "results": {calls[0]["id"]: {"status": "acted"}},
+            "idle_state": None,
+            "body_deferred": False,
+        },
+    )
+    monkeypatch.setattr(
+        te.available_actions,
+        "after_receipt",
+        lambda dispatch, idle: receipts.append((dispatch, idle)),
+    )
+
+    def post_tools_result(frozen):
+        attempts.append(frozen)
+        raise te.http_client.ControlPlaneError(
+            "request is stale",
+            code="CONTROL_REVOKED",
+            retryable=False,
+        )
+
+    monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
+    identity = _publish(te, info, gt.generation(), request_id)
+    handle = te.submit_response(
+        _wire_response(request_id, [_body_call(dispatch_id)]),
+        request_id,
+        sim_info=info,
+        generation=gt.generation(),
+        control_epoch=control_epoch,
+        **identity,
+    )
+
+    with pytest.raises(te.http_client.ControlPlaneError) as stale:
+        handle.wait()
+    assert stale.value.code == "CONTROL_REVOKED"
+    assert len(attempts) == 1
+    assert receipts == [(dispatch_id, False)]
+
+
+def test_same_epoch_supersession_cancels_unrun_capability_and_settles_evidence(
+        monkeypatch):
+    _aa, te, gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+    request_id = "00000000-0000-4000-8000-000000000441"
+    dispatch_id = "00000000-0000-4000-8000-000000000442"
+    deferred = queued_actions.DeferredResult(gt.generation())
+    canceled = []
+    posted = []
+    assert deferred.bind_cancel(lambda: canceled.append(True) or True)
+
+    def post_tools_result(frozen):
+        posted.append(json.loads(frozen.decode("utf-8")))
+        return _wire_response(request_id, [])
+
+    monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
+    handle = _submit_deferred_batch(
+        monkeypatch,
+        te,
+        _wire_response(request_id, [_body_call(dispatch_id)]),
+        info,
+        gt.generation(),
+        control_epoch,
+        deferred,
+    )
+    _publish(
+        te,
+        info,
+        gt.generation(),
+        "00000000-0000-4000-8000-000000000443",
+    )
+
+    deadline = time.monotonic() + 1.0
+    while not handle.done.is_set() and time.monotonic() < deadline:
+        gt._drain()
+        time.sleep(0.001)
+    assert handle.wait()["tool_calls"] == []
+    assert canceled == [True]
+    assert posted[0]["results"] == {
+        dispatch_id: {
+            "status": "unavailable",
+            "error": "control execution revoked",
+        },
+    }
+
+
+def test_aspiration_superseded_after_enqueue_does_not_mutate_but_settles(
+        monkeypatch):
+    _aa, te, gt = _runtime(monkeypatch)
+    sim = _SimInstance([])
+    info = _sim_info(sim)
+    info.primary_aspiration = "unchanged"
+    track = object()
+    monkeypatch.setattr(
+        te.sim_context,
+        "resolve_aspiration_track",
+        lambda *_args: track,
+    )
+    request_id = "00000000-0000-4000-8000-000000000451"
+    dispatch_id = "00000000-0000-4000-8000-000000000452"
+    control_epoch = _enable_response_loop(te, info)
+    posted = []
+    response = _wire_response(request_id, [{
+        "id": dispatch_id,
+        "name": "set_aspiration",
+        "args": {"aspiration": "Creative"},
+    }])
+    response["decision"] = "noop"
     monkeypatch.setattr(
         te.http_client,
         "post_tools_result",
-        lambda body: posted.append(body) or (_ for _ in ()).throw(
-            te.http_client.ControlPlaneUnreachable("response lost")
+        lambda frozen: (
+            posted.append(json.loads(frozen.decode("utf-8")))
+            or _wire_response(request_id, [])
         ),
     )
+    identity = _publish(te, info, gt.generation(), request_id)
+    handle = te.submit_response(
+        response,
+        request_id,
+        sim_info=info,
+        generation=gt.generation(),
+        control_epoch=control_epoch,
+        **identity,
+    )
+    deadline = time.monotonic() + 1.0
+    while not sim.queued and time.monotonic() < deadline:
+        gt._drain()
+        time.sleep(0.001)
+    assert sim.queued
 
-    with pytest.raises(te.http_client.ControlPlaneUnreachable):
-        te.run_response_loop(_wire_response(
-            "00000000-0000-4000-8000-000000000403",
-            [
-                {
-                    "id": "00000000-0000-4000-8000-000000000201",
-                    "name": "act",
-                    "args": {"action_id": "eat", "reason": "hungry", "preempt": False},
-                },
-            ],
-        ), "00000000-0000-4000-8000-000000000403", sim_info=_sim_info(_SimInstance([])))
+    _publish(
+        te,
+        info,
+        gt.generation(),
+        "00000000-0000-4000-8000-000000000453",
+    )
+    _drain(info)
 
-    assert executed == ["eat"]
+    assert handle.wait()["tool_calls"] == []
+    assert info.primary_aspiration == "unchanged"
     assert posted[0]["results"] == {
-        "00000000-0000-4000-8000-000000000201": {"status": "acted", "action_id": "eat"},
+        dispatch_id: {
+            "status": "unavailable",
+            "error": "control execution revoked",
+        },
     }
+
+
+def test_current_epoch_replaces_and_cancels_obsolete_capability(monkeypatch):
+    _aa, te, gt = _runtime(monkeypatch)
+    info = _sim_info(_SimInstance([]))
+    control_epoch = _enable_response_loop(te, info)
+    request_id = "00000000-0000-4000-8000-000000000403"
+    dispatch_id = "00000000-0000-4000-8000-000000000201"
+    deferred = queued_actions.DeferredResult(gt.generation())
+    canceled = []
+    abandoned = []
+    assert deferred.bind_cancel(lambda: canceled.append(True) or True)
+    posted = []
+    monkeypatch.setattr(
+        te.available_actions, "abandon_receipt",
+        lambda current: abandoned.append(current),
+    )
+
+    def post_tools_result(frozen):
+        posted.append(json.loads(frozen.decode("utf-8")))
+        return _wire_response(request_id, [])
+
+    monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
+    handle = _submit_deferred_batch(
+        monkeypatch, te,
+        _wire_response(request_id, [_body_call(dispatch_id)]),
+        info, gt.generation(), control_epoch, deferred,
+    )
+    replacement_request = "00000000-0000-4000-8000-000000000404"
+    replacement_response = _wire_response(replacement_request, [])
+    te.driven.replace_from_household_response({
+        "player_id": "player-" + "1" * 32,
+        "sims": [{
+            "sim_id": str(info.sim_id),
+            "status": "enabled",
+            "control_epoch": control_epoch + 1,
+        }],
+    })
+    replacement = te.submit_response(
+        replacement_response,
+        replacement_request,
+        sim_info=info,
+        generation=gt.generation(),
+        control_epoch=control_epoch + 1,
+        **_publish(te, info, gt.generation(), replacement_request),
+    )
+
+    deadline = time.monotonic() + 1.0
+    while not handle.done.is_set() and time.monotonic() < deadline:
+        gt._drain()
+        time.sleep(0.001)
+    assert handle.done.is_set()
+    with pytest.raises(te.http_client.ControlPlaneError) as revoked:
+        handle.wait()
+    assert revoked.value.code == "CONTROL_REVOKED"
+    assert canceled == [True]
+    assert abandoned == [dispatch_id]
+    assert posted == []
+    assert replacement.wait() == replacement_response

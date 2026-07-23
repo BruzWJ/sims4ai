@@ -47,5 +47,13 @@ jobs:
       - run: bun run typecheck
       - run: bun run test
       - run: uv python install
+      - run: make python37
       - run: bun run mod:test
       - run: bun run build
+      - run: git diff --exit-code -- apps/control-plane/server-assets/Sims4AI.ts4script
+      - name: Reject an implicit production mod artifact
+        run: |
+          if bun run apps/control-plane/scripts/prepare-server-assets.mts; then
+            echo 'asset preparation accepted an implicit artifact'
+            exit 1
+          fi

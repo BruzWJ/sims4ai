@@ -31,12 +31,9 @@ const nextConfig: NextConfig = {
   outputFileTracingExcludes: {
     '/api/control/mod': ['./server-assets/Sims4AI.ts4script'],
   },
-
   async rewrites() {
     return [
-      // The one current mod/server contract uses `/v1/...`. Routes stay under `app/api/v1/*` by
-      // Next convention, so this is a same-version path projection—not a protocol adapter. A wire
-      // change updates both processes and ships with a rebuilt mod.
+      // The mod's canonical wire path projects onto the App Router API owner.
       { source: '/v1/:path*', destination: '/api/v1/:path*' },
     ]
   },

@@ -1,6 +1,13 @@
 """Exactly one fresh-menu delivery across result ACK and finishing-callback races."""
 
+import pytest
 from ai_sim_mod import dispatch_coordinator as coordinator
+
+_CONTROL_EPOCH = 7
+
+
+def _dispatch_id(suffix):
+    return f"00000000-0000-4000-8000-{suffix:012d}"
 
 
 class _Queue:
@@ -34,8 +41,9 @@ def _capture(monkeypatch, generation=4):
     monkeypatch.setattr(
         event_hooks,
         "emit_queue_idle",
-        lambda sim_info=None, caused_by=None, caused_by_label=None:
-            emitted.append((sim_info, caused_by, caused_by_label)) or True,
+        lambda sim_info=None, caused_by=None, caused_by_label=None, delivered=None:
+            emitted.append((sim_info, caused_by, caused_by_label))
+            or delivered(True) or True,
     )
     return emitted
 
@@ -44,24 +52,43 @@ def _tick(generation=4):
     coordinator.poll_on_sim_thread(generation)
 
 
+def _ready(dispatch_id, info=None, label="Act"):
+    info = info or _Info()
+    assert coordinator.register(dispatch_id, info, label, 4, _CONTROL_EPOCH)
+    assert coordinator.finished(dispatch_id)
+    assert coordinator.acknowledge(dispatch_id, has_idle_state=False)
+    return info
+
+
 def setup_function():
-    coordinator.reset_for_test()
+    coordinator.clear()
 
 
 def teardown_function():
-    coordinator.reset_for_test()
+    coordinator.clear()
+
+
+@pytest.fixture(autouse=True)
+def _current_epoch(monkeypatch):
+    monkeypatch.setattr(
+        coordinator.driven, "is_current",
+        lambda _sim_info, control_epoch: control_epoch == _CONTROL_EPOCH,
+    )
 
 
 def test_finish_before_ack_is_suppressed_when_result_contains_immediate_menu(monkeypatch):
     emitted = _capture(monkeypatch)
     info = _Info()
-    assert coordinator.register("00000000-0000-4000-8000-000000000101", info, "Cook", 4) is True
+    dispatch_id = _dispatch_id(101)
+    assert coordinator.register(
+        dispatch_id, info, "Cook", 4, _CONTROL_EPOCH,
+    ) is True
 
-    coordinator.finished("00000000-0000-4000-8000-000000000101")
+    coordinator.finished(dispatch_id)
     _tick()
     assert emitted == []
-    coordinator.acknowledge("00000000-0000-4000-8000-000000000101", has_menu=True)
-    coordinator.finished("00000000-0000-4000-8000-000000000101")
+    coordinator.acknowledge(dispatch_id, has_idle_state=True)
+    coordinator.finished(dispatch_id)
 
     assert emitted == []
 
@@ -69,60 +96,23 @@ def test_finish_before_ack_is_suppressed_when_result_contains_immediate_menu(mon
 def test_finish_during_post_waits_for_busy_ack_then_wakes_once(monkeypatch):
     emitted = _capture(monkeypatch)
     info = _Info()
-    coordinator.register("00000000-0000-4000-8000-000000000102", info, "Cook", 4)
-    coordinator.register("00000000-0000-4000-8000-000000000116", info, "Read", 4)
+    cook_id, read_id = _dispatch_id(102), _dispatch_id(116)
+    coordinator.register(cook_id, info, "Cook", 4, _CONTROL_EPOCH)
+    coordinator.register(read_id, info, "Read", 4, _CONTROL_EPOCH)
 
-    coordinator.finished("00000000-0000-4000-8000-000000000102")
-    coordinator.acknowledge("00000000-0000-4000-8000-000000000116", has_menu=False)
+    coordinator.finished(cook_id)
+    coordinator.acknowledge(read_id, has_idle_state=False)
     _tick()
     assert emitted == []
-    coordinator.acknowledge("00000000-0000-4000-8000-000000000102", has_menu=False)
-    coordinator.acknowledge("00000000-0000-4000-8000-000000000102", has_menu=False)
-    coordinator.finished("00000000-0000-4000-8000-000000000102")
-    coordinator.finished("00000000-0000-4000-8000-000000000116")
+    coordinator.acknowledge(cook_id, has_idle_state=False)
+    coordinator.acknowledge(cook_id, has_idle_state=False)
+    coordinator.finished(cook_id)
+    coordinator.finished(read_id)
     _tick()
 
     assert [item[2] for item in emitted] == ["Cook", "Read"]
     _tick()
     assert len(emitted) == 2
-
-def test_mismatched_receipt_does_not_release_deferred_finish(monkeypatch):
-    emitted = _capture(monkeypatch)
-    info = _Info()
-    results = {"00000000-0000-4000-8000-000000000105": {"status": "acted"}}
-    coordinator.register("00000000-0000-4000-8000-000000000105", info, "Eat", 4)
-    coordinator.finished("00000000-0000-4000-8000-000000000105")
-
-    receipt = {
-        "receipt_id": "10000000-0000-4000-8000-000000000105",
-        "request_id": "00000000-0000-4000-8000-000000000406",
-        "result_fingerprint": coordinator.result_fingerprint(results),
-        "dispatch_ids": ["00000000-0000-4000-8000-000000000105"],
-    }
-    assert coordinator.acknowledge_receipt("00000000-0000-4000-8000-000000000405", receipt, results) is False
-    receipt["request_id"] = "00000000-0000-4000-8000-000000000405"
-    receipt["result_fingerprint"] = "a" * 64
-    assert coordinator.acknowledge_receipt("00000000-0000-4000-8000-000000000405", receipt, results) is False
-    assert emitted == []
-
-    receipt["result_fingerprint"] = coordinator.result_fingerprint(results)
-    assert coordinator.acknowledge_receipt("00000000-0000-4000-8000-000000000405", receipt, results) is True
-    _tick()
-    assert emitted == [(info, "00000000-0000-4000-8000-000000000105", "Eat")]
-
-
-def test_result_fingerprint_matches_the_control_plane_canonical_json():
-    results = {
-        "00000000-0000-4000-8000-000000000105": {
-            "status": "acted",
-            "ordinal": 1,
-            "nested": {"z": False, "a": [None, 1, 0.000001, 1e21]},
-        },
-    }
-    assert coordinator.result_fingerprint(results) == (
-        "53cd6153edaf3bd8f3a333d4cf37e2357752e223f3a98165f8c6b827dd4302fe"
-    )
-
 
 def test_stale_zone_closes_without_waking(monkeypatch):
     state = {"generation": 4}
@@ -130,12 +120,33 @@ def test_stale_zone_closes_without_waking(monkeypatch):
     monkeypatch.setattr(coordinator.game_thread, "generation", lambda: state["generation"])
     from ai_sim_mod import event_hooks
     monkeypatch.setattr(event_hooks, "emit_queue_idle", lambda **_kwargs: emitted.append(True))
-    coordinator.register("00000000-0000-4000-8000-000000000104", _Info(), "Travel", 4)
+    dispatch_id = _dispatch_id(104)
+    coordinator.register(dispatch_id, _Info(), "Travel", 4, _CONTROL_EPOCH)
 
     state["generation"] = 5
-    coordinator.finished("00000000-0000-4000-8000-000000000104")
-    coordinator.acknowledge("00000000-0000-4000-8000-000000000104", has_menu=False)
+    coordinator.finished(dispatch_id)
+    coordinator.acknowledge(dispatch_id, has_idle_state=False)
 
+    assert emitted == []
+
+
+def test_old_epoch_completion_cannot_emit_current_epoch_idle(monkeypatch):
+    emitted = _capture(monkeypatch)
+    epoch = {"current": _CONTROL_EPOCH}
+    monkeypatch.setattr(
+        coordinator.driven, "is_current",
+        lambda _info, control_epoch: control_epoch == epoch["current"],
+    )
+    dispatch_id = _dispatch_id(105)
+    assert coordinator.register(
+        dispatch_id, _Info(), "Travel", 4, _CONTROL_EPOCH,
+    )
+    assert coordinator.acknowledge(dispatch_id, has_idle_state=False)
+
+    epoch["current"] += 1
+
+    assert coordinator.finished(dispatch_id) is False
+    _tick()
     assert emitted == []
 
 
@@ -143,75 +154,114 @@ def test_duplicate_registration_is_rejected_without_overwriting_original_state(m
     emitted = _capture(monkeypatch)
     original = _Info()
     replacement = _Info()
+    dispatch_id = _dispatch_id(110)
 
-    assert coordinator.register("00000000-0000-4000-8000-000000000110", original, "Original", 4) is True
-    assert coordinator.register("00000000-0000-4000-8000-000000000110", replacement, "Replacement", 4) is False
-    assert coordinator.finished("00000000-0000-4000-8000-000000000110") is True
-    assert coordinator.acknowledge("00000000-0000-4000-8000-000000000110", has_menu=False) is True
+    assert coordinator.register(
+        dispatch_id, original, "Original", 4, _CONTROL_EPOCH,
+    ) is True
+    assert coordinator.register(
+        dispatch_id, replacement, "Replacement", 4, _CONTROL_EPOCH,
+    ) is False
+    assert coordinator.finished(dispatch_id) is True
+    assert coordinator.acknowledge(dispatch_id, has_idle_state=False) is True
     _tick()
 
-    assert emitted == [(original, "00000000-0000-4000-8000-000000000110", "Original")]
+    assert emitted == [(original, dispatch_id, "Original")]
 
 
 def test_interrupted_action_never_emits_completion_and_is_removed_after_ack(monkeypatch):
     emitted = _capture(monkeypatch)
     info = _Info()
-    assert coordinator.register("00000000-0000-4000-8000-000000000111", info, "Cook", 4) is True
+    dispatch_id = _dispatch_id(111)
+    assert coordinator.register(
+        dispatch_id, info, "Cook", 4, _CONTROL_EPOCH,
+    ) is True
 
-    assert coordinator.interrupted("00000000-0000-4000-8000-000000000111") is True
-    assert coordinator.finished("00000000-0000-4000-8000-000000000111") is False
-    assert coordinator.acknowledge("00000000-0000-4000-8000-000000000111", has_menu=False) is True
+    assert coordinator.interrupted(dispatch_id) is True
+    assert coordinator.finished(dispatch_id) is False
+    assert coordinator.acknowledge(dispatch_id, has_idle_state=False) is True
 
     assert emitted == []
-    assert coordinator.register("00000000-0000-4000-8000-000000000111", info, "Cook again", 4) is True
+    assert coordinator.register(
+        dispatch_id, info, "Cook again", 4, _CONTROL_EPOCH,
+    ) is True
 
 
 def test_delayed_successor_queue_drain_is_observed_before_emitting(monkeypatch):
     queue = _Queue(size=1)
     info = _Info(queue)
     emitted = _capture(monkeypatch)
-    coordinator.register("00000000-0000-4000-8000-000000000112", info, "Eat", 4)
-
-    coordinator.finished("00000000-0000-4000-8000-000000000112")
-    coordinator.acknowledge("00000000-0000-4000-8000-000000000112", has_menu=False)
+    dispatch_id = _dispatch_id(112)
+    _ready(dispatch_id, info, "Eat")
     _tick()
     assert emitted == []
 
     queue.size = 0
     _tick()
 
-    assert emitted == [(info, "00000000-0000-4000-8000-000000000112", "Eat")]
+    assert emitted == [(info, dispatch_id, "Eat")]
 
 
 def test_failed_event_scheduling_retries_and_removes_only_after_success(monkeypatch):
     attempts = []
     monkeypatch.setattr(coordinator.game_thread, "generation", lambda: 4)
     from ai_sim_mod import event_hooks
-    monkeypatch.setattr(
-        event_hooks,
-        "emit_queue_idle",
-        lambda **_kwargs: attempts.append(dict(_kwargs)) or len(attempts) > 1,
-    )
-    info = _Info()
-    coordinator.register("00000000-0000-4000-8000-000000000113", info, "Shower", 4)
+    def schedule(**kwargs):
+        attempts.append(dict(kwargs))
+        if len(attempts) == 1:
+            return False
+        kwargs["delivered"](True)
+        return True
 
-    coordinator.finished("00000000-0000-4000-8000-000000000113")
-    coordinator.acknowledge("00000000-0000-4000-8000-000000000113", has_menu=False)
+    monkeypatch.setattr(event_hooks, "emit_queue_idle", schedule)
+    dispatch_id = _dispatch_id(113)
+    info = _ready(dispatch_id, label="Shower")
     _tick()
     assert len(attempts) == 1
 
     _tick()
 
     assert len(attempts) == 2
-    assert coordinator.register("00000000-0000-4000-8000-000000000113", info, "Shower again", 4) is True
+    assert coordinator.register(
+        dispatch_id, info, "Shower again", 4, _CONTROL_EPOCH,
+    ) is True
+
+
+def test_delivery_is_owned_until_callback_and_a_failed_callback_retries(monkeypatch):
+    callbacks = []
+    monkeypatch.setattr(coordinator.game_thread, "generation", lambda: 4)
+    from ai_sim_mod import event_hooks
+    monkeypatch.setattr(
+        event_hooks,
+        "emit_queue_idle",
+        lambda **kwargs: callbacks.append(kwargs["delivered"]) or True,
+    )
+    dispatch_id = _dispatch_id(118)
+    info = _ready(dispatch_id, label="Read")
+
+    _tick()
+    _tick()
+    assert len(callbacks) == 1
+    assert coordinator.register(
+        dispatch_id, info, "Duplicate", 4, _CONTROL_EPOCH,
+    ) is False
+
+    callbacks[0](False)
+    _tick()
+
+    assert len(callbacks) == 2
+    coordinator.clear(zone_generation=4)
+    callbacks[1](True)
+
+    assert coordinator.register(
+        dispatch_id, info, "Read again", 4, _CONTROL_EPOCH,
+    ) is True
 
 
 def test_teardown_removes_delayed_observer_and_fences_later_ticks(monkeypatch):
     queue = _Queue(size=1)
     emitted = _capture(monkeypatch)
-    coordinator.register("00000000-0000-4000-8000-000000000115", _Info(queue), "Travel", 4)
-    coordinator.finished("00000000-0000-4000-8000-000000000115")
-    coordinator.acknowledge("00000000-0000-4000-8000-000000000115", has_menu=False)
+    _ready(_dispatch_id(115), _Info(queue), "Travel")
     _tick()
     assert emitted == []
 

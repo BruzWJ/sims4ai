@@ -5,6 +5,7 @@
 #   - renders replies in-game
 
 import logging
+import queue
 import threading
 import time
 import uuid
@@ -12,8 +13,9 @@ import uuid
 import sims4.commands
 
 from . import (
-    available_actions,
+    capture,
     config,
+    decision_snapshot,
     driven,
     event_hooks,
     game_thread,
@@ -28,10 +30,6 @@ from .chat_ui import show_cheat_output, show_sim_message
 _log = logging.getLogger("sims4ai.main")
 
 
-def build_context_dict(sim_info):
-    return _sim_context.build_context_dict(sim_info)
-
-
 def get_active_sim_info():
     """The Sim the player has SELECTED. Observation only.
 
@@ -44,14 +42,11 @@ def get_active_sim_info():
 
 def get_driven_sims():
     """Every enabled household Sim, never the selected-Sim global."""
-    try:
-        roster = _sim_context.household_sim_infos()
-        if roster is None:
-            driven.clear()
-            return []
-        return driven.infos(roster)
-    except Exception:
+    roster = _sim_context.household_sim_infos()
+    if roster is None:
+        driven.clear()
         return []
+    return driven.infos(roster)
 
 
 def _scope(sim_info):
@@ -63,10 +58,48 @@ def _scope(sim_info):
     }
 
 
-def _async(fn, *args, **kwargs):
-    t = threading.Thread(target=fn, args=args, kwargs=kwargs)
-    t.daemon = True
-    t.start()
+class _AsyncScheduler:
+    """Small bounded owner for command HTTP delivery."""
+
+    def __init__(self, workers=2, capacity=16):
+        self._queue = queue.Queue(maxsize=capacity)
+        self._lock = threading.Lock()
+        self._threads = []
+        self._workers = workers
+
+    def submit(self, fn):
+        with self._lock:
+            if not self._threads:
+                for index in range(self._workers):
+                    thread = threading.Thread(
+                        target=self._work,
+                        name="Sims4AI-command-%s" % index,
+                    )
+                    thread.daemon = True
+                    thread.start()
+                    self._threads.append(thread)
+            try:
+                self._queue.put_nowait(fn)
+                return True
+            except queue.Full:
+                return False
+
+    def _work(self):
+        while True:
+            fn = self._queue.get()
+            try:
+                fn()
+            except Exception as exc:
+                _log.warning("[Sims4AI] command worker failed: %s", exc)
+            finally:
+                self._queue.task_done()
+
+
+_ASYNC_SCHEDULER = _AsyncScheduler()
+
+
+def _async(fn):
+    return _ASYNC_SCHEDULER.submit(fn)
 
 
 
@@ -77,19 +110,8 @@ _FRIENDLY_ERRORS = {
 }
 
 
-def render_friendly_error(code, message, hint):
-    _ = hint
-    if code in _FRIENDLY_ERRORS:
-        return _FRIENDLY_ERRORS[code]
-    return message
-
-
 def _handle_client_error(err, _connection):
-    text = render_friendly_error(
-        getattr(err, "code", "CONTROL_PLANE_CLIENT_ERROR"),
-        str(err),
-        getattr(err, "hint", None),
-    )
+    text = _FRIENDLY_ERRORS.get(getattr(err, "code", ""), str(err))
     show_cheat_output("[Sims4AI] %s" % text, _connection)
     if getattr(err, "hint", None):
         show_cheat_output("[Sims4AI] hint: %s" % err.hint, _connection)
@@ -129,8 +151,12 @@ def _validate_status_response(response):
 
     live = response["live"]
     if (not isinstance(live, dict)
-            or set(live) != {"status", "model", "max_llm_calls_per_hour", "scope"}
+            or set(live) != {
+                "status", "control_epoch", "model", "max_llm_calls_per_hour", "scope",
+            }
             or live["status"] not in ("unconfigured", "paused", "enabled")
+            or type(live["control_epoch"]) is not int
+            or live["control_epoch"] < 0
             or not (live["model"] is None or _is_exact_text(live["model"]))
             or not (live["max_llm_calls_per_hour"] is None
                     or _is_nonnegative_int(live["max_llm_calls_per_hour"]))):
@@ -193,43 +219,88 @@ def cmd_chat(*args, _connection=None):
         show_cheat_output("[Sims4AI] player identity unhealthy: %s" % e, _connection)
         return
     captured_at = time.time()
-    try:
-        snapshot = available_actions.snapshot(sim_info)
+    request_id = str(uuid.uuid4())
+    sim_id = _sim_context.wire_sim_id(sim_info)
+
+    def _admit(capture_identity, committed):
+        state = decision_snapshot.capture(sim_info)
         body = {
-            "request_id": str(uuid.uuid4()),
+            "request_id": request_id,
+            **capture_identity,
             "ts": captured_at,
             "scope": scope,
+            "control_epoch": driven.control_epoch(sim_info),
             "player_message": message,
-            "sim_context": build_context_dict(sim_info),
-            "available_actions": snapshot["available_actions"],
-            "available_actions_health": snapshot["available_actions_health"],
+            **state,
             "mod_health": lifecycle.health(zone_generation),
         }
-    except (KeyError, TypeError) as e:
+
+        def _worker():
+            committed.wait()
+            if not capture.is_current_request(
+                    sim_id,
+                    zone_generation,
+                    body["capture_session_id"],
+                    body["capture_sequence"],
+                    body["request_id"]):
+                return
+            try:
+                resp = http_client.post_chat(body)
+                resp = tool_executor.run_response_loop(
+                    resp,
+                    body["request_id"],
+                    sim_info=sim_info,
+                    generation=zone_generation,
+                    control_epoch=body["control_epoch"],
+                    capture_session_id=body["capture_session_id"],
+                    capture_sequence=body["capture_sequence"],
+                )
+            except http_client.ControlPlaneClientError as e:
+                _queue_client_error(e, _connection, zone_generation)
+                return
+            except Exception as e:
+                _queue_client_error(
+                    http_client.ControlPlaneClientError(str(e)),
+                    _connection,
+                    zone_generation,
+                )
+                return
+            reply = resp["reply"]
+
+            def _show():
+                show_cheat_output("[Sims4AI] %s: %s" % (sim_name, reply), _connection)
+                show_sim_message(sim_info, reply)
+
+            game_thread.submit(_show, generation=zone_generation)
+
+        return _async(_worker)
+
+    def _rejected():
+        game_thread.submit(
+            lambda: show_cheat_output(
+                "[Sims4AI] Request queue is full; try again in a moment.",
+                _connection,
+            ),
+            generation=zone_generation,
+        )
+
+    try:
+        published = capture.publish(
+            sim_id,
+            zone_generation,
+            request_id,
+            _admit,
+            rejected=_rejected,
+        )
+    except (capture.CaptureUnavailableError, KeyError, TypeError, ValueError) as e:
         _log.warning("[Sims4AI] exact chat snapshot unavailable: %s", e)
         show_cheat_output("[Sims4AI] Live Sim state is unavailable; try again.", _connection)
         return
-    def _worker():
-        try:
-            resp = http_client.post_chat(body)
-            resp = tool_executor.run_response_loop(
-                resp, body["request_id"], sim_info=sim_info, generation=zone_generation,
-            )
-        except http_client.ControlPlaneClientError as e:
-            _queue_client_error(e, _connection, zone_generation)
-            return
-        except Exception as e:
-            _queue_client_error(
-                http_client.ControlPlaneClientError(str(e)), _connection, zone_generation
-            )
-            return
-        reply = resp["reply"]
-        def _show():
-            show_cheat_output("[Sims4AI] %s: %s" % (sim_name, reply), _connection)
-            show_sim_message(sim_info, reply)
-        game_thread.submit(_show, generation=zone_generation)
-
-    _async(_worker)
+    if published is None:
+        show_cheat_output(
+            "[Sims4AI] Request queue is full; try again in a moment.",
+            _connection,
+        )
 
 
 @sims4.commands.Command("ai.status", command_type=sims4.commands.CommandType.Live)
@@ -251,7 +322,11 @@ def cmd_status(_connection=None):
         show_cheat_output("=" * 50, _connection)
         return
     identity_health = player_id.health()
-    ctx = build_context_dict(sim_info) if sim_info is not None else None
+    if sim_info is None:
+        ctx = None
+    else:
+        sources = _sim_context.capture_decision_sources(sim_info)
+        ctx = _sim_context.build_context_dict(sim_info, sources)
     zone_generation = game_thread.generation()
     if zone_generation is None:
         show_cheat_output("[Sims4AI] This zone is still loading; try again in a moment.", _connection)
@@ -354,7 +429,6 @@ try:
     event_hooks.configure(
         driven_sims=get_driven_sims,
         scope_of=_scope,
-        context_of=build_context_dict,
         health_of=lifecycle.health,
     )
     if not lifecycle.install():

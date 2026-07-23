@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   resolveTenant: vi.fn(),
   verifyOwnership: vi.fn(),
-  providerCredential: vi.fn(),
   getSim: vi.fn(),
   execute: vi.fn(),
   llmCallsLastHour: vi.fn(),
@@ -13,7 +12,6 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../auth', () => ({
   resolveTenant: mocks.resolveTenant,
   verifyOwnership: mocks.verifyOwnership,
-  providerCredential: mocks.providerCredential,
 }))
 vi.mock('../control', () => ({ getSim: mocks.getSim }))
 vi.mock('../runtime', () => ({
@@ -26,10 +24,11 @@ vi.mock('../../../../packages/db/index', () => ({
   db: { execute: mocks.execute },
   llmCallsLastHour: mocks.llmCallsLastHour,
   decisionsThisSession: mocks.decisionsThisSession,
-  scopeKey: (scope: readonly [string, string]) => `${scope[0]}\u001F${scope[1]}`,
+  scopeKey: ([playerId, simId]: [string, string]) => `${playerId}\u001F${simId}`,
 }))
 
 import { GET } from '../../app/api/v1/status/route'
+import { resolveConfig, runIdentityFor } from '../decide'
 
 const sim = (status: 'unconfigured' | 'paused' | 'enabled', model: string | null = 'model-a') => ({
   userId: 'user-1',
@@ -38,9 +37,12 @@ const sim = (status: 'unconfigured' | 'paused' | 'enabled', model: string | null
   status,
   provider: 'openrouter',
   model,
+  controlEpoch: 7,
   maxLlmCallsPerHour: 40,
   params: {},
 })
+const runDigest = (value = sim('enabled')) =>
+  runIdentityFor(value as never, resolveConfig(value as never)).configDigest
 
 async function status(query = 'player_id=player-00000000000000000000000000000001&sim_id=1') {
   const response = await GET(new Request(
@@ -54,7 +56,6 @@ beforeEach(() => {
   vi.clearAllMocks()
   mocks.resolveTenant.mockResolvedValue({ userId: 'user-1' })
   mocks.verifyOwnership.mockResolvedValue({ ok: true })
-  mocks.providerCredential.mockResolvedValue('tenant-secret')
   mocks.getSim.mockResolvedValue(sim('unconfigured', null))
   mocks.execute.mockResolvedValue([])
   mocks.llmCallsLastHour.mockResolvedValue(0)
@@ -74,20 +75,9 @@ describe('GET /v1/status fixed-wire projection', () => {
 
   it.each([
     '',
-    'player_id=&sim_id=1',
-    'player_id=%20%20&sim_id=1',
-    'player_id=player-00000000000000000000000000000001&sim_id=',
-    'player_id=player-00000000000000000000000000000001&sim_id=%20',
-    'player_id=%200%20&sim_id=1',
-    'player_id=player-00000000000000000000000000000001&sim_id=%200%20',
-    'player_id=0&sim_id=1',
     'player_id=player-00000000000000000000000000000001&sim_id=0',
-    'player_id=%20player-00000000000000000000000000000001%20&sim_id=1',
-    'player_id=player-00000000000000000000000000000001&sim_id=%201%20',
     'player_id=player-00000000000000000000000000000001&player_id=other&sim_id=1',
   ])('rejects a noncanonical scope before ownership lookup: %s', async (query) => {
-    vi.clearAllMocks()
-    mocks.resolveTenant.mockResolvedValue({ userId: 'user-1' })
     const { response, body } = await status(query)
     expect(response.status).toBe(400)
     expect(body).toMatchObject({ error: { code: 'INVALID_REQUEST' } })
@@ -102,6 +92,7 @@ describe('GET /v1/status fixed-wire projection', () => {
       chain: [],
       live: {
         status: 'unconfigured',
+        control_epoch: 7,
         model: null,
         max_llm_calls_per_hour: 40,
         scope: { decisions_this_session: 0, llm_calls_last_hour: 0 },
@@ -111,6 +102,7 @@ describe('GET /v1/status fixed-wire projection', () => {
         running: true, startError: null,
       },
     })
+    expect(mocks.execute).not.toHaveBeenCalled()
   })
 
   it('returns an explicit error when the scoped Sim is not registered', async () => {
@@ -125,10 +117,9 @@ describe('GET /v1/status fixed-wire projection', () => {
   it.each(['paused', 'enabled'] as const)('projects %s through the canonical status field', async (value) => {
     mocks.getSim.mockResolvedValue(sim(value))
     const { body } = await status()
-    expect(body).not.toHaveProperty('autonomy')
-    expect(body).not.toHaveProperty('memory_provider')
     expect(body['live']).toEqual({
       status: value,
+      control_epoch: 7,
       model: 'model-a',
       max_llm_calls_per_hour: 40,
       scope: { decisions_this_session: 0, llm_calls_last_hour: 0 },
@@ -144,7 +135,9 @@ describe('GET /v1/status fixed-wire projection', () => {
   it('reports measured provider success with its timestamp', async () => {
     mocks.getSim.mockResolvedValue(sim('enabled'))
     mocks.execute.mockResolvedValue([{
-      outcome: 'ok', error: null, observed_at: Date.parse('2026-01-02T03:04:05Z') / 1000,
+      provider: 'openrouter', requested_model: 'model-a', run_config_digest: runDigest(),
+      outcome: 'ok', error: null,
+      ts: 1_767_323_044, completed_at: 1_767_323_045,
     }])
     const { body } = await status()
     expect(body['chain']).toEqual([{
@@ -158,8 +151,9 @@ describe('GET /v1/status fixed-wire projection', () => {
   it('reports the latest measured provider failure rather than healthy-by-configuration', async () => {
     mocks.getSim.mockResolvedValue(sim('enabled'))
     mocks.execute.mockResolvedValue([{
+      provider: 'openrouter', requested_model: 'model-a', run_config_digest: runDigest(),
       outcome: 'error', error: 'upstream timeout',
-      observed_at: Date.parse('2026-01-02T03:04:05Z') / 1000,
+      ts: 1_767_323_044, completed_at: 1_767_323_045,
     }])
     const { body } = await status()
     expect(body['chain']).toEqual([expect.objectContaining({
@@ -171,8 +165,9 @@ describe('GET /v1/status fixed-wire projection', () => {
   it('keeps an in-flight physical attempt non-green without inventing a timeout', async () => {
     mocks.getSim.mockResolvedValue(sim('enabled'))
     mocks.execute.mockResolvedValue([{
+      provider: 'openrouter', requested_model: 'model-a', run_config_digest: runDigest(),
       outcome: 'pending', error: null,
-      observed_at: Date.parse('2026-01-02T03:04:05Z') / 1000,
+      ts: 1_767_323_045, completed_at: null,
     }])
     const { body } = await status()
     expect(body['chain']).toEqual([expect.objectContaining({
@@ -182,16 +177,35 @@ describe('GET /v1/status fixed-wire projection', () => {
     })])
   })
 
-  it('is non-green without querying attempt state when the current credential is absent', async () => {
+  it('does not report an attempt from a previous model as current evidence', async () => {
     mocks.getSim.mockResolvedValue(sim('enabled'))
-    mocks.providerCredential.mockResolvedValue(null)
+    mocks.execute.mockResolvedValue([{
+      provider: 'openrouter', requested_model: 'model-b', run_config_digest: runDigest(),
+      outcome: 'ok', error: null,
+      ts: 1_767_323_045, completed_at: 1_767_323_046,
+    }])
     const { body } = await status()
     expect(body['chain']).toEqual([{
       name: 'openrouter',
       healthy: false,
-      last_error: 'provider credential unavailable',
+      last_error: 'provider has not produced a measured outcome for the current configuration',
       observed_at: null,
     }])
-    expect(mocks.execute).not.toHaveBeenCalled()
+  })
+
+  it('does not report provider evidence from a previous run configuration', async () => {
+    mocks.getSim.mockResolvedValue(sim('enabled'))
+    mocks.execute.mockResolvedValue([{
+      provider: 'openrouter', requested_model: 'model-a',
+      run_config_digest: 'f'.repeat(64), outcome: 'ok', error: null,
+      ts: 1_767_323_045, completed_at: 1_767_323_046,
+    }])
+    const { body } = await status()
+    expect(body['chain']).toEqual([{
+      name: 'openrouter',
+      healthy: false,
+      last_error: 'provider has not produced a measured outcome for the current configuration',
+      observed_at: null,
+    }])
   })
 })

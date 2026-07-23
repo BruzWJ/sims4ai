@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { buildActTool } from '../actions'
+import type { SimContext } from '../wire'
 import {
   AUTONOMOUS_DECISION,
   BASE_PERSONALITY_AUTONOMOUS,
@@ -17,8 +18,10 @@ import {
   type GenerationSpec,
   type PromptInput,
 } from '../prompts'
+import { EAT, SIM_CONTEXT } from './game-event.fixture'
 
-const context = {
+const context: SimContext = {
+  ...structuredClone(SIM_CONTEXT),
   sim_name: 'Bella Goth',
   age: 'Adult',
   traits: ['Ambitious', 'Bookworm'],
@@ -30,9 +33,13 @@ const context = {
   current_action: 'Reading',
   queued_actions: ['Shower'],
   at_work: false,
-  world: { sim_time: '09:15', day: 3, household_funds: 1800 },
-  location: { current: 'kitchen', map: [{ name: 'kitchen', contents: ['fridge', 'table'] }] },
+  world: { ...SIM_CONTEXT.world, sim_time: '09:15', day: 3, household_funds: 1800 },
+  location: { current: 'kitchen', map: [{ name: 'kitchen', notable: ['fridge', 'table'] }] },
 }
+const current = (over: Partial<SimContext> = {}): SimContext =>
+  ({ ...structuredClone(context), ...over })
+const currentWorld = (over: Partial<SimContext['world']>): SimContext =>
+  current({ world: { ...context.world, ...over } })
 
 const prompt: PromptInput = {
   simContext: context,
@@ -93,16 +100,16 @@ describe('layered generation boundary', () => {
   })
 
   it('omits empty optional layers rather than emitting bare headers', () => {
-    const generation = autonomous({})
-    expect(generation.system).toBe(`${BASE_PERSONALITY_AUTONOMOUS}\n\n${AUTONOMOUS_DECISION}`)
-    for (const header of [CHARACTER_SHEET_HEADER, LIVE_STATE_HEADER, RECENT_LIFE_HEADER]) {
-      expect(textOf(generation)).not.toContain(header)
-    }
-    expect(generation.layers.map((layer) => layer.name)).toEqual(['SELF', 'EVENT'])
+    const generation = autonomous({
+      simContext: context, soul: '', memories: '', recentJournal: '', actionMenu: '',
+    })
+    expect(textOf(generation)).not.toContain(RECENT_LIFE_HEADER)
+    expect(generation.layers.some((layer) => layer.name === 'MEMORIES')).toBe(false)
+    expect(generation.layers.some((layer) => layer.name === 'ACTION MENU')).toBe(false)
   })
 
   it('has no raw-actions fallback', () => {
-    const generation = autonomous({ actionMenu: '' })
+    const generation = autonomous({ ...prompt, actionMenu: '' })
     expect(generation.layers.some((layer) => layer.name === 'ACTION MENU')).toBe(false)
   })
 
@@ -131,7 +138,7 @@ describe('semantic event projection', () => {
     expect(formatEventBlock({ kind: 'queue_idle', causedByLabel: 'Take a Shower' }))
       .toContain('You finished Take a Shower — what now?')
     expect(formatEventBlock({
-      kind: 'action_result', actionLabel: 'Eat Leftovers', status: 'failed',
+      kind: 'body_result', bodyLabel: 'Eat Leftovers', status: 'failed',
     })).toContain('Eat Leftovers did not work — what now?')
   })
 
@@ -204,10 +211,7 @@ describe('forbidden substrate', () => {
   })
 
   it('excludes substrate from the code-authored tool schema', () => {
-    const tool = JSON.stringify(buildActTool([{
-      id: 'eat', label: 'Eat Leftovers', target: 'Fridge', category: 'object',
-      commodities: ['hunger'], social: false,
-    }]))
+    const tool = JSON.stringify(buildActTool([EAT]))
     for (const word of forbiddenWords) expect(tool.toLowerCase()).not.toContain(word)
   })
 
@@ -224,38 +228,24 @@ describe('forbidden substrate', () => {
   })
 })
 
-describe('context tolerance and rendering', () => {
+describe('current context rendering', () => {
   it('humanizes age and motives without exposing meter values', () => {
-    expect(formatCharacterSheet({ sim_name: 'Ari', age: 'Age.YOUNGADULT' }))
+    expect(formatCharacterSheet(current({ sim_name: 'Ari', age: 'Age.YOUNGADULT' })))
       .toContain('Ari · Young Adult')
-    const live = formatLiveState({ needs: { vampire_power: 12, energy: 87 } })
+    const live = formatLiveState(current({ needs: { vampire_power: 12, energy: 87 } }))
     expect(live).toContain('Vampire Power: critical!')
     expect(live).toContain('Energy: great')
     expect(live).not.toMatch(/\b(?:12|87)%?\b/)
   })
 
-  it.each([
-    { needs: 'broken' }, { traits: null }, { mood: 42 }, { career: [1, 2] },
-    { relationships: [null, 'nope'] }, { skills: 'none' }, { world: 'elsewhere' },
-  ])('degrades malformed game context without throwing', (simContext) => {
-    expect(() => autonomous({ simContext })).not.toThrow()
+  it('prints exact zero funds', () => {
+    expect(formatLiveState(currentWorld({ household_funds: 0 }))).toContain('§0')
   })
 
-  it('prints zero funds and drops non-finite needs', () => {
-    expect(formatLiveState({ world: { household_funds: 0 } })).toContain('§0')
-    const live = formatLiveState({ needs: { hunger: Number.NaN, energy: 50 } })
-    expect(live).not.toContain('NaN')
-    expect(live).toContain('Energy: okay')
-  })
-
-  it('renders only the current numeric-day and exact-time clock shape', () => {
-    expect(formatLiveState({ world: { day: 3, sim_time: '09:15' } }))
+  it('renders the current nullable clock shape', () => {
+    expect(formatLiveState(currentWorld({ day: 3, sim_time: '09:15' })))
       .toContain('day 3, 09:15')
-    expect(formatLiveState({ world: { day: '13', sim_time: '09:15' } }))
-      .toContain('day ?, 09:15')
-    expect(formatLiveState({ world: { day: 3, sim_time: '9:15' } }))
-      .not.toContain('day 3')
-    expect(formatLiveState({ world: { day: null, sim_time: null } }))
+    expect(formatLiveState(currentWorld({ day: null, sim_time: null })))
       .not.toContain('day')
   })
 })

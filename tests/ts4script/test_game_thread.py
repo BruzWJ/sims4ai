@@ -88,7 +88,8 @@ def test_started_sync_job_waits_for_its_real_result_past_the_queue_deadline():
 
     release.set()
     caller.join(timeout=1)
-    stop.set(); drainer.join(timeout=1)
+    stop.set()
+    drainer.join(timeout=1)
 
     assert outcomes == [(True, "committed")]
 

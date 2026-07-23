@@ -9,10 +9,12 @@
 # cheats still work.
 
 import logging
+import queue
 import threading
 
 from . import (
     available_actions,
+    capture,
     dispatch_coordinator,
     driven,
     event_hooks,
@@ -22,6 +24,7 @@ from . import (
     http_client,
     player_id,
     sim_context,
+    tool_executor,
 )
 from . import injector as _injector
 
@@ -30,49 +33,60 @@ _log = logging.getLogger("sims4ai.lifecycle")
 _INSTALLED = False
 _HEALTH_LOCK = threading.Lock()
 _ACTIVE_ZONE_GENERATION = None
-_zone_health = {
-    "zone_generation": None,
-    "active": False,
-    "components": {
-        "world_hook": {"installed": False, "healthy": False, "errors": []},
-        "state_bus": {"installed": False, "healthy": False, "errors": []},
-        "heartbeat": {"installed": False, "healthy": False, "errors": []},
-    },
-    "errors": [],
-}
+_lifecycle_errors = []
 
 
-def _component(installed=False, healthy=False, errors=None):
-    return {
-        "installed": bool(installed),
-        "healthy": bool(healthy),
-        "errors": [str(error) for error in (errors or [])][-8:],
-    }
+class _HouseholdWorker:
+    """One process-local FIFO for every household registration."""
+
+    def __init__(self):
+        self._queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._thread = None
+        self._closed = False
+
+    def submit(self, job):
+        with self._lock:
+            if self._closed:
+                return False
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._work,
+                    name="Sims4AI-household",
+                )
+                self._thread.daemon = True
+                self._thread.start()
+            self._queue.put(job)
+            return True
+
+    def _work(self):
+        while True:
+            job = self._queue.get()
+            try:
+                if job is None:
+                    return
+                job()
+            except Exception as exc:
+                _log.warning("[Sims4AI] household worker failed: %s", exc)
+            finally:
+                self._queue.task_done()
+
+    def stop(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._queue.put(None)
+
+
+_HOUSEHOLD_WORKER = _HouseholdWorker()
 
 
 def _begin_zone(zone_generation):
-    global _ACTIVE_ZONE_GENERATION, _zone_health
+    global _ACTIVE_ZONE_GENERATION
     with _HEALTH_LOCK:
         _ACTIVE_ZONE_GENERATION = zone_generation
-        _zone_health = {
-            "zone_generation": zone_generation,
-            "active": True,
-            "components": {
-                "world_hook": _component(),
-                "state_bus": _component(),
-                "heartbeat": _component(),
-            },
-            "errors": [],
-        }
-
-
-def _record_component(zone_generation, name, snapshot):
-    with _HEALTH_LOCK:
-        if _ACTIVE_ZONE_GENERATION != zone_generation:
-            return
-        _zone_health["components"][name] = {
-            key: value for key, value in snapshot.items()
-        }
+        del _lifecycle_errors[:]
 
 
 def _record_lifecycle_error(zone_generation, stage, error):
@@ -80,8 +94,8 @@ def _record_lifecycle_error(zone_generation, stage, error):
     with _HEALTH_LOCK:
         if _ACTIVE_ZONE_GENERATION != zone_generation:
             return
-        _zone_health["errors"].append(detail)
-        del _zone_health["errors"][:-8]
+        _lifecycle_errors.append(detail)
+        del _lifecycle_errors[:-8]
 
 
 def health(zone_generation=None):
@@ -89,21 +103,19 @@ def health(zone_generation=None):
     with _HEALTH_LOCK:
         active_generation = _ACTIVE_ZONE_GENERATION
         requested = active_generation if zone_generation is None else zone_generation
-        base = {
-            "zone_generation": requested,
-            "active": bool(_zone_health["active"] and requested == active_generation),
-            "components": {
-                name: {
-                    key: ([dict(item) if isinstance(item, dict) else item for item in value]
-                          if isinstance(value, list) else value)
-                    for key, value in component.items()
-                }
-                for name, component in _zone_health["components"].items()
-            },
-            "errors": [dict(item) for item in _zone_health["errors"]],
-        }
+        errors = [dict(item) for item in _lifecycle_errors]
+    components = {
+        "world_hook": event_hooks.installation_health(),
+        "state_bus": game_events.health(requested),
+        "heartbeat": heartbeat.health(requested),
+    }
+    base = {
+        "zone_generation": requested,
+        "active": requested is not None and requested == active_generation,
+        "components": components,
+        "errors": errors,
+    }
     if requested != active_generation:
-        base["active"] = False
         base["errors"].append({
             "stage": "generation_fence",
             "message": "lifecycle health belongs to zone generation %s" % active_generation,
@@ -111,23 +123,11 @@ def health(zone_generation=None):
         for component in base["components"].values():
             component["installed"] = False
             component["healthy"] = False
-    else:
-        # Runtime handler/counter state changes after installation, so merge all component-owned
-        # health at read time. The state bus itself rejects a mismatched generation.
-        base["components"]["world_hook"] = event_hooks.installation_health()
-        base["components"]["state_bus"] = game_events.health(requested)
-        base["components"]["heartbeat"] = heartbeat.health(requested)
     for error in sim_context.contract_errors():
         if error not in base["errors"]:
             base["errors"].append(error)
     identity = player_id.health()
     base["player_identity"] = identity
-    if identity.get("error") and not any(
-            error.get("stage") == "player_identity" for error in base["errors"]):
-        base["errors"].append({
-            "stage": "player_identity",
-            "message": identity.get("error") or "player identity is not initialized",
-        })
     base["healthy"] = bool(
         base["active"]
         and identity.get("healthy")
@@ -180,8 +180,20 @@ def _on_zone_ready():
     # creating another so callbacks and alarms cannot be duplicated.
     with _HEALTH_LOCK:
         prior_generation = _ACTIVE_ZONE_GENERATION
-    if prior_generation is not None:
-        _on_zone_teardown(zone_generation=prior_generation)
+    if (prior_generation is not None
+            and not _on_zone_teardown(zone_generation=prior_generation)):
+        _log.warning("[Sims4AI] zone-ready: previous generation did not tear down cleanly")
+        return False
+
+    # Identity is half of every operational scope. Resolve it before taking ownership of a game
+    # generation so an unreadable identity cannot leave a half-active pump or lifecycle.
+    try:
+        player_id.get_player_id()
+    except player_id.PlayerIdentityError as e:
+        event_hooks.set_suppressed(True)
+        driven.clear()
+        _log.warning("[Sims4AI] zone-ready: player identity is unhealthy: %s", e)
+        return False
 
     if not game_thread.start(dispatch_coordinator.poll_on_sim_thread):
         _log.warning("[Sims4AI] zone-ready: game-thread pump did not start")
@@ -189,8 +201,10 @@ def _on_zone_ready():
     zone_generation = game_thread.generation()
     if zone_generation is None:
         _log.warning("[Sims4AI] zone-ready: pump started without an active generation")
+        game_thread.stop()
         return False
     _begin_zone(zone_generation)
+    capture.begin(zone_generation)
     sim_context.reset_contract_health()
     event_hooks.clear_runtime_state()
     # Remain suppressed until all component outcomes are captured. The first event therefore carries
@@ -198,67 +212,40 @@ def _on_zone_ready():
     event_hooks.set_suppressed(True)
     dispatch_coordinator.clear()
 
-    # Identity is half of every operational scope. An in-memory fallback would silently fork
-    # every Sim's life on the next game process, so validate it before any hook can emit.
-    try:
-        player_id.get_player_id()
-    except player_id.PlayerIdentityError as e:
-        _record_lifecycle_error(zone_generation, "player_identity", e)
-        driven.clear()
-        _log.warning("[Sims4AI] zone-ready: player identity is unhealthy: %s", e)
-        return False
-
     try:
         world_installed = event_hooks.install()
-        world_health = event_hooks.installation_health()
     except Exception as e:
         world_installed = False
-        world_health = _component(errors=[e])
+        _record_lifecycle_error(zone_generation, "world_hook_install", e)
         _log.warning("[Sims4AI] zone-ready: world hook install raised: %s", e)
-    _record_component(zone_generation, "world_hook", world_health)
     if not world_installed:
-        _record_lifecycle_error(zone_generation, "world_hook_install", world_health["errors"])
         _log.warning("[Sims4AI] zone-ready: world hook is unavailable")
 
     try:
         state_installed = game_events.install(zone_generation=zone_generation)
-        state_health = game_events.health(zone_generation)
     except Exception as e:
         state_installed = False
-        state_health = _component(errors=[e])
-        state_health.update({
-            "zone_generation": zone_generation,
-            "required_members": list(game_events.SALIENCE_EVENTS),
-            "registered_members": [],
-            "missing_members": list(game_events.SALIENCE_EVENTS),
-            "counters": {"handled": 0, "emitted": 0, "filtered": 0},
-        })
+        _record_lifecycle_error(zone_generation, "state_bus_install", e)
         _log.warning("[Sims4AI] zone-ready: state bus install raised: %s", e)
-    _record_component(zone_generation, "state_bus", state_health)
     if not state_installed:
-        _record_lifecycle_error(zone_generation, "state_bus_install", state_health["errors"])
         _log.warning("[Sims4AI] zone-ready: required state-event bus is unavailable")
 
     try:
         heartbeat_installed = heartbeat.start(zone_generation=zone_generation)
-        heartbeat_health = heartbeat.health(zone_generation)
     except Exception as e:
         heartbeat_installed = False
-        heartbeat_health = _component(errors=[e])
+        _record_lifecycle_error(zone_generation, "heartbeat_install", e)
         _log.warning("[Sims4AI] zone-ready: heartbeat install raised: %s", e)
-    _record_component(zone_generation, "heartbeat", heartbeat_health)
     if not heartbeat_installed:
-        _record_lifecycle_error(zone_generation, "heartbeat_install", heartbeat_health["errors"])
         _log.warning("[Sims4AI] zone-ready: heartbeat is unavailable")
 
-    event_hooks.set_suppressed(False)
     _sync_household(
         zone_generation=zone_generation,
     )  # apply the roster, then give each idle driven Sim one canonical wake
     return True
 
 
-def _sync_household(zone_generation=None):
+def _sync_household(zone_generation=None, wake_at=None):
     """Refresh the roster off-thread, then apply it on the originating game generation.
 
     Network failure delays reconciliation, never the game thread.
@@ -272,6 +259,7 @@ def _sync_household(zone_generation=None):
         roster = sim_context.household_roster()
         hid, hname = sim_context.household_identity()
         player = player_id.get_player_id()
+        capture_session_id = capture.session_id(zone_generation)
     except Exception as e:
         _log.warning("[Sims4AI] household read failed: %s", e)
         driven.clear()
@@ -281,28 +269,58 @@ def _sync_household(zone_generation=None):
         return
 
     def _run():
+        response = None
         try:
             response = http_client.post_household({
+                "capture_session_id": capture_session_id,
                 "player_id": player,
                 "household_id": hid,
                 "household_name": hname,
                 "sims": roster,
             })
-            def _apply_response():
-                driven.replace_from_household_response(response)
-                # Roster liveness uses the same ordinary heartbeat as its periodic backstop,
-                # preserving the busy and tempo gates after the enabled projection is current.
-                event_hooks.emit_all("heartbeat")
-
-            # The worker never calls game-facing enumeration or event emission. It hands the
-            # response back to the exact zone generation which initiated it.
-            game_thread.submit(_apply_response, generation=zone_generation)
         except Exception as e:
             _log.warning("[Sims4AI] household sync failed: %s", e)
 
-    t = threading.Thread(target=_run)
-    t.daemon = True
-    t.start()
+        def _apply_response():
+            try:
+                if capture.session_id(zone_generation) != capture_session_id:
+                    return
+            except capture.CaptureUnavailableError:
+                return
+            if response is not None:
+                try:
+                    if response["capture_session_id"] != capture_session_id:
+                        raise ValueError("household response changed capture session")
+                    driven.replace_from_household_response({
+                        "player_id": response["player_id"],
+                        "sims": response["sims"],
+                    })
+                    capture.activate(
+                        zone_generation,
+                        response["capture_session_id"],
+                    )
+                    event_hooks.set_suppressed(False)
+                except (capture.CaptureUnavailableError, KeyError, TypeError, ValueError) as e:
+                    driven.clear()
+                    _record_lifecycle_error(zone_generation, "household_response", e)
+                    _log.warning("[Sims4AI] invalid household response: %s", e)
+                    return
+            try:
+                event_hooks.emit_all("heartbeat", now=wake_at)
+            except Exception as e:
+                _record_lifecycle_error(zone_generation, "heartbeat_emit", e)
+                _log.warning("[Sims4AI] heartbeat emit failed: %s", e)
+
+        # The worker never calls game-facing enumeration or event emission. It hands the response
+        # back to the exact zone generation which initiated it, then emits one canonical wake.
+        game_thread.submit(_apply_response, generation=zone_generation)
+
+    if not _HOUSEHOLD_WORKER.submit(_run):
+        _record_lifecycle_error(
+            zone_generation,
+            "household_worker",
+            "household worker is closed",
+        )
 
 
 def _on_zone_teardown(zone_generation=None):
@@ -319,7 +337,14 @@ def _on_zone_teardown(zone_generation=None):
         return False
     zone_generation = active_generation
     event_hooks.set_suppressed(True)
+    capture.clear(zone_generation)
     teardown_ok = True
+    try:
+        driven.clear()
+    except Exception as e:
+        teardown_ok = False
+        _record_lifecycle_error(zone_generation, "driven_teardown", e)
+        _log.warning("[Sims4AI] lifecycle: driven teardown raised: %s", e)
     try:
         heartbeat_ok = heartbeat.stop(zone_generation=zone_generation)
     except Exception as e:
@@ -335,6 +360,12 @@ def _on_zone_teardown(zone_generation=None):
         _record_lifecycle_error(zone_generation, "state_bus_teardown", e)
         _log.warning("[Sims4AI] lifecycle: state bus teardown raised: %s", e)
     try:
+        tool_executor.clear_runtime_state()
+    except Exception as e:
+        teardown_ok = False
+        _record_lifecycle_error(zone_generation, "tool_settlement_teardown", e)
+        _log.warning("[Sims4AI] lifecycle: tool settlement teardown raised: %s", e)
+    try:
         game_thread.stop()
     except Exception as e:
         teardown_ok = False
@@ -344,7 +375,6 @@ def _on_zone_teardown(zone_generation=None):
         ("dispatch_coordinator_teardown", lambda: dispatch_coordinator.clear(zone_generation)),
         ("available_actions_teardown", available_actions.clear),
         ("event_hooks_teardown", event_hooks.clear_runtime_state),
-        ("driven_teardown", driven.clear),
         ("context_health_teardown", sim_context.reset_contract_health),
     ):
         try:
@@ -355,29 +385,19 @@ def _on_zone_teardown(zone_generation=None):
             _log.warning("[Sims4AI] lifecycle: %s raised: %s", stage, e)
     with _HEALTH_LOCK:
         if _ACTIVE_ZONE_GENERATION == zone_generation:
-            _zone_health["active"] = False
-            _zone_health["components"]["world_hook"]["installed"] = False
-            _zone_health["components"]["world_hook"]["healthy"] = False
-            _zone_health["components"]["state_bus"] = game_events.health(zone_generation)
-            _zone_health["components"]["heartbeat"] = heartbeat.health(zone_generation)
             _ACTIVE_ZONE_GENERATION = None
     return bool(teardown_ok and heartbeat_ok and events_ok)
 
 
 def reset_for_test():
-    global _INSTALLED, _ACTIVE_ZONE_GENERATION, _zone_health
+    global _INSTALLED, _ACTIVE_ZONE_GENERATION, _HOUSEHOLD_WORKER
+    old_worker = _HOUSEHOLD_WORKER
+    _HOUSEHOLD_WORKER = _HouseholdWorker()
+    old_worker.stop()
     _INSTALLED = False
-    dispatch_coordinator.reset_for_test()
+    capture.reset_for_test()
+    dispatch_coordinator.clear()
     sim_context.reset_contract_health()
     with _HEALTH_LOCK:
         _ACTIVE_ZONE_GENERATION = None
-        _zone_health = {
-            "zone_generation": None,
-            "active": False,
-            "components": {
-                "world_hook": _component(),
-                "state_bus": _component(),
-                "heartbeat": _component(),
-            },
-            "errors": [],
-        }
+        del _lifecycle_errors[:]

@@ -28,6 +28,7 @@ import {
   llmCall as llmCallTable,
   observation as observationTable,
   runtimeHealth as runtimeHealthTable,
+  scopeKey,
   session as sessionTable,
   textBlob,
   toolCall as toolCallTable,
@@ -80,10 +81,9 @@ export interface PostgresSinkOptions {
 }
 
 const SCOPE_SEP = '\u001F'
-const scopeKey = (playerId: string, simId: string): string => `${playerId}${SCOPE_SEP}${simId}`
 const dimensionKey = (
   playerId: string, simId: string, identity: RunIdentity | undefined,
-): string => `${scopeKey(playerId, simId)}${SCOPE_SEP}${
+): string => `${scopeKey([playerId, simId])}${SCOPE_SEP}${
   identity === undefined ? '' : `${identity.model}${SCOPE_SEP}${identity.configDigest}`
 }`
 
@@ -205,15 +205,19 @@ export class PostgresSink implements RecordSink {
       if (tools.length > 0) await tx.insert(toolCallTable).values(tools).onConflictDoNothing()
       if (health.length > 0) {
         await tx.insert(runtimeHealthTable).values(health).onConflictDoNothing()
-        const invalidRunIds = [...new Set(
-          health.flatMap((row) => !row.healthy && row.runId !== null ? [row.runId] : []),
-        )]
+        const invalidRunIds = [
+          ...new Set(
+            health.flatMap((row) => (!row.healthy && row.runId !== null ? [row.runId] : [])),
+          ),
+        ]
         if (invalidRunIds.length > 0) {
           await tx.execute(sql`
             UPDATE research.run
             SET valid = false,
                 invalid_reason = coalesce(invalid_reason, 'required_mod_runtime_unhealthy')
-            WHERE run_id IN (${sql.join(invalidRunIds.map((id) => sql`${id}::uuid`), sql`, `)})`)
+            WHERE run_id IN (${sql.join(invalidRunIds.map((id) => sql`${id}::uuid`),
+              sql`, `,
+            )})`)
         }
       }
     })
@@ -240,7 +244,7 @@ export class PostgresSink implements RecordSink {
       startedAt: Date
     }>()
     for (const record of records) {
-      const skey = scopeKey(record.playerId, record.simId)
+      const skey = scopeKey([record.playerId, record.simId])
       let spec = scopes.get(skey)
       if (spec === undefined) {
         spec = {
@@ -284,7 +288,7 @@ export class PostgresSink implements RecordSink {
       }
 
       for (const [key, spec] of [...runs.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-        const simUid = resolvedSims.get(scopeKey(spec.playerId, spec.simId))
+        const simUid = resolvedSims.get(scopeKey([spec.playerId, spec.simId]))
         if (simUid === undefined) continue
         out.set(key, {
           simUid,
@@ -294,7 +298,10 @@ export class PostgresSink implements RecordSink {
       for (const [skey, spec] of scopes) {
         const simUid = resolvedSims.get(skey)
         if (simUid !== undefined) {
-          out.set(dimensionKey(spec.playerId, spec.simId, undefined), { simUid, runId: null })
+          out.set(dimensionKey(spec.playerId, spec.simId, undefined), {
+            simUid,
+            runId: null,
+          })
         }
       }
     })
@@ -307,7 +314,10 @@ export class PostgresSink implements RecordSink {
   }
 
   private async resolveRun(
-    tx: Tx, simUid: string, runIdentity: RunIdentity, startedAt: Date,
+    tx: Tx,
+    simUid: string,
+    runIdentity: RunIdentity,
+    startedAt: Date,
   ): Promise<string> {
     const identity = this.identityOf(runIdentity)
     const { model, digest, meta } = identity
@@ -315,7 +325,7 @@ export class PostgresSink implements RecordSink {
       throw new Error('research fact has an invalid run identity')
     }
     const runId = uuidv7(startedAt.getTime())
-    const rows = await tx.execute(sql`
+    const rows = (await tx.execute(sql`
       INSERT INTO research.run
         (run_id, sim_uid, label, provider, model, params, code_version, config_digest,
          started_at, status)
@@ -326,7 +336,7 @@ export class PostgresSink implements RecordSink {
               'running')
       ON CONFLICT (sim_uid, model, config_digest) WHERE status = 'running'
       DO UPDATE SET started_at = least(research.run.started_at, EXCLUDED.started_at)
-      RETURNING run_id`) as unknown as { run_id: string }[]
+      RETURNING run_id`)) as unknown as { run_id: string }[]
     const row = rows[0]
     if (row === undefined) throw new Error('failed to resolve research.run identity')
     return row.run_id
@@ -403,7 +413,8 @@ async function upsertSim(tx: Tx, spec: SimDimensionSpec): Promise<string> {
         research.sim.sim_name_observed_at, EXCLUDED.sim_name_observed_at)
     RETURNING sim_uid`)
   const row = (rows as unknown as { sim_uid: string }[])[0]
-  if (row === undefined) throw new Error(`failed to resolve research.sim for ${spec.playerId}/${spec.simId}`)
+  if (row === undefined)
+    throw new Error(`failed to resolve research.sim for ${spec.playerId}/${spec.simId}`)
   return row.sim_uid
 }
 

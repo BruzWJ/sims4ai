@@ -1,14 +1,13 @@
 # Python 3.7. Resolves the stable, opaque identity for one game installation.
 
 import os
-import re
 import tempfile
 import threading
 import uuid
 
+from . import wire
 
 _PREFIX = "player-"
-_PATTERN = re.compile(r"^player-[0-9a-f]{32}$")
 _LOCK = threading.Lock()
 _cached = None
 _source = None
@@ -31,17 +30,12 @@ def _path():
 def _validate(value, source):
     if not isinstance(value, str) or value == "" or value != value.strip():
         raise PlayerIdentityError("%s must be one exact nonblank identity" % source)
-    if not _PATTERN.match(value):
+    if not wire.is_player_id(value):
         raise PlayerIdentityError(
             "%s is not a Sims4AI player identity (%s plus 32 lowercase hex characters)" %
             (source, _PREFIX)
         )
     return value
-
-
-def _remember_error(error):
-    global _last_error
-    _last_error = str(error)
 
 
 def _read_existing(path):
@@ -53,7 +47,9 @@ def _read_existing(path):
     except PlayerIdentityError:
         raise
     except Exception as error:
-        raise PlayerIdentityError("cannot read player identity at %s: %s" % (path, error))
+        raise PlayerIdentityError(
+            "cannot read player identity at %s: %s" % (path, error)
+        ) from error
 
 
 def _create(path):
@@ -83,7 +79,9 @@ def _create(path):
     except PlayerIdentityError:
         raise
     except Exception as error:
-        raise PlayerIdentityError("cannot persist player identity at %s: %s" % (path, error))
+        raise PlayerIdentityError(
+            "cannot persist player identity at %s: %s" % (path, error)
+        ) from error
     finally:
         if fd is not None:
             try:
@@ -113,7 +111,7 @@ def get_player_id():
             _last_error = None
             return value
         except PlayerIdentityError as error:
-            _remember_error(error)
+            _last_error = str(error)
             raise
 
 

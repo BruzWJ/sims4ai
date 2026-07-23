@@ -39,10 +39,11 @@ OpenRouter key and press **Install key into the game**. That copies the release-
 your Sims 4 Mods folder and writes the API key where the mod reads it — the key never appears in
 the browser and you never touch a file.
 
-The release artifact is compiled with Python 3.7 because that is the bytecode the game loads.
-Contributors changing the mod run `bun run mod:build`; if that build cannot find an interpreter,
-`make python37` compiles one into `~/.local/python37`, once. [`docs/SETUP.md`](docs/SETUP.md) covers
-every platform.
+The release artifact is compiled with Python 3.7.17 because that is the bytecode the game loads.
+Contributors changing only the mod run `bun run mod:build`; the canonical root `bun run build`
+rebuilds that artifact and explicitly supplies it to the production control-plane build. If the mod
+build cannot find an interpreter, `make python37` compiles one into `~/.local/python37`, once.
+[`docs/SETUP.md`](docs/SETUP.md) covers every platform.
 
 Then launch the game, load a save, and enable a Sim from **Sims**.
 

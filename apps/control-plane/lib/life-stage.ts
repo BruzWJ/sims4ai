@@ -13,7 +13,7 @@
  * The mod sends `str(sim_info.age)`, which is the enum repr — `"Age.TEEN"`, `"Age.YOUNGADULT"`
  * (one word, no underscore), `"Age.ADULT"`. The server has never parsed this before, so any stage
  * logic built on a bare `"Teen"` would have silently never fired. `memoryStageOrdinal` therefore
- * requires the exact enum representation instead of maintaining a second legacy wire contract.
+ * requires the exact enum representation and rejects alternate age spellings.
  *
  * ─── ORDER IS NOT THE ENUM VALUE ────────────────────────────────────────────
  * The raw `Age` enum ints are NOT monotonic with life order (`INFANT = 128` is greater than

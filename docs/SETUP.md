@@ -29,7 +29,7 @@ the mod. You drive everything else from the web UI at `http://localhost:8765`.
 | **Bun** | Runs every project script | `bun --version` |
 | **Docker** (with Compose) | Local PostgreSQL 18 | `docker compose version` |
 | **Python 3.7** | Compiles the mod's `.pyc` for the game's interpreter. Nothing else — you do not develop in it | `make python37` |
-| **`uv`** | How `make build-mod` invokes Python | `uv --version` |
+| **`uv`** | Runs the mod packaging and test environment | `uv --version` |
 | **The Sims 4** | With **Script Mods enabled** (see below) | — |
 | An **OpenRouter API key** | The model provider | — |
 
@@ -41,8 +41,8 @@ install, and one command that builds it:
 make python37     # compiles CPython 3.7.17 into ~/.local/python37; a few minutes, once
 ```
 
-`make build-mod` then finds it automatically. If you already have a 3.7 somewhere — including a
-Windows `python.exe` — point at it instead with `PYTHON37=/absolute/path/to/python`.
+`bun run mod:build` then finds it automatically. If you already have a 3.7 interpreter, point at it
+with `PYTHON37=/absolute/path/to/python`.
 
 You only need it on the machine that *builds* the mod, not the one that runs the game. The game
 ships its own 3.7 interpreter; what the build produces is bytecode that interpreter can load.
@@ -200,7 +200,7 @@ curl.exe http://127.0.0.1:8765/v1/health
 ### Building the mod under WSL
 
 ```bash
-make build-mod
+bun run mod:build
 make install-mod
 ```
 
@@ -212,13 +212,8 @@ order:
 
 Override with `make install-mod MODS_DIR="/mnt/c/Users/YOURNAME/Documents/Electronic Arts/The Sims 4/Mods"`.
 
-> **The Python 3.7 trap.** `build.py` looks for `python3.7` on PATH first, then falls back to a
-> **Windows** `python.exe` under `C:\Python37\` or
-> `C:\Users\<u>\AppData\Local\Programs\Python\Python37\`. When it falls back, it compiles into a
-> temp directory on the **WSL** filesystem (`/tmp/sims4ai-build-*`), which a Windows `python.exe`
-> cannot see — and the build fails. **Install `python3.7` inside WSL** (deadsnakes, above). That is
-> the reliable route. Override the interpreter explicitly with `PYTHON37=/path/to/python3.7` if you
-> need to.
+> `build.py` accepts one explicit interpreter through `PYTHON37`, otherwise it uses `python3.7` or
+> `python37` on PATH and finally the interpreter produced by `make python37`.
 
 ---
 
@@ -245,17 +240,13 @@ Set-Content -NoNewline -Path "$HOME\.sims4ai\api_key" -Value "PASTE_YOUR_KEY_HER
 There is no environment-variable alternative for the key: the file is the only source, so there is
 never a question of which one won.
 
-Building the mod: the Makefile is written for a POSIX shell, so run `build.py` directly with a real
-Python 3.7 and copy the artefact yourself.
+Build the mod through the same root script on every platform, then copy the artifact yourself:
 
 ```powershell
-cd sims4_ai_mod
-C:\Python37\python.exe build.py
-copy Sims4AI.ts4script "$HOME\Documents\Electronic Arts\The Sims 4\Mods\"
+$env:PYTHON37 = 'C:\Python37\python.exe'
+bun run mod:build
+copy sims4_ai_mod\Sims4AI.ts4script "$HOME\Documents\Electronic Arts\The Sims 4\Mods\"
 ```
-
-(`bun run mod:build` invokes bare `python`, which resolves on Windows but not on Debian/Ubuntu/WSL,
-where only `python3` exists. On Windows it works; elsewhere use `make build-mod`.)
 
 ---
 
@@ -338,7 +329,7 @@ there is no target whose name collides with a `bun run` script.
 |---|---|
 | `make help` | lists targets and shows the resolved `SIMS4AI_HOME` / `MODS_DIR` |
 | `make python37` | builds CPython 3.7 into `~/.local/python37` — once, if the game's bytecode version is missing |
-| `make build-mod` | packages `sims4_ai_mod/` into `Sims4AI.ts4script` |
+| `make build-mod` | delegates to `bun run mod:build` and packages `Sims4AI.ts4script` |
 | `make install-mod` | build + copy into the Mods folder |
 | `make uninstall-mod` | remove it |
 | `make test-ts4` | the mod's test suite (same as `bun run mod:test`) |
@@ -394,9 +385,6 @@ the *Windows-side* environment — the mod cannot see WSL's.
 The mod did not load. In order: Script Mods enabled and game restarted? `Sims4AI.ts4script` in `Mods\`
 or one folder deep? Is `Mods\` under OneDrive?
 
-**`bun run mod:build` fails with `python: command not found`.**
-Debian/Ubuntu/WSL ship `python3`, not `python`. Use `make build-mod`.
-
 **`bun run db:up` hangs.**
 It waits on the healthcheck (`--wait`). Check Docker is running, and that nothing else holds host
 port 55433.
@@ -404,7 +392,7 @@ port 55433.
 **Sims never appear in `/sims`.**
 The roster syncs on **zone load**. Load into a lot — the main menu does not trigger it.
 
-**`make build-mod` says "Python 3.7 not found".**
+**`bun run mod:build` says "Python 3.7 not found".**
 The game's loader only accepts Python 3.7 bytecode, and current Linux distributions no longer
 package 3.7 (`uv`'s builds start at 3.8). Run `make python37` once — it compiles CPython 3.7.17
 into `~/.local/python37`, which the build script then finds on its own.
@@ -452,7 +440,7 @@ manual.
 | `SIMS4AI_SMOKE_REAL_PROVIDER` | off | Must be `1` to acknowledge that smoke spends real tokens. |
 | `SIMS4AI_SMOKE_MODEL` | — | Provider model slug used by the real-provider smoke run. |
 | `SIMS4AI_SMOKE_PROVIDER` | `openrouter` | Provider used by the real-provider smoke run. |
-| `SIMS4AI_MOD_ARTIFACT` | packaged release asset | Build-time path, relative to the repository root or absolute, to a prebuilt `Sims4AI.ts4script`; `bun run build` copies and validates it before Next traces the fixed server asset. |
+| `SIMS4AI_MOD_ARTIFACT` | — | Required by a direct control-plane production build; identifies the exact prebuilt `.ts4script` to validate and package. The root `bun run build` sets it to the artifact it just rebuilt. |
 
 **Read by the mod, NOT by the server — and never from `.env`:**
 

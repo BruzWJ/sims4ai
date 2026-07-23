@@ -7,6 +7,7 @@
 
 import logging
 import threading
+import time
 
 from . import game_thread
 
@@ -25,7 +26,7 @@ def _remember_error(error):
     del _ERRORS[:-8]
 
 
-class _Owner(object):
+class _Owner:
     """Strong, weakref-able owner so the alarm survives GC."""
 
 
@@ -85,14 +86,15 @@ def _tick(_handle=None, zone_generation=None):
         zone_generation = _GENERATION
     if zone_generation is None or game_thread.generation() != zone_generation:
         return False
+    wake_at = time.time()
     try:
         from . import lifecycle
-        lifecycle._sync_household(zone_generation=zone_generation)
-        return True
+        lifecycle._sync_household(zone_generation=zone_generation, wake_at=wake_at)
     except Exception as e:
         _remember_error(e)
-        _log.warning("[Sims4AI] heartbeat tick failed: %s", e)
+        _log.warning("[Sims4AI] heartbeat household sync failed: %s", e)
         return False
+    return True
 
 
 def stop(zone_generation=None):

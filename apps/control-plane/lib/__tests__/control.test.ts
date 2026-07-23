@@ -28,10 +28,8 @@ describe('household grouping', () => {
   })
 })
 
-const describeDb = url ? describe : describe.skip
-
-describeDb('tenant-scoped control plane (postgres)', () => {
-  const client = postgres(url ?? '', { max: 2 })
+describe('tenant-scoped control plane (postgres)', () => {
+  const client = postgres(url, { max: 2 })
   const db = drizzle(client)
   const playerId = `test-ctl-${process.pid}-${Date.now()}`
   const owner = 'owner-a'
@@ -105,7 +103,8 @@ describeDb('tenant-scoped control plane (postgres)', () => {
     await register('life')
     expect(await status('life', 'enabled')).toBeNull()
     await configure('life', { model: 'model-a', provider: 'provider-a', budgetUsd: '5' })
-    expect((await status('life', 'enabled'))?.status).toBe('enabled')
+    expect(await status('life', 'enabled')).toMatchObject({ status: 'enabled', controlEpoch: 1 })
+    expect(await status('life', 'enabled')).toMatchObject({ status: 'enabled', controlEpoch: 1 })
     expect(await configure('life', {
       model: null, provider: 'provider-b', budgetUsd: '99',
     })).toBeNull()
@@ -115,8 +114,8 @@ describeDb('tenant-scoped control plane (postgres)', () => {
     await expect(db.execute(sql`
       UPDATE sim.config SET model = NULL
       WHERE player_id = ${playerId} AND sim_id = 'life'`)).rejects.toThrow()
-    expect((await status('life', 'paused'))?.status).toBe('paused')
-    expect((await status('life', 'enabled'))?.status).toBe('enabled')
+    expect(await status('life', 'paused')).toMatchObject({ status: 'paused', controlEpoch: 2 })
+    expect(await status('life', 'enabled')).toMatchObject({ status: 'enabled', controlEpoch: 3 })
   })
 
   it('serializes concurrent start and model clear without an enabled model-less state', async () => {

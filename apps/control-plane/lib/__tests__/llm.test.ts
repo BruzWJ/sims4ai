@@ -6,16 +6,14 @@
  * mapping. A mocked `generateText` would hand us a hand-built result object and happily pass
  * while the real pipeline dropped `cost` on the floor.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   buildResult,
-  clearProviderCache,
   generate,
   getModel,
   LlmCapacityExhaustedError,
   providerConfigDigest,
-  providerCacheSize,
   toDecimalString,
 } from '../llm'
 
@@ -61,10 +59,6 @@ function stubFetch(body: unknown, status = 200): { bodies: () => Record<string, 
   )
   return { bodies: () => sent }
 }
-
-beforeEach(() => {
-  clearProviderCache()
-})
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -380,7 +374,12 @@ describe('physical provider-attempt metering', () => {
       })
     }))
     const attempts: number[] = []
-    const outcomes: { id: string; outcome: string; error: string | null }[] = []
+    const outcomes: {
+      id: string
+      settlement:
+        | { outcome: 'error'; error: string }
+        | { outcome: 'ok' }
+    }[] = []
 
     const result = await generate(CFG, {
       ...OPTS,
@@ -394,15 +393,21 @@ describe('physical provider-attempt metering', () => {
         })
         return String(attempt.retryOrdinal)
       },
-      finishAttempt: async (id, outcome, error) => { outcomes.push({ id, outcome, error }) },
+      finishAttempt: async (id, settlement) => { outcomes.push({ id, settlement }) },
     })
 
     expect(attempts).toEqual([1, 2])
     expect(fetches).toBe(2)
     expect(result.meta.attempt).toBe(2)
     expect(outcomes).toEqual([
-      { id: '1', outcome: 'error', error: expect.stringContaining('API') },
-      { id: '2', outcome: 'ok', error: null },
+      {
+        id: '1',
+        settlement: { outcome: 'error', error: expect.stringContaining('API') },
+      },
+      {
+        id: '2',
+        settlement: { outcome: 'ok' },
+      },
     ])
   })
 
@@ -440,7 +445,10 @@ describe('physical provider-attempt metering', () => {
       messages: [{ role: 'unexpected', content: 'bad prompt' }] as never,
       finishAttempt,
     })).rejects.toBeDefined()
-    expect(finishAttempt).toHaveBeenCalledWith('1', 'error', expect.stringContaining('Invalid'))
+    expect(finishAttempt).toHaveBeenCalledWith('1', {
+      outcome: 'error',
+      error: expect.stringContaining('Invalid'),
+    })
   })
 
   it('does not start or meter a retry after the request deadline expires during backoff', async () => {
@@ -504,7 +512,6 @@ describe('provider cache', () => {
 
   it('reuses one model instance for the same config', () => {
     expect(getModel(CFG)).toBe(getModel(CFG))
-    expect(providerCacheSize()).toBe(1)
   })
 
   it('does NOT share a client across different credentials', () => {
@@ -513,7 +520,6 @@ describe('provider cache', () => {
     const a = getModel({ ...CFG, apiKey: 'sk-player-a' })
     const b = getModel({ ...CFG, apiKey: 'sk-player-b' })
     expect(a).not.toBe(b)
-    expect(providerCacheSize()).toBe(2)
   })
 
   it('does not share a client across models or base urls', () => {
@@ -523,7 +529,9 @@ describe('provider cache', () => {
   })
 
   it('stays bounded as tenants accumulate', () => {
+    const initialConfig = { ...CFG, apiKey: 'sk-before-cap' }
+    const initial = getModel(initialConfig)
     for (let i = 0; i < 200; i += 1) getModel({ ...CFG, apiKey: `sk-${i}` })
-    expect(providerCacheSize()).toBeLessThanOrEqual(64)
+    expect(getModel(initialConfig)).not.toBe(initial)
   })
 })

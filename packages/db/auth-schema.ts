@@ -53,10 +53,7 @@ const ts = (name: string) => timestamp(name, { withTimezone: true })
  *                   ──►  auth.apikey.reference_id  (what the mod's API key resolves to)
  *
  * All three are columns in this database, and the last is written by the same call that mints the
- * key. That link used to be `identity.externalId` on Unkey — a third system, set by hand at
- * provisioning — and getting it wrong errored nowhere: both sides kept working in isolation while
- * disagreeing about which tenant owned the Sim, so the human's settings never reached the running
- * one.
+ * key, so tenant ownership has one database authority.
  *
  * `id` is text, not uuid: better-auth generates it. Fact-table ids are UUIDv7 (ARCHITECTURE.md §7);
  * this is a dimension key and never joins on id order, so its format is better-auth's business.
@@ -142,13 +139,6 @@ export const verification = authSchema.table('verification', {
 /**
  * The mod's API keys — `@better-auth/api-key`.
  *
- * This replaced Unkey, and the reason is `referenceId`. Under Unkey the tenant came from
- * `identity.externalId`, a field on a THIRD system that had to be set, by hand, to this database's
- * `auth.user.id`. Get it wrong and nothing errors: the key verifies, the mod resolves to some
- * other tenant, and the human's model choice and budget apply to a Sim that is not the one
- * running. Here the key row simply CARRIES the owner, in the same database and the same
- * transaction as the user it belongs to, so the two cannot disagree.
- *
  * Columns mirror the plugin's own schema exactly (`packages/api-key/src/schema.ts` upstream); the
  * adapter reads and writes these by name, so a missing or renamed one fails at runtime rather
  * than at build. `key` stores a HASH — the plaintext is returned once at creation and never
@@ -163,7 +153,7 @@ export const apikey = authSchema.table('apikey', {
   prefix: text('prefix'),
   key: text('key').notNull(),
   /**
-   * THE TENANT. `auth.user.id` under the default `references: 'user'` config.
+   * THE TENANT: `auth.user.id` under the default `references: 'user'` config.
    *
    * Named `referenceId` rather than `userId` because the plugin also supports organization-owned
    * keys. For this deployment it is always a user id, and `resolveTenant()` returns it directly.

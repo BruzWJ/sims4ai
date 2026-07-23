@@ -5,7 +5,8 @@
  * is no database to connect to and no reason to start a background writer.
  */
 import { db } from '../../../packages/db/index'
-import { createRecorder, type Recorder } from './recording/index'
+import { createRecorder } from './recording/index'
+import type { Recorder } from './recording/writer'
 
 let recorder: Recorder | null = null
 let startFailureLogged: Promise<void> | null = null

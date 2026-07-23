@@ -1,28 +1,13 @@
 """Tests for the in-game config loader. Runs under host Python but emulates 3.7 constraints."""
-import sys
-from pathlib import Path
+import importlib
 
-# Make the in-game package importable from tests
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "sims4_ai_mod"))
-
-import importlib  # noqa: E402
-
-import ai_sim_mod.config as cfg_mod  # noqa: E402
+import ai_sim_mod.config as cfg_mod
 
 
 def test_default_control_plane_url():
     importlib.reload(cfg_mod)
     assert cfg_mod.DEFAULT_BASE_URL.startswith("http://127.0.0.1:")
     assert cfg_mod.TIMEOUT_S > 0
-
-
-def test_no_api_key_in_config():
-    importlib.reload(cfg_mod)
-    # The legacy v0.1 config exposed API_KEY/MODEL/BASE_PERSONALITY at module level.
-    # The new config must not.
-    for forbidden in ("API_KEY", "MODEL", "BASE_PERSONALITY", "API_URL", "MAX_TOKENS"):
-        assert not hasattr(cfg_mod, forbidden), f"{forbidden} should be removed in v1"
 
 
 def test_default_sims4ai_home_resolution(monkeypatch, tmp_path):

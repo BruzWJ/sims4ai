@@ -23,33 +23,34 @@ import {
   type ResearchRecord,
 } from '../models'
 import { toDecimalString, type CallMeta } from '../../llm'
-import type { AvailableAction } from '../../actions'
+import type { DynamicAction } from '../../dynamic-actions'
 import {
   DecisionTrace,
   type TraceBody,
-  type TraceSimContext,
-  type TraceWorld,
 } from '../trace'
+import type { SimContext, WorldClock } from '../../wire'
 import { BufferedRecorder } from '../buffered'
 import { configDigest } from '../run'
 import { QueueRecorder, type Recorder } from '../writer'
+import {
+  READY_ACTION_HEALTH,
+  SELL_APPLE,
+  SIM_CONTEXT,
+  availableActions,
+} from '../../__tests__/game-event.fixture'
+import { CALL_META } from '../../__tests__/llm.fixture'
+import { MemoryRecorder } from '../../__tests__/recorder.fixture'
 
+const ACTION_ID = 'a'.repeat(64)
 const callMeta = (over: Partial<CallMeta> = {}): CallMeta => ({
-  provider: 'openrouter',
-  model: 'served/model',
-  generationId: 'generation-1',
-  finishReason: 'stop',
-  latencyMs: 10,
-  attempt: 1,
+  ...CALL_META,
   usage: {
+    ...CALL_META.usage,
     promptTokens: 20,
     completionTokens: 5,
     totalTokens: 25,
-    reasoningTokens: 0,
-    cachedPromptTokens: 0,
   },
   costUsd: '0.0001',
-  reasoningText: null,
   rawUsage: { cost: '0.0001' },
   ...over,
 })
@@ -85,24 +86,6 @@ class FakeSink {
   }
 }
 
-/** A recorder that collects. */
-class MemoryRecorder implements Recorder {
-  stats() {
-    return { queued: 0, written: 0, dropped: 0, failed: 0, pending: 0,
-             running: false, startError: null }
-  }
-  readonly enabled = true
-  records: ResearchRecord[] = []
-  emit(record: ResearchRecord): void {
-    this.records.push(record)
-  }
-  async start(): Promise<void> {}
-  async close(): Promise<void> {}
-  of<K extends ResearchRecord['kind']>(kind: K): Extract<ResearchRecord, { kind: K }>[] {
-    return this.records.filter((r): r is Extract<ResearchRecord, { kind: K }> => r.kind === kind)
-  }
-}
-
 /** A recorder that throws on EVERY call — the B1 adversary. */
 class ThrowingRecorder implements Recorder {
   stats() {
@@ -121,48 +104,42 @@ class ThrowingRecorder implements Recorder {
 
 const silent = { onError: () => {} }
 
-const action = (over: Partial<AvailableAction> = {}): AvailableAction => ({
-  id: 'a1',
+const action = (over: Partial<DynamicAction> = {}): DynamicAction => ({
+  id: ACTION_ID,
   label: 'Make Espresso',
   target: 'Espresso Machine',
   category: 'Food',
   commodities: ['hunger'],
-  social: false,
   ...over,
 })
 
-type ContextOverrides = Omit<Partial<TraceSimContext>, 'location' | 'mood' | 'world'> & {
-  location?: Partial<TraceSimContext['location']> | undefined
-  mood?: Partial<TraceSimContext['mood']> | undefined
-  world?: Partial<TraceWorld> | undefined
+type ContextOverrides = Omit<Partial<SimContext>, 'location' | 'mood' | 'world'> & {
+  location?: Partial<SimContext['location']> | undefined
+  mood?: Partial<SimContext['mood']> | undefined
+  world?: Partial<WorldClock> | undefined
 }
 type BodyOverrides = Omit<Partial<TraceBody>, 'sim_context'> & {
   sim_context?: ContextOverrides | undefined
 }
 
 const body = (over: BodyOverrides = {}): TraceBody => {
-  const baseContext: TraceSimContext = {
-    sim_name: 'Bella',
+  const baseContext: SimContext = {
+    ...structuredClone(SIM_CONTEXT) as SimContext,
     age: 'YOUNGADULT',
     mood: { name: 'Neutral', intensity: 0 },
     needs: { hunger: 42.5 },
-    traits: [],
-    skills: {},
-    relationships: [],
-    career: null,
     location: { current: 'Willow Creek Library', map: [] },
     world: {
       day: 3,
       sim_time: '14:00',
       abs_ticks: 999,
       game_speed: 1,
+      build_mode: false,
       household_funds: 1800,
     },
-    on_lot: true,
-    is_idle: true,
   }
   const context = over.sim_context
-  const simContext: TraceSimContext = context === undefined
+  const simContext: SimContext = context === undefined
     ? baseContext
     : {
         ...baseContext,
@@ -175,13 +152,9 @@ const body = (over: BodyOverrides = {}): TraceBody => {
     event_id: 'evt-1',
     type: 'sim.idle',
     scope: { player_id: 'p1', sim_id: 's1' },
-    game_time: { sim_day: 3, sim_hour: 14, abs_ticks: 999 },
-    on_lot: true,
-    game_speed: 1,
     urgent: false,
     payload: {},
-    available_actions: [action()],
-    available_actions_health: { status: 'ready', reasons: [] },
+    available_actions: availableActions([action()]),
     ...over,
     sim_context: simContext,
   }
@@ -201,7 +174,7 @@ const eventFact = (over: Partial<EventRecordInit> = {}) => eventRecord({
   urgent: false,
   payload: {},
   actions: null,
-  actionsHealth: { status: 'ready', reasons: [] },
+  actionsHealth: structuredClone(READY_ACTION_HEALTH),
   ...over,
 })
 
@@ -351,15 +324,15 @@ describe('recording cannot break a decision (B1)', () => {
       trace.begin()
       trace.menu({ offered: 12, blocked: 3, ranked: 9 })
       trace.llmCall(callMeta({ model: 'm', costUsd: '0.001' }))
-      chosenAction = 'a1'
+      chosenAction = ACTION_ID
       usedLlm = true
-      trace.toolCall('act', { action_id: 'a1' }, {
+      trace.toolCall('act', { action_id: ACTION_ID }, {
         dispatchId: '00000000-0000-4000-8000-000000000001',
       })
       trace.decision('act', { usedLlm, actionId: chosenAction })
     }).not.toThrow()
 
-    expect(chosenAction).toBe('a1')
+    expect(chosenAction).toBe(ACTION_ID)
     expect(usedLlm).toBe(true)
     expect(recorder.calls).toBeGreaterThan(0)
   })
@@ -378,7 +351,7 @@ describe('recording cannot break a decision (B1)', () => {
     } catch {
       outcome = 'error' // must NOT happen
     }
-    trace.decision(outcome as 'act', { usedLlm: true, actionId: 'a1' })
+    trace.decision(outcome as 'act', { usedLlm: true, actionId: ACTION_ID })
 
     const [decision] = recorder.of('decision')
     expect(decision?.outcome).toBe('act')
@@ -577,16 +550,28 @@ describe('content addressing', () => {
   it('key order does not change the digest of the action menu', () => {
     const one = new MemoryRecorder()
     const two = new MemoryRecorder()
-    const first = new DecisionTrace(one, body({ available_actions: [action({ label: 'Nap' })] }), silent)
+    const first = new DecisionTrace(
+      one,
+      body({ available_actions: availableActions([action({ label: 'Nap' })]) }),
+      silent,
+    )
     const second = new DecisionTrace(two, body({
-      available_actions: [{
-        label: 'Nap',
-        id: 'a1',
-        social: false,
-        commodities: ['hunger'],
-        category: 'Food',
-        target: 'Espresso Machine',
-      }],
+      available_actions: {
+        life: {
+          health: { status: 'ready', reasons: [] },
+          entries: [],
+        },
+        dynamic: {
+          health: { status: 'ready', reasons: [] },
+          entries: [{
+            label: 'Nap',
+            id: ACTION_ID,
+            commodities: ['hunger'],
+            category: 'Food',
+            target: 'Espresso Machine',
+          }],
+        },
+      },
     }), silent)
     first.begin()
     first.decision('noop')
@@ -737,7 +722,7 @@ describe('completeness (D1, D2)', () => {
     trace.begin()
 
     trace.decision('off_lot')
-    trace.decision('act', { usedLlm: true, actionId: 'a1' }) // a branch that forgot it already ended
+    trace.decision('act', { usedLlm: true, actionId: ACTION_ID }) // a branch that forgot it already ended
     trace.decision('error')
 
     const decisions = recorder.of('decision')
@@ -747,7 +732,9 @@ describe('completeness (D1, D2)', () => {
   })
 
   it('D3: gate outcomes are distinct values, never collapsed into noop', () => {
-    const outcomes = ['fast_forward', 'rejected_action', 'loop_guard', 'budget', 'noop'] as const
+    const outcomes = [
+      'fast_forward', 'rejected_action', 'loop_guard', 'budget', 'noop',
+    ] as const
     const recorded = outcomes.map((outcome) => {
       const recorder = new MemoryRecorder()
       new DecisionTrace(recorder, body(), silent).decision(outcome)
@@ -758,21 +745,31 @@ describe('completeness (D1, D2)', () => {
 
   it('D7: the action menu and the sim context are recorded as replay inputs', () => {
     const recorder = new MemoryRecorder()
-    const trace = new DecisionTrace(recorder, body(), silent)
+    const trace = new DecisionTrace(recorder, body({
+      available_actions: availableActions([action()], [SELL_APPLE]),
+    }), silent)
     trace.begin()
     trace.menu({ offered: 12, blocked: 3, ranked: 9 })
-    trace.decision('act', { usedLlm: true, actionId: 'a1' })
+    trace.decision('act', {
+      usedLlm: true,
+      actionId: ACTION_ID,
+      actionLabel: 'Make Espresso',
+    })
 
     const [event] = recorder.of('event')
     expect(event?.actions?.body).toContain('Make Espresso')
-    expect(event?.actionsHealth).toEqual({ status: 'ready', reasons: [] })
+    expect(event?.actions?.body).toContain('Sell Apple for §5')
+    expect(event?.actionsHealth).toEqual(READY_ACTION_HEALTH)
     expect(recorder.of('observation')[0]).toMatchObject({
       location: 'Willow Creek Library',
       context: { kind: 'sim_context' },
     })
 
     const [decision] = recorder.of('decision')
-    expect(decision).toMatchObject({ actionsOffered: 12, actionsBlocked: 3, actionsRanked: 9 })
+    expect(decision).toMatchObject({
+      actionId: ACTION_ID, actionLabel: 'Make Espresso',
+      actionsOffered: 12, actionsBlocked: 3, actionsRanked: 9,
+    })
   })
 
   it('menu(ranked omitted) leaves a previously recorded rank alone', () => {
@@ -785,12 +782,15 @@ describe('completeness (D1, D2)', () => {
     expect(recorder.of('decision')[0]?.actionsRanked).toBe(9)
   })
 
-  it('D5: an error noted by US survives onto whatever outcome is finally recorded', () => {
+  it('D5: independent errors accumulate onto the final outcome', () => {
     const recorder = new MemoryRecorder()
     const trace = new DecisionTrace(recorder, body(), silent)
     trace.noteError('memory recall failed')
-    trace.decision('drive') // NOT provider_error — the model was never invoked
-    expect(recorder.of('decision')[0]?.error).toBe('memory recall failed')
+    trace.noteError('action history unavailable')
+    trace.decision('drive', { error: 'fallback failed' })
+    expect(recorder.of('decision')[0]?.error).toBe(
+      'memory recall failed; action history unavailable; fallback failed',
+    )
   })
 
   it('C4: both clocks land on every fact', () => {
@@ -799,7 +799,7 @@ describe('completeness (D1, D2)', () => {
     trace.begin()
     trace.runtimeHealth({ zone_generation: 1, healthy: true })
     trace.llmCall(callMeta({ provider: 'p', model: 'm' }))
-    trace.toolCall('act', { action_id: 'a1' }, {
+    trace.toolCall('act', { action_id: ACTION_ID }, {
       dispatchId: '00000000-0000-4000-8000-000000000003',
     })
     trace.decision('act', { usedLlm: true })
@@ -816,10 +816,11 @@ describe('completeness (D1, D2)', () => {
     const trace = new DecisionTrace(recorder, body({
       event_id: 'evt-exact',
       type: 'action_result',
-      game_time: { sim_day: null, sim_hour: 22, abs_ticks: 44 },
-      on_lot: false,
-      game_speed: 3,
       urgent: true,
+      sim_context: {
+        on_lot: false,
+        world: { day: null, sim_time: '22:00', abs_ticks: 44, game_speed: 3 },
+      },
     }), silent)
     trace.begin()
     trace.decision('noop')

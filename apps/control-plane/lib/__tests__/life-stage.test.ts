@@ -29,7 +29,7 @@ describe('memoryStageOrdinal', () => {
     expect(memoryStageOrdinal('Age.CHILD')! < memoryStageOrdinal('Age.TEEN')!).toBe(true)
   })
 
-  it('rejects bare legacy age names', () => {
+  it('rejects bare age names', () => {
     expect(memoryStageOrdinal('Adult')).toBeNull()
     expect(memoryStageOrdinal('teen')).toBeNull()
   })

@@ -5,18 +5,25 @@ import { z } from 'zod'
 import type { Db } from '../../../packages/db/index'
 import {
   acquireLease,
+  advanceStageAfterMemory,
   claim,
+  commitMemoryWork,
+  commitSoulWork,
+  commitStageFinalPeriod,
+  commitStageWork,
   consecutiveSameAction,
-  finishLlmAttempt as finishLlmAttemptDb,
+  ExecutionRevokedError,
+  ingressExecutionFence,
   noteDecision,
+  prepareSchedules,
   recentActionIds,
   recordModHealth,
   releaseLease,
-  renewLease,
+  releaseScheduledWork,
+  reserveScheduledWork,
   secondsSinceLastDecision,
-  lifetimeSpend,
-  tryBeginLlmAttempt,
   type DecisionRecord,
+  type ExecutionFence,
   type IngressClaim,
   type IngressSettlement,
   type ReservedSchedules,
@@ -25,41 +32,39 @@ import {
   type Scope,
   type SoulWorkCommit,
 } from '../../../packages/db/index'
-import {
-  availableActionSchema,
-  availableActionsHealthSchema,
-  bestAction,
-  buildActTool,
-  countBlocked,
-  formatActionMenu,
-  hasCriticalNeed,
-  interpretAutonomousOutput,
-  rankActions,
-  survivalFallbackDetail,
-  survivalFallbackOutcome,
-  type SurvivalFallbackCause,
-} from './actions'
 import { parkTurn as parkAgentTurn, type NewAgentState } from './agent'
-import type { OwnershipResult, Tenant } from './auth'
+import {
+  buildSetAspirationTool,
+  safeSetAspiration,
+  type SetAspirationDispatch,
+} from './aspiration'
+import type { ActDispatch } from './actions'
+import {
+  providerCredential,
+  type Tenant,
+} from './auth'
+import {
+  decideBodyTurn,
+  type BodyDecisionPolicy,
+  type BodyDecisionPorts,
+} from './body-decision'
 import { getSim, type SimConfig } from './control'
 import {
-  createActDispatch,
-  createSetAspirationDispatch,
-  type SetAspirationDispatch,
+  bodyStateSchema,
+  createWireResponse,
+  type WireResponse,
+  type WireDecision,
   type WireToolCall,
 } from './dispatch'
 import {
-  generate,
   LlmCapacityExhaustedError,
   type GenerateResult,
-  type ProviderAttemptIdentity,
-  type ProviderAttemptOutcome,
-  type ProviderConfig,
 } from './llm'
 import { memoryStageLabel, memoryStageOrdinal, MEMORY_STAGES, TEEN_ORDINAL } from './life-stage'
 import {
   currentStageView,
   formatMemories,
+  loadMemories,
   periodMemories,
   periodMemoriesForStage,
   STAGE_PHRASE,
@@ -79,49 +84,19 @@ import { DecisionTrace } from './recording/trace'
 import { configDigest } from './recording/run'
 import type { Recorder } from './recording/writer'
 import type { RequestDeadline } from './request-deadline'
-import { admitGeneration, type GenerationAdmissionInput } from './generation-admission'
 import {
-  nullableAbsTicksSchema,
-  nullableSimHourSchema,
-  nullableSimTimeSchema,
-  nullableWeekdaySchema,
-} from './sim-clock'
+  admitGeneration,
+  defaultOperationalGenerationPorts,
+  recordOperationalGeneration,
+} from './generation-admission'
+import {
+  simClockFromContext,
+  simContextSchema,
+  wireCaptureIdentitySchema,
+  wireScopeSchema,
+  wireUuidSchema,
+} from './wire'
 
-const recordOf = z.record(z.string(), z.unknown())
-export const wirePlayerIdSchema = z.string().regex(/^player-[0-9a-f]{32}$/)
-export const wireSimIdSchema = z.string().regex(/^[1-9]\d*$/)
-export const wireUuidSchema = z.string().uuid().refine(
-  (value) => value === value.toLowerCase(),
-  'must be a canonical lowercase UUID',
-)
-export const worldClockSchema = z.object({
-  day: nullableWeekdaySchema,
-  sim_time: nullableSimTimeSchema,
-  abs_ticks: nullableAbsTicksSchema,
-  game_speed: z.number().finite(),
-}).passthrough()
-const traceWorldSchema = worldClockSchema.extend({
-  household_funds: z.number().finite().optional(),
-})
-const simContextSchema = z.object({
-  sim_name: z.string(),
-  age: z.string(),
-  mood: z.object({ name: z.string(), intensity: z.number().int() }).strict(),
-  needs: z.record(z.string(), z.number().finite()),
-  traits: z.array(z.string()),
-  skills: z.record(z.string(), z.number().finite()),
-  relationships: z.array(recordOf),
-  career: recordOf.nullable(),
-  location: z.object({ current: z.string().nullable() }).passthrough(),
-  on_lot: z.boolean(),
-  is_idle: z.boolean(),
-  world: traceWorldSchema,
-}).passthrough()
-const gameTimeSchema = z.object({
-  sim_day: nullableWeekdaySchema,
-  sim_hour: nullableSimHourSchema,
-  abs_ticks: nullableAbsTicksSchema,
-}).strict()
 const healthErrorSchema = z.object({
   stage: z.string(),
   message: z.string(),
@@ -146,7 +121,7 @@ const stateBusHealthSchema = z.object({
   }).strict(),
   errors: z.array(healthErrorSchema),
 }).strict()
-const modHealthSchema = z.object({
+export const modHealthSchema = z.object({
   zone_generation: z.number().int().nonnegative(),
   active: z.boolean(),
   healthy: z.boolean(),
@@ -164,34 +139,51 @@ const modHealthSchema = z.object({
   }).strict(),
 }).strict()
 
-export const gameEventSchema = z.object({
+const operationalGameEventSchema = z.object({
   event_id: wireUuidSchema,
   type: z.string().min(1),
-  dedupe_key: z.string().nullish(),
-  scope: z.object({
-    player_id: wirePlayerIdSchema,
-    sim_id: wireSimIdSchema,
-  }).strict(),
+  dedupe_key: z.string().min(1).optional(),
+  scope: wireScopeSchema,
+  control_epoch: z.number().int().nonnegative(),
+  ...wireCaptureIdentitySchema.shape,
   ts: z.number().finite(),
-  game_time: gameTimeSchema,
-  on_lot: z.boolean(),
-  game_speed: z.number().finite(),
   urgent: z.boolean(),
-  payload: recordOf,
+  payload: z.record(z.string(), z.unknown()),
   sim_context: simContextSchema,
-  available_actions: z.array(availableActionSchema),
-  available_actions_health: availableActionsHealthSchema,
+  ...bodyStateSchema.shape,
+  mod_health: modHealthSchema,
+}).strict().superRefine((event, context) => {
+  if (event.scope.sim_id !== event.sim_context.sim_id) {
+    context.addIssue({
+      code: 'custom',
+      path: ['sim_context', 'sim_id'],
+      message: 'sim_context.sim_id must match scope.sim_id',
+    })
+  }
+})
+const noSimGameEventSchema = z.object({
+  event_id: wireUuidSchema,
+  type: z.string().min(1),
+  dedupe_key: z.string().min(1).optional(),
+  scope: wireScopeSchema.extend({ sim_id: z.literal('0') }),
+  control_epoch: z.literal(0),
+  ts: z.number().finite(),
+  urgent: z.boolean(),
+  payload: z.record(z.string(), z.unknown()),
+  sim_context: simContextSchema.extend({ sim_id: z.literal('0') }),
+  ...bodyStateSchema.shape,
   mod_health: modHealthSchema,
 }).strict()
+
+export const gameEventSchema = z.union([
+  operationalGameEventSchema,
+  noSimGameEventSchema,
+])
+export type OperationalGameEvent = z.infer<typeof operationalGameEventSchema>
+export type NoSimGameEvent = z.infer<typeof noSimGameEventSchema>
 export type GameEvent = z.infer<typeof gameEventSchema>
 
-export interface EventResponseBody {
-  request_id: string
-  reply: string
-  provider: string
-  tool_calls: WireToolCall[]
-  decision: string
-}
+export type EventResponseBody = WireResponse
 
 export interface ErrorResponseBody {
   error: { code: string; message: string; hint?: string; retryable?: boolean }
@@ -203,29 +195,22 @@ export interface DecideResult {
   provider: string | null
 }
 
-export function deriveDedupeKey(event: GameEvent): string {
-  const simId = event.scope.sim_id || '?'
-  const day = String(event.game_time['sim_day'] ?? '?')
-  const hour = String(event.game_time['sim_hour'] ?? '?')
-  return `${event.type}:${simId}:${day}:${hour}`
+export function deriveDedupeKey(event: OperationalGameEvent): string {
+  const clock = simClockFromContext(event.sim_context)
+  const day = String(clock.simDay ?? '?')
+  const hour = String(clock.simHour ?? '?')
+  return `${event.type}:${event.scope.sim_id}:${day}:${hour}`
 }
 
-export interface DecideConfig {
-  actThreshold: number
-  comfortNeed: number
-  criticalNeed: number
-  maxConsecutive: number
+export interface DecideConfig extends BodyDecisionPolicy {
   leaseTtlSeconds: number
   dedupeTtlSeconds: number
-  maxLlmCallsPerHour: number
   maxTokens: number
-  blockedTools: readonly string[]
   baseUrl: string | null
   credentialKey: string | null
 }
 
 export const DEFAULT_CONFIG: DecideConfig = {
-  actThreshold: 20,
   comfortNeed: 55,
   criticalNeed: 20,
   maxConsecutive: 8,
@@ -243,12 +228,9 @@ export function resolveConfig(sim: SimConfig, base: Partial<DecideConfig> = {}):
   const p = sim.params
   const num = (key: string, fallback: number): number => {
     const value = p[key]
-    return typeof value === 'number' && Number.isFinite(value)
-      ? value
-      : fallback
+    return typeof value === 'number' && Number.isFinite(value) ? value : fallback
   }
   return {
-    actThreshold: num('act_threshold', cfg.actThreshold),
     comfortNeed: num('comfort_need', cfg.comfortNeed),
     criticalNeed: num('critical_need', cfg.criticalNeed),
     maxConsecutive: num('max_consecutive', cfg.maxConsecutive),
@@ -271,81 +253,66 @@ export function credentialKeyFor(provider: string | null, override: string | nul
   return `${provider.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`
 }
 
-export interface DecidePorts {
-  verifyOwnership(tenant: Tenant, playerId: string): Promise<OwnershipResult>
+export interface DecidePorts extends BodyDecisionPorts {
   getSim(userId: string, scope: { playerId: string; simId: string }): Promise<SimConfig | null>
   providerCredential(tenant: Tenant, key: string): Promise<string | null>
   prepareSchedules(
-    scope: Scope,
+    fence: ExecutionFence,
     nowTicks: number,
-    capturedAt: number,
     observedStage: number | null,
   ): Promise<ScheduleState | null>
   reserveScheduledWork(
-    scope: Scope,
+    fence: ExecutionFence,
     nowTicks: number,
     options: {
       memoryIntervalTicks: number
       soulIntervalTicks: number
       observedStage: number | null
-      claimOwner: string
       claimTtlSeconds: number
       aspirationStage: number
     },
   ): Promise<ReservedSchedules>
   releaseScheduledWork(reservation: ScheduleReservation): Promise<void>
   commitMemoryWork(
-    scope: Scope, reservation: ScheduleReservation, memory: { stage: string; body: string },
+    reservation: ScheduleReservation,
+    memory: { stage: string; body: string },
   ): Promise<boolean>
-  commitSoulWork(scope: Scope, reservation: ScheduleReservation, soul: string): Promise<boolean>
+  commitSoulWork(reservation: ScheduleReservation, soul: string): Promise<boolean>
   commitStageFinalPeriod(
-    scope: Scope, reservation: ScheduleReservation, memory: { stage: string; body: string },
+    reservation: ScheduleReservation,
+    memory: { stage: string; body: string },
   ): Promise<ScheduleReservation | null>
   advanceStageAfterMemory(
-    scope: Scope, reservation: ScheduleReservation,
+    reservation: ScheduleReservation,
   ): Promise<ScheduleReservation | null>
   commitStageWork(
-    scope: Scope,
     reservation: ScheduleReservation,
     summary: { stage: string; body: string } | null,
   ): Promise<boolean>
   loadMemories(scope: Scope): Promise<MemoryRow[]>
   recordModHealth(
-    scope: Scope,
-    eventId: string,
+    fence: ExecutionFence,
     snapshot: Record<string, unknown>,
     healthy: boolean,
     absTicks: number | null,
-    capturedAt: number,
-  ): Promise<void>
+  ): Promise<boolean>
   claim(
     dedupeKey: string,
-    scope: Scope,
-    eventId: string,
+    fence: ExecutionFence,
     ttlSeconds: number,
-  ): Promise<'ok' | 'same_request' | 'duplicate'>
-  acquireLease(scope: Scope, requestId: string, ttlSeconds: number): Promise<boolean>
-  releaseLease(scope: Scope, requestId: string): Promise<void>
-  renewLease(scope: Scope, requestId: string, ttlSeconds: number): Promise<boolean>
+  ): Promise<'ok' | 'same_request' | 'duplicate' | 'revoked'>
+  acquireLease(fence: ExecutionFence, ttlSeconds: number): Promise<boolean>
+  releaseLease(fence: ExecutionFence): Promise<void>
   parkTurn(
     state: NewAgentState,
     decisions?: readonly DecisionRecord[],
     ingress?: IngressSettlement,
     soulWork?: SoulWorkCommit,
   ): Promise<boolean>
-  recentActionIds(scope: Scope): Promise<string[]>
-  consecutiveSameAction(scope: Scope, actionId: string): Promise<number>
-  noteDecision(scope: Scope, opts: DecisionRecord, ingress?: IngressSettlement): Promise<void>
-  tryBeginLlmAttempt(
-    scope: Scope,
-    limit: number,
-    attempt: ProviderAttemptIdentity,
-  ): Promise<string | null>
-  finishLlmAttempt(
-    scope: Scope,
-    attemptId: string,
-    outcome: ProviderAttemptOutcome,
-    error: string | null,
+  noteDecision(
+    fence: ExecutionFence,
+    opts: DecisionRecord,
+    ingress?: IngressSettlement,
   ): Promise<void>
   secondsSinceLastDecision(scope: Scope): Promise<number | null>
   recentLife(
@@ -357,78 +324,37 @@ export interface DecidePorts {
       throughDecisionId?: number | null
     },
   ): Promise<LifeEntry[]>
-  lifetimeSpend: GenerationAdmissionInput['lifetimeSpend']
-  generate: typeof generate
 }
 
 export function defaultPorts(db: Db): DecidePorts {
   return {
-    async verifyOwnership(tenant, playerId) {
-      const { verifyOwnership } = await import('./auth')
-      return verifyOwnership(db, tenant, playerId)
-    },
+    ...defaultOperationalGenerationPorts(db),
     getSim: (userId, scope) => getSim(db, userId, scope),
-    async providerCredential(tenant, key) {
-      const { providerCredential } = await import('./auth')
-      return providerCredential(db, tenant, key)
-    },
-    async prepareSchedules(scope, nowTicks, capturedAt, observedStage) {
-      const { prepareSchedules } = await import('../../../packages/db/ledger')
-      return prepareSchedules(db, scope, nowTicks, capturedAt, observedStage)
-    },
-    async reserveScheduledWork(scope, nowTicks, options) {
-      const { reserveScheduledWork } = await import('../../../packages/db/ledger')
-      return reserveScheduledWork(db, scope, nowTicks, options)
-    },
-    async releaseScheduledWork(reservation) {
-      const { releaseScheduledWork } = await import('../../../packages/db/ledger')
-      return releaseScheduledWork(db, reservation)
-    },
-    async commitMemoryWork(scope, reservation, memory) {
-      const { commitMemoryWork } = await import('../../../packages/db/ledger')
-      return commitMemoryWork(db, scope, reservation, memory)
-    },
-    async commitSoulWork(scope, reservation, soul) {
-      const { commitSoulWork } = await import('../../../packages/db/ledger')
-      return commitSoulWork(db, scope, reservation, soul)
-    },
-    async commitStageFinalPeriod(scope, reservation, memory) {
-      const { commitStageFinalPeriod } = await import('../../../packages/db/ledger')
-      return commitStageFinalPeriod(db, scope, reservation, memory)
-    },
-    async advanceStageAfterMemory(scope, reservation) {
-      const { advanceStageAfterMemory } = await import('../../../packages/db/ledger')
-      return advanceStageAfterMemory(db, scope, reservation)
-    },
-    async commitStageWork(scope, reservation, summary) {
-      const { commitStageWork } = await import('../../../packages/db/ledger')
-      return commitStageWork(db, scope, reservation, summary)
-    },
-    async loadMemories(scope) {
-      const { loadMemories } = await import('./memories')
-      return loadMemories(db, { playerId: scope[0], simId: scope[1] })
-    },
-    recordModHealth: (scope, eventId, snapshot, healthy, absTicks, capturedAt) =>
-      recordModHealth(db, scope, eventId, snapshot, healthy, absTicks, capturedAt),
-    claim: (key, scope, eventId, ttl) => claim(db, key, scope, eventId, ttl),
-    acquireLease: (scope, requestId, ttl) => acquireLease(db, scope, requestId, ttl),
-    releaseLease: (scope, requestId) => releaseLease(db, scope, requestId),
-    renewLease: (scope, requestId, ttlSeconds) => renewLease(db, scope, requestId, ttlSeconds),
+    providerCredential: (tenant, key) => providerCredential(db, tenant, key),
+    prepareSchedules: (fence, nowTicks, observedStage) =>
+      prepareSchedules(db, fence, nowTicks, observedStage),
+    reserveScheduledWork: (fence, nowTicks, options) =>
+      reserveScheduledWork(db, fence, nowTicks, options),
+    releaseScheduledWork: (reservation) => releaseScheduledWork(db, reservation),
+    commitMemoryWork: (reservation, memory) => commitMemoryWork(db, reservation, memory),
+    commitSoulWork: (reservation, soul) => commitSoulWork(db, reservation, soul),
+    commitStageFinalPeriod: (reservation, memory) =>
+      commitStageFinalPeriod(db, reservation, memory),
+    advanceStageAfterMemory: (reservation) => advanceStageAfterMemory(db, reservation),
+    commitStageWork: (reservation, summary) => commitStageWork(db, reservation, summary),
+    loadMemories: (scope) => loadMemories(db, { playerId: scope[0], simId: scope[1] }),
+    recordModHealth: (fence, snapshot, healthy, absTicks) =>
+      recordModHealth(db, fence, snapshot, healthy, absTicks),
+    claim: (key, fence, ttl) => claim(db, key, fence, ttl),
+    acquireLease: (fence, ttl) => acquireLease(db, fence, ttl),
+    releaseLease: (fence) => releaseLease(db, fence),
     parkTurn: (state, decisions, ingress, soulWork) =>
       parkAgentTurn(db, state, decisions, ingress, soulWork),
     recentActionIds: (scope) => recentActionIds(db, scope),
     consecutiveSameAction: (scope, actionId) => consecutiveSameAction(db, scope, actionId),
-    noteDecision: (scope, opts, ingress) => noteDecision(db, scope, opts, ingress),
-    tryBeginLlmAttempt: (scope, limit, attempt) =>
-      tryBeginLlmAttempt(db, scope, limit, attempt),
-    async finishLlmAttempt(scope, attemptId, outcome, error) {
-      await finishLlmAttemptDb(db, scope, attemptId, outcome, error)
-    },
+    noteDecision: (fence, opts, ingress) => noteDecision(db, fence, opts, ingress),
     secondsSinceLastDecision: (scope) => secondsSinceLastDecision(db, scope),
     recentLife: (scope, opts) => loadRecentLife(db, scope, opts),
-    lifetimeSpend: (scope, excludedDecisionUids) =>
-      lifetimeSpend(db, scope, excludedDecisionUids),
-    generate,
   }
 }
 
@@ -437,14 +363,14 @@ export interface DecideDeps {
   recorder: Recorder
   tenant: Tenant
   deadline: RequestDeadline
-  ingress?: IngressClaim
+  ingress: IngressClaim
   config?: Partial<DecideConfig>
 }
 
 function respond(
   trace: DecisionTrace,
   eventId: string,
-  decision: string,
+  decision: WireDecision,
   outcome: DecisionOutcome,
   opts: {
     reply?: string
@@ -469,7 +395,7 @@ function respond(
 
 function responseResult(
   eventId: string,
-  decision: string,
+  decision: WireDecision,
   opts: {
     reply?: string
     provider?: string
@@ -480,21 +406,11 @@ function responseResult(
   return {
     status: 200,
     provider,
-    body: {
-      request_id: eventId,
-      reply: opts.reply ?? '',
-      provider,
-      tool_calls: opts.toolCalls ?? [],
-      decision,
-    },
+    body: createWireResponse(eventId, decision, opts),
   }
 }
 
-const unrecordedNoop = (eventId: string): DecideResult => ({
-  status: 200,
-  provider: 'drive',
-  body: { request_id: eventId, reply: '', provider: 'drive', tool_calls: [], decision: 'noop' },
-})
+const unrecordedNoop = (eventId: string): DecideResult => responseResult(eventId, 'noop')
 
 const errorEnvelope = (
   status: number,
@@ -515,11 +431,7 @@ const errorEnvelope = (
   },
 })
 
-function ingressSettlement(
-  deps: DecideDeps,
-  result: DecideResult,
-): IngressSettlement | undefined {
-  if (deps.ingress === undefined) return undefined
+function ingressSettlement(deps: DecideDeps, result: DecideResult): IngressSettlement {
   return {
     claim: deps.ingress,
     response: {
@@ -530,59 +442,91 @@ function ingressSettlement(
   }
 }
 
-export async function decideEvent(raw: unknown, deps: DecideDeps): Promise<DecideResult> {
-  const parsed = gameEventSchema.safeParse(raw)
-  if (!parsed.success) {
-    return errorEnvelope(
-      400,
-      'INVALID_EVENT',
-      parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ').slice(0, 300),
-      'the mod and the server disagree about the event schema; update the mod',
-    )
-  }
-  const event = parsed.data
-  const trace = new DecisionTrace(deps.recorder, event)
-  return gatedDecide(event, event.dedupe_key ?? deriveDedupeKey(event), trace, deps)
+export function invalidEventResult(error: {
+  issues: readonly { path: readonly PropertyKey[]; message: string }[]
+}): DecideResult {
+  return errorEnvelope(
+    400,
+    'INVALID_EVENT',
+    error.issues
+      .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
+      .join('; ')
+      .slice(0, 300),
+    'the mod and the server disagree about the event schema; update the mod',
+  )
 }
 
-async function gatedDecide(
-  event: GameEvent,
+export async function decideEvent(
+  event: OperationalGameEvent,
+  deps: DecideDeps,
+): Promise<DecideResult> {
+  const trace = new DecisionTrace(deps.recorder, event)
+  return runDecision(
+    event,
+    event.dedupe_key ?? deriveDedupeKey(event),
+    trace,
+    deps,
+  )
+}
+
+export function isNoSimEvent(event: GameEvent): event is NoSimGameEvent {
+  return event.scope.sim_id === '0'
+}
+
+/** The no-active-Sim sentinel terminates at the request boundary. */
+export function noSimEventResult(event: NoSimGameEvent): DecideResult {
+  return {
+    status: 200,
+    body: createWireResponse(event.event_id, 'no_sim'),
+    provider: 'drive',
+  }
+}
+
+async function runDecision(
+  event: OperationalGameEvent,
   dedupeKey: string,
   trace: DecisionTrace,
   deps: DecideDeps,
 ): Promise<DecideResult> {
-  const { ports, tenant } = deps
+  const { ports } = deps
   const eventId = event.event_id
   const playerId = event.scope.player_id
   const simId = event.scope.sim_id
   const scope: Scope = [playerId, simId]
-  let owned: OwnershipResult
-  try {
-    owned = await ports.verifyOwnership(tenant, playerId)
-  } catch (error) {
-    // Ownership is the authentication boundary. Never emit under an unverified body scope.
-    return errorEnvelope(200, 'OWNERSHIP_UNAVAILABLE', brief(error), undefined, true)
-  }
-  if (!owned.ok) {
-    return errorEnvelope(403, 'NOT_YOUR_SIM', 'this player belongs to another account')
+  const fence = ingressExecutionFence(deps.ingress)
+  if (deps.ingress.userId !== deps.tenant.userId
+      || fence.scope[0] !== playerId
+      || fence.scope[1] !== simId
+      || fence.controlEpoch !== event.control_epoch
+      || fence.captureSessionId !== event.capture_session_id
+      || fence.captureSequence !== event.capture_sequence
+      || fence.requestId !== eventId) {
+    throw new Error('decision event does not match its admitted ingress execution')
   }
 
   try {
-    return await authorizedDecide(event, dedupeKey, trace, deps, scope)
+    return await authorizedDecide(event, dedupeKey, trace, deps, scope, fence)
   } catch (error) {
     const message = brief(error)
-    await releaseLeaseBestEffort(ports, scope, eventId)
+    await releaseLeaseBestEffort(ports, fence)
+    if (error instanceof ExecutionRevokedError) {
+      return errorEnvelope(200, 'EXECUTION_REVOKED', message, undefined, true)
+    }
     trace.begin({ dedupeKey })
     trace.decision('error', { error: message })
     const result = errorEnvelope(200, 'DECISION_ERROR', message)
     try {
-      await ports.noteDecision(scope, {
+      await ports.noteDecision(
+        fence,
+        {
         eventId,
         idempotencyKey: `ingress-error:${eventId}`,
         source: 'ingress_error',
         trigger: event.type,
         ...decisionClock(event),
-      }, ingressSettlement(deps, result))
+        },
+        ingressSettlement(deps, result),
+      )
     } catch (settlementError) {
       return errorEnvelope(
         200,
@@ -597,11 +541,12 @@ async function gatedDecide(
 }
 
 async function authorizedDecide(
-  event: GameEvent,
+  event: OperationalGameEvent,
   dedupeKey: string,
   trace: DecisionTrace,
   deps: DecideDeps,
   scope: Scope,
+  fence: ExecutionFence,
 ): Promise<DecideResult> {
   const { ports } = deps
   const [playerId, simId] = scope
@@ -609,17 +554,19 @@ async function authorizedDecide(
   // Only household synchronization may register a Sim. An unknown event target remains inert.
   const sim = await ports.getSim(deps.tenant.userId, { playerId, simId })
   if (sim === null) return unrecordedNoop(eventId)
-  if (sim.status !== 'enabled') {
+  if (sim.status !== 'enabled' || sim.controlEpoch !== event.control_epoch) {
     return unrecordedNoop(eventId)
   }
-
   const config = resolveConfig(sim, deps.config ?? {})
-  const ingress = normalizeIngress(event)
   const runIdentity = runIdentityFor(sim, config)
   trace.setRunIdentity(runIdentity)
   const heartbeatBusy = event.type === 'heartbeat' && event.sim_context['is_idle'] !== true
-  const paced = !heartbeatBusy && !ingress.urgent && event.type !== 'queue_idle'
-    && sim.minResponseIntervalS !== null && sim.minResponseIntervalS > 0
+  const paced =
+    !heartbeatBusy &&
+    !event.urgent &&
+    event.type !== 'queue_idle' &&
+    sim.minResponseIntervalS !== null &&
+    sim.minResponseIntervalS > 0
   // Read the tempo clock before journaling this event's witnessed autonomy, or the new row would
   // make the event throttle itself.
   const since = paced ? await ports.secondsSinceLastDecision(scope) : null
@@ -630,49 +577,58 @@ async function authorizedDecide(
 
   trace.begin({ dedupeKey })
   try {
-    await ports.recordModHealth(
-      scope,
-      eventId,
+    if (!await ports.recordModHealth(
+      fence,
       event.mod_health,
       event.mod_health.healthy,
-      event.game_time.abs_ticks,
-      event.ts,
-    )
+      event.sim_context.world.abs_ticks,
+    )) throw new ExecutionRevokedError()
   } catch (error) {
+    if (error instanceof ExecutionRevokedError) throw error
     trace.noteError(`mod health persistence failed: ${brief(error)}`)
   }
   trace.runtimeHealth(event.mod_health)
   const witnessed = witnessedAutonomy(event)
-  if (witnessed !== undefined) await ports.noteDecision(scope, witnessed)
-  if (!event.on_lot) {
+  if (witnessed !== undefined) await ports.noteDecision(fence, witnessed)
+  if (!event.sim_context.on_lot) {
     const result = respond(trace, eventId, 'off_lot', 'off_lot')
     await ports.noteDecision(
-      scope,
+      fence,
       { eventId, trigger: event.type, ...decisionClock(event) },
       ingressSettlement(deps, result),
     )
     return result
   }
-  if (event.game_speed > 1) {
+  if (event.sim_context.world.game_speed > 1) {
     const result = respond(trace, eventId, 'noop', 'fast_forward')
     await ports.noteDecision(
-      scope,
+      fence,
       { eventId, trigger: event.type, ...decisionClock(event) },
       ingressSettlement(deps, result),
     )
     return result
   }
-  if (await ports.claim(dedupeKey, scope, eventId, config.dedupeTtlSeconds) === 'duplicate') {
+  const dedupe = await ports.claim(dedupeKey, fence, config.dedupeTtlSeconds)
+  if (dedupe === 'revoked') throw new ExecutionRevokedError()
+  if (dedupe === 'duplicate') {
     const result = respond(trace, eventId, 'deduped', 'deduped')
     await ports.noteDecision(
-      scope,
+      fence,
       { eventId, trigger: event.type, ...decisionClock(event) },
       ingressSettlement(deps, result),
     )
     return result
   }
   const ctx: DecideCtx = {
-    event, ingress, scope, sim, config, runIdentity, trace, deps, activeRequestSpend: {},
+    event,
+    scope,
+    fence,
+    sim,
+    config,
+    runIdentity,
+    trace,
+    deps,
+    unflushedCosts: {},
   }
   return modelDecide(ctx)
 }
@@ -680,13 +636,45 @@ async function authorizedDecide(
 const STATE_DETAIL_LIMIT = 4
 const STATE_DETAIL_CHARS = 120
 const DROPPED_STATE_FIELDS = new Set([
-  'id', 'uid', 'uuid', 'hash', 'token', 'urgent', 'urgency', 'autonomous', 'autonomy',
-  'truncated', 'truncation', 'private', 'debug', 'dedupe', 'generation', 'scope',
+  'id',
+  'uid',
+  'uuid',
+  'hash',
+  'token',
+  'urgent',
+  'urgency',
+  'autonomous',
+  'autonomy',
+  'truncated',
+  'truncation',
+  'private',
+  'debug',
+  'dedupe',
+  'generation',
+  'scope',
 ])
 const DROPPED_STATE_WORDS = new Set([
-  'event', 'resolver', 'id', 'uid', 'uuid', 'hash', 'token', 'type', 'set', 'enum',
-  'class', 'test', 'mod', 'game', 'games', 'gameplay', 'simulation', 'player',
-  'plumbbob', 'simlish', 'ea',
+  'event',
+  'resolver',
+  'id',
+  'uid',
+  'uuid',
+  'hash',
+  'token',
+  'type',
+  'set',
+  'enum',
+  'class',
+  'test',
+  'mod',
+  'game',
+  'games',
+  'gameplay',
+  'simulation',
+  'player',
+  'plumbbob',
+  'simlish',
+  'ea',
 ])
 const STATE_WORDS: Record<string, string> = {
   sim: 'person',
@@ -703,7 +691,8 @@ const STATE_WORDS: Record<string, string> = {
   spawned: 'arrived',
   change: 'changed',
 }
-const FORBIDDEN_STATE_PROSE = /\b(?:game|the\s+sims|video\s+game|simulation|simlish|plumbbob|player|needs\s+bars|ea\s+games?|mod|npc|zone\s+id|sim-hour)\b/i
+const FORBIDDEN_STATE_PROSE =
+  /\b(?:game|the\s+sims|video\s+game|simulation|simlish|plumbbob|player|needs\s+bars|ea\s+games?|mod|npc|zone\s+id|sim-hour)\b/i
 
 function identifierWords(value: string): string[] {
   return value
@@ -727,8 +716,9 @@ function humanizeStateIdentifier(value: string): string {
 }
 
 function droppedStateField(value: string): boolean {
-  return value.startsWith('_')
-    || identifierWords(value).some((word) => DROPPED_STATE_FIELDS.has(word))
+  return (
+    value.startsWith('_') || identifierWords(value).some((word) => DROPPED_STATE_FIELDS.has(word))
+  )
 }
 
 function safeStateValue(value: string): string | null {
@@ -739,7 +729,7 @@ function safeStateValue(value: string): string | null {
     .replace(/\bthe\s+sims\b/gi, 'people')
     .replace(/\bvideo\s+game\b/gi, 'world')
     .replace(/\bea\s+games?\b/gi, '')
-    .replace(/\bsims?\b/gi, (word) => word.toLowerCase() === 'sims' ? 'people' : 'person')
+    .replace(/\bsims?\b/gi, (word) => (word.toLowerCase() === 'sims' ? 'people' : 'person'))
     .replace(/\bnpc\b/gi, 'person')
     .replace(/\b(?:game|games|simulation)\b/gi, 'world')
     .replace(/\bplayer\b/gi, 'person')
@@ -791,19 +781,24 @@ export function projectStateChange(
   const change = humanizeStateIdentifier(type)
   return {
     kind: 'state_change',
-    change: change === '' || FORBIDDEN_STATE_PROSE.test(change)
-      ? 'Something around you changed'
-      : change,
+    change:
+      change === '' || FORBIDDEN_STATE_PROSE.test(change) ? 'Something around you changed' : change,
     details,
   }
 }
 
-function modelFacingEvent(event: GameEvent): ModelFacingEvent {
+function modelFacingEvent(event: OperationalGameEvent): ModelFacingEvent {
   if (event.type === 'queue_idle') {
-    return { kind: 'queue_idle', causedByLabel: stringValue(event.payload['caused_by_label']) }
+    return {
+      kind: 'queue_idle',
+      causedByLabel: stringValue(event.payload['caused_by_label']),
+    }
   }
   if (event.type === 'intrusive_thought') {
-    return { kind: 'intrusive_thought', message: stringValue(event.payload['message']) ?? '' }
+    return {
+      kind: 'intrusive_thought',
+      message: stringValue(event.payload['message']) ?? '',
+    }
   }
   if (event.type === 'heartbeat') return { kind: 'heartbeat' }
   const actor = recordValue(event.payload['actor'])
@@ -815,16 +810,19 @@ function modelFacingEvent(event: GameEvent): ModelFacingEvent {
       kind: 'world_action',
       actorName,
       actionLabel,
-      target: event.payload['to_me'] === true
+      target:
+        event.payload['to_me'] === true
         ? { kind: 'you' }
-        : targetName === null ? null : { kind: 'named', name: targetName },
+          : targetName === null
+            ? null
+            : { kind: 'named', name: targetName },
     }
   }
   return projectStateChange(event.type, event.payload)
 }
 
 function witnessedAutonomy(
-  event: GameEvent,
+  event: OperationalGameEvent,
 ): (DecisionRecord & { source: string; idempotencyKey: string }) | undefined {
   if (event.payload['autonomous'] !== true) return undefined
   const actor = recordValue(event.payload['actor'])
@@ -838,7 +836,7 @@ function witnessedAutonomy(
     source: 'witnessed_autonomy',
     idempotencyKey: `witnessed_autonomy:${event.event_id}`,
     trigger: event.type,
-    actionHash: event.type,
+    actionId: event.type,
     actionLabel: label.trim(),
     description: null,
     usedLlm: false,
@@ -847,15 +845,15 @@ function witnessedAutonomy(
 }
 
 interface DecideCtx {
-  event: GameEvent
-  ingress: IngressSignals
+  event: OperationalGameEvent
   scope: Scope
+  fence: ExecutionFence
   sim: SimConfig
   config: DecideConfig
   runIdentity: RunIdentity
   trace: DecisionTrace
   deps: DecideDeps
-  activeRequestSpend: GenerationAdmissionInput['activeRequestSpend']
+  unflushedCosts: Record<string, string>
 }
 
 interface PromptState {
@@ -866,14 +864,21 @@ interface PromptState {
   sinceDecisionId: number | null
 }
 
-interface ScheduledDispatch {
-  call: WireToolCall
+interface ScheduledDispatchBase {
   label: string
   decisionUid: string
   journal?: DecisionRecord
   afterPark?: () => Promise<void>
-  soulWork?: StagedSoulWork
 }
+
+type BodyScheduledDispatch = ScheduledDispatchBase & {
+  call: ActDispatch
+}
+type AspirationScheduledDispatch = ScheduledDispatchBase & {
+  call: SetAspirationDispatch
+  soulWork: StagedSoulWork
+}
+type ScheduledDispatch = BodyScheduledDispatch | AspirationScheduledDispatch
 
 interface StagedSoulWork extends SoulWorkCommit {
   settled: boolean
@@ -884,22 +889,23 @@ type ParkResult = 'parked' | 'no_lease' | 'persistence_error'
 const DAY_TICKS = 2_160_000
 
 async function modelDecide(ctx: DecideCtx): Promise<DecideResult> {
-  const { event, scope, sim, config, runIdentity, trace, deps } = ctx
+  const { event, scope, fence, sim, config, deps } = ctx
   const { ports } = deps
-  const eventId = event.event_id
-
-  if (!await ports.acquireLease(scope, eventId, config.leaseTtlSeconds)) {
+  if (!(await ports.acquireLease(
+    fence,
+    config.leaseTtlSeconds,
+  ))) {
     return settleNoLease(ctx, false, 'lease unavailable before generation')
   }
 
-  const nowTicks = event.game_time.abs_ticks
+  const nowTicks = event.sim_context.world.abs_ticks
   const ageOrdinal = memoryStageOrdinal(event.sim_context['age'])
-  const schedules = nowTicks === null || nowTicks < 0
-    ? null
-    : await ports.prepareSchedules(scope, nowTicks, event.ts, ageOrdinal)
-  const scheduledCtx: DecideCtx = schedules === null
-    ? ctx
-    : { ...ctx, sim: { ...sim, soul: schedules.soul } }
+  const schedules =
+    nowTicks === null || nowTicks < 0
+      ? null
+      : await ports.prepareSchedules(fence, nowTicks, ageOrdinal)
+  const scheduledCtx: DecideCtx =
+    schedules === null ? ctx : { ...ctx, sim: { ...sim, soul: schedules.soul } }
   let snapshot = await promptState(
     scheduledCtx,
     nowTicks,
@@ -910,389 +916,193 @@ async function modelDecide(ctx: DecideCtx): Promise<DecideResult> {
   const credentialKey = credentialKeyFor(sim.provider, config.credentialKey)
   const apiKey = await ports.providerCredential(deps.tenant, credentialKey)
   if (!apiKey || !sim.model) {
-    trace.noteError(`model unavailable: ${!sim.model ? 'no model' : `no credential ${credentialKey}`}`)
-    return driveDecide(ctx, {
-      cause: 'model_unavailable', usedLlm: false, leaseHeld: true, prompt: snapshot,
-    })
+    return initialBodyDecision(ctx, snapshot, apiKey, [])
   }
 
   const scheduled = await runSchedules(scheduledCtx, apiKey, nowTicks, schedules)
   try {
-  const committedSim = await ports.getSim(
-    deps.tenant.userId,
-    { playerId: scope[0], simId: scope[1] },
-  )
-  if (committedSim !== null) {
-    snapshot = await promptState(
-      { ...ctx, sim: committedSim },
-      nowTicks,
-      committedSim.memoryWindowStartTicks,
-      committedSim.memoryCursorId,
+    const committedSim = await ports.getSim(
+      deps.tenant.userId,
+      { playerId: scope[0], simId: scope[1] },
     )
-  }
-  const stagedSoul = scheduled.find((dispatch) => dispatch.soulWork !== undefined)?.soulWork
-  if (stagedSoul !== undefined) snapshot = { ...snapshot, soul: stagedSoul.soul }
-
-  const actions = event.available_actions_health.status === 'unavailable'
-    ? []
-    : event.available_actions
-  if (event.available_actions_health.status === 'unavailable') {
-    trace.noteError(`action menu unavailable: ${event.available_actions_health.reasons.join('; ')}`)
-  }
-  const ranked = rankActions(actions, event.sim_context, {
-    comfort: config.comfortNeed,
-    critical: config.criticalNeed,
-    recentIds: await ports.recentActionIds(scope),
-    extraBlocked: config.blockedTools,
-  })
-  const menuText = formatActionMenu(ranked)
-  trace.menu({
-    offered: actions.length,
-    blocked: countBlocked(actions, config.blockedTools),
-    ranked: ranked.length,
-  })
-
-  const generation = buildGeneration({
-    kind: 'autonomous',
-    prompt: {
-      simContext: event.sim_context,
-      soul: snapshot.soul,
-      memories: snapshot.memories,
-      recentJournal: snapshot.recentJournal,
-      actionMenu: menuText,
-      menuTruncated: ctx.ingress.menuTruncated,
-    },
-    event: modelFacingEvent(event),
-  })
-
-  const provider: ProviderConfig = {
-    provider: sim.provider ?? 'openrouter',
-    model: sim.model,
-    apiKey,
-    ...(config.baseUrl ? { baseUrl: config.baseUrl } : {}),
-  }
-  const admission = await admitGeneration({
-    scope,
-    requestId: eventId,
-    budgetUsd: sim.budgetUsd,
-    activeRequestSpend: ctx.activeRequestSpend,
-    deadline: deps.deadline,
-    leaseTtlSeconds: config.leaseTtlSeconds,
-    lifetimeSpend: ports.lifetimeSpend,
-    renewLease: ports.renewLease,
-  })
-  if (admission.kind === 'budget') {
-    return driveDecide(ctx, {
-      cause: 'budget', usedLlm: false, leaseHeld: true,
-      detail: admission.error, prompt: snapshot, extras: scheduled,
-    })
-  }
-  if (admission.kind === 'deadline') {
-    trace.noteError('request deadline exhausted before generation')
-    return driveDecide(ctx, {
-      cause: 'model_unavailable', usedLlm: false, leaseHeld: true,
-      prompt: snapshot, extras: scheduled,
-    })
-  }
-  if (admission.kind === 'no_lease') {
-    return settleNoLease(ctx, false, 'lease expired before generation')
-  }
-
-  let reply: GenerateResult
-  try {
-    reply = await ports.generate(provider, {
-      system: generation.system,
-      messages: generation.messages,
-      maxTokens: config.maxTokens,
-      timeoutMs: admission.timeoutMs,
-      runConfigDigest: runIdentity.configDigest,
-      beginAttempt: (attempt) =>
-        ports.tryBeginLlmAttempt(scope, config.maxLlmCallsPerHour, attempt),
-      finishAttempt: (attemptId, outcome, error) =>
-        ports.finishLlmAttempt(scope, attemptId, outcome, error),
-      ...(ranked.length > 0 ? { tools: [buildActTool(ranked)] } : {}),
-    })
-  } catch (error) {
-    if (error instanceof LlmCapacityExhaustedError) {
-      trace.noteError('per-hour model-call cap reached')
-      return driveDecide(ctx, {
-        cause: 'rate_cap',
-        usedLlm: error.attemptsStarted > 0,
-        leaseHeld: true,
-        prompt: snapshot,
-        extras: scheduled,
-      })
+    if (committedSim !== null) {
+      snapshot = await promptState(
+        { ...ctx, sim: committedSim },
+        nowTicks,
+        committedSim.memoryWindowStartTicks,
+        committedSim.memoryCursorId,
+      )
     }
-    return driveDecide(ctx, {
-      cause: 'provider_error',
-      usedLlm: true,
-      leaseHeld: true,
-      prompt: snapshot,
-      extras: scheduled,
-    })
-  }
-
-  if (reply.meta.costUsd !== null) ctx.activeRequestSpend[trace.decisionUid] = reply.meta.costUsd
-  const output = interpretAutonomousOutput(reply.text, reply.toolCalls, ranked)
-  trace.llmCall({ ...reply.meta }, {
-    ...(output.kind === 'malformed'
-      ? { outcome: 'malformed_generation', error: output.error }
-      : {}),
-    promptLayers: generation.layers,
-    messages: generation.messages,
-    rawResponse: reply.rawResponse,
-    responseText: safeJson({ text: reply.text, tool_calls: reply.toolCalls }),
-  })
-
-  if (output.kind === 'rejected_action' || output.kind === 'malformed') {
-    const rejected = output.kind === 'rejected_action'
-    const decision = turnDecision(ctx, {
-      source: rejected ? 'rejected_action' : 'malformed_generation',
-      usedLlm: true,
-      ...(rejected ? { description: output.sentence } : {}),
-    })
-    const responseOptions = {
-      usedLlm: true,
-      provider: reply.meta.provider,
-      reply: rejected ? output.sentence : '',
-      reason: rejected ? output.sentence : null,
-      ...(rejected ? {} : { error: output.error }),
-      toolCalls: scheduled.map((item) => item.call),
-    }
-    const successResult = responseResult(
-      eventId,
-      rejected ? 'noop' : 'error',
-      responseOptions,
-    )
-    const persisted = await persistTerminalTurn(
-      ctx, scheduled, snapshot, decision, successResult,
-    )
-    if (persisted === 'no_lease') {
-      return settleNoLease(ctx, true, 'lease expired before scheduled dispatch', reply.meta.provider)
-    }
-    if (persisted === 'persistence_error') {
-      return settlePersistenceError(ctx, true, 'could not persist scheduled dispatches')
-    }
-    return respond(
-      trace,
-      eventId,
-      rejected ? 'noop' : 'error',
-      rejected ? 'rejected_action' : 'error',
-      responseOptions,
-    )
-  }
-  if (output.kind === 'noop') {
-    if (hasCriticalNeed(event.sim_context, config.criticalNeed)) {
-      return driveDecide(ctx, {
-        cause: 'critical_noop',
-        detail: output.sentence,
-        usedLlm: true,
-        leaseHeld: true,
-        prompt: snapshot,
-        extras: scheduled,
-      })
-    }
-    const decision = turnDecision(ctx, {
-      source: 'noop',
-      description: output.sentence,
-      usedLlm: true,
-    })
-    const responseOptions = {
-      usedLlm: true,
-      provider: reply.meta.provider,
-      reply: output.sentence,
-      reason: output.sentence,
-      toolCalls: scheduled.map((item) => item.call),
-    }
-    const successResult = responseResult(eventId, 'noop', responseOptions)
-    const persisted = await persistTerminalTurn(
-      ctx, scheduled, snapshot, decision, successResult,
-    )
-    if (persisted === 'no_lease') {
-      return settleNoLease(ctx, true, 'lease expired before scheduled dispatch', reply.meta.provider)
-    }
-    if (persisted === 'persistence_error') {
-      return settlePersistenceError(ctx, true, 'could not persist scheduled dispatches')
-    }
-    return respond(trace, eventId, 'noop', 'noop', responseOptions)
-  }
-
-  const selected = output.call
-  const actionId = String(selected.args?.['action_id'] ?? '')
-  const reason = output.sentence
-  const action = ranked.find((item) => item.id === actionId)
-  const call = createActDispatch(
-    actionId,
-    reason,
-    event.sim_context['is_idle'] === false,
-  )
-  const dispatches = [
-    ...scheduled,
-    { call, label: action?.label ?? '', decisionUid: trace.decisionUid },
-  ]
-  const responseOptions = {
-    usedLlm: true,
-    provider: reply.meta.provider,
-    reply: reason,
-    reason,
-    actionId,
-    actionLabel: action?.label ?? null,
-    toolCalls: dispatches.map((item) => item.call),
-  }
-  const successResult = responseResult(eventId, 'act', responseOptions)
-  const parked = await parkDispatches(ctx, dispatches, snapshot, true, turnDecision(ctx, {
-    source: 'act',
-    dispatchId: call.id,
-    actionHash: actionId,
-    actionLabel: action?.label ?? null,
-    description: reason,
-    usedLlm: true,
-  }), successResult)
-  if (parked === 'no_lease') {
-    return settleNoLease(ctx, true, 'lease expired before dispatch', reply.meta.provider)
-  }
-  if (parked === 'persistence_error') {
-    return settlePersistenceError(
-      ctx, true, 'could not persist dispatched turn',
-    )
-  }
-  await recordParkedDispatches(scheduled)
-  trace.toolCall('act', call.args, { dispatchId: call.id })
-  return respond(trace, eventId, 'act', 'act', responseOptions)
+    const stagedSoul = stagedSoulWork(scheduled)
+    if (stagedSoul !== undefined) snapshot = { ...snapshot, soul: stagedSoul.soul }
+    return await initialBodyDecision(ctx, snapshot, apiKey, scheduled)
   } finally {
     await releaseUnsettledSoulWork(ctx, scheduled)
   }
 }
 
-async function driveDecide(
+async function initialBodyDecision(
   ctx: DecideCtx,
-  options: {
-    cause: SurvivalFallbackCause
-    detail?: string
-    usedLlm: boolean
-    leaseHeld?: boolean
-    prompt?: PromptState
-    extras?: ScheduledDispatch[]
-  },
+  snapshot: PromptState,
+  apiKey: string | null,
+  extras: ScheduledDispatch[],
 ): Promise<DecideResult> {
-  const { event, scope, config, trace, deps } = ctx
-  const recordedOutcome = survivalFallbackOutcome(options.cause)
-  const causeDetail = survivalFallbackDetail(options.cause, options.detail)
-  const { ports } = deps
-  const eventId = event.event_id
-  if (!options.leaseHeld && !await ports.acquireLease(scope, eventId, config.leaseTtlSeconds)) {
-    return settleNoLease(ctx, options.usedLlm, 'lease unavailable before survival fallback')
+  const { event, sim, config, runIdentity, trace, deps } = ctx
+  const choice = await decideBodyTurn({
+    fence: ctx.fence,
+    context: event.sim_context,
+    actions: event.available_actions,
+    prompt: {
+      soul: snapshot.soul,
+      memories: snapshot.memories,
+      recentJournal: snapshot.recentJournal,
+    },
+    event: modelFacingEvent(event),
+    provider: sim.provider ?? 'openrouter',
+    model: sim.model,
+    apiKey,
+    baseUrl: config.baseUrl,
+    maxTokens: config.maxTokens,
+    runConfigDigest: runIdentity.configDigest,
+    budgetUsd: sim.budgetUsd,
+    unflushedCosts: ctx.unflushedCosts,
+    deadline: deps.deadline,
+    leaseTtlSeconds: config.leaseTtlSeconds,
+    policy: config,
+    preempt: event.sim_context.is_idle === false,
+    unavailableDetail:
+      'model unavailable: ' +
+      (!sim.model
+        ? 'no model'
+        : 'no credential ' + credentialKeyFor(sim.provider, config.credentialKey)),
+    trace,
+    ports: deps.ports,
+  })
+
+  if (choice.kind === 'no_lease') {
+    return settleNoLease(ctx, false, choice.error)
   }
 
-  const actions = event.available_actions_health.status === 'unavailable'
-    ? []
-    : event.available_actions
-  trace.menu({ offered: actions.length, blocked: countBlocked(actions, config.blockedTools) })
-  const top = bestAction(actions, event.sim_context, {
-    threshold: config.actThreshold,
-    comfort: config.comfortNeed,
-    critical: config.criticalNeed,
-    recentIds: await ports.recentActionIds(scope),
-    extraBlocked: config.blockedTools,
-  })
-  const loopGuard = top !== null
-    && await ports.consecutiveSameAction(scope, top.id) >= config.maxConsecutive
-  if (top === null || loopGuard) {
-    const wire = top === null ? 'noop' : 'loop_capped'
-    const outcome = top === null ? 'no_actions' : 'loop_guard'
-    const extras = options.extras ?? []
-    const decision = turnDecision(ctx, {
-      source: top === null ? 'fallback_no_actions' : 'loop_guard',
-      ...(top === null ? {} : { actionHash: top.id, actionLabel: top.label }),
-      usedLlm: options.usedLlm,
-    })
+  if (choice.kind === 'terminal') {
+    const actionFields = choice.actionId === undefined
+      ? {}
+      : { actionId: choice.actionId, actionLabel: choice.actionLabel ?? null }
     const responseOptions = {
-      usedLlm: options.usedLlm,
-      error: causeDetail,
-      ...(top === null ? {} : { actionId: top.id, actionLabel: top.label }),
+      usedLlm: choice.usedLlm,
+      provider: choice.provider,
+      reply: choice.reply,
+      reason: choice.reply || null,
+      ...actionFields,
+      ...(choice.error === undefined ? {} : { error: choice.error }),
       toolCalls: extras.map((item) => item.call),
     }
-    const successResult = responseResult(eventId, wire, responseOptions)
+    const success = responseResult(event.event_id, choice.wireDecision, responseOptions)
     const persisted = await persistTerminalTurn(
-      ctx, extras, options.prompt, decision, successResult,
+      ctx,
+      extras,
+      snapshot,
+      turnDecision(ctx, {
+        source: choice.source,
+        ...actionFields,
+        ...(choice.reply === '' ? {} : { description: choice.reply }),
+        usedLlm: choice.usedLlm,
+      }),
+      success,
     )
     if (persisted === 'no_lease') {
-      return settleNoLease(ctx, options.usedLlm, 'lease expired before scheduled dispatch')
+      return settleNoLease(
+        ctx,
+        choice.usedLlm,
+        'lease expired before scheduled dispatch',
+        choice.provider,
+      )
     }
     if (persisted === 'persistence_error') {
       return settlePersistenceError(
-        ctx, options.usedLlm, `${causeDetail}; could not persist scheduled dispatches`,
+        ctx,
+        choice.usedLlm,
+        'could not persist scheduled dispatches',
       )
     }
-    return respond(trace, eventId, wire, outcome, {
-      ...responseOptions,
-      toolCalls: persisted === 'parked' ? responseOptions.toolCalls : [],
-    })
-  }
-
-  const call = createActDispatch(
-    top.id,
-    '',
-    event.sim_context['is_idle'] === false,
-  )
-  const prompt = options.prompt ?? await promptState(
-    ctx,
-    event.game_time.abs_ticks,
-    ctx.sim.memoryWindowStartTicks,
-    ctx.sim.memoryCursorId,
-  )
-  const dispatches = [
-    ...(options.extras ?? []),
-    { call, label: top.label, decisionUid: trace.decisionUid },
-  ]
-  const responseOptions = {
-    usedLlm: options.usedLlm,
-    error: causeDetail,
-    actionId: top.id,
-    actionLabel: top.label,
-    toolCalls: dispatches.map((item) => item.call),
-  }
-  const successResult = responseResult(eventId, 'act', responseOptions)
-  const parked = await parkDispatches(ctx, dispatches, prompt, true, turnDecision(ctx, {
-      source: recordedOutcome,
-      dispatchId: call.id,
-      actionHash: top.id,
-      actionLabel: top.label,
-      usedLlm: options.usedLlm,
-    }), successResult)
-  if (parked === 'no_lease') {
-    return settleNoLease(ctx, options.usedLlm, 'lease expired before survival dispatch')
-  }
-  if (parked === 'persistence_error') {
-    return settlePersistenceError(
-      ctx, options.usedLlm, `${causeDetail}; could not persist dispatched turn`,
+    return respond(
+      trace,
+      event.event_id,
+      choice.wireDecision,
+      choice.outcome,
+      responseOptions,
     )
   }
-  await recordParkedDispatches(options.extras ?? [])
-  trace.toolCall('act', call.args, { dispatchId: call.id })
-  return respond(trace, eventId, 'act', recordedOutcome, responseOptions)
+
+  const actionFields = {
+    actionId: choice.call.args.action_id,
+    actionLabel: choice.label || null,
+  }
+  const dispatches: ScheduledDispatch[] = [
+    ...extras,
+    {
+      call: choice.call,
+      label: choice.label,
+      decisionUid: trace.decisionUid,
+    },
+  ]
+  const wireDecision = 'act'
+  const responseOptions = {
+    usedLlm: choice.usedLlm,
+    provider: choice.provider,
+    reply: choice.reply,
+    reason: choice.reply || null,
+    ...actionFields,
+    ...(choice.error === undefined ? {} : { error: choice.error }),
+    toolCalls: dispatches.map((item) => item.call),
+  }
+  const success = responseResult(event.event_id, wireDecision, responseOptions)
+  const parked = await parkDispatches(
+    ctx,
+    dispatches,
+    snapshot,
+    turnDecision(ctx, {
+      source: choice.source,
+      dispatchId: choice.call.id,
+      ...actionFields,
+      ...(choice.reply === '' ? {} : { description: choice.reply }),
+      usedLlm: choice.usedLlm,
+    }),
+    success,
+  )
+  if (parked === 'no_lease') {
+    return settleNoLease(ctx, choice.usedLlm, 'lease expired before dispatch', choice.provider)
+  }
+  if (parked === 'persistence_error') {
+    return settlePersistenceError(ctx, choice.usedLlm, 'could not persist dispatched turn')
+  }
+  await recordParkedDispatches(extras)
+  trace.toolCall(choice.call.name, choice.call.args, { dispatchId: choice.call.id })
+  return respond(trace, event.event_id, wireDecision, choice.source, responseOptions)
 }
 
 async function parkDispatches(
   ctx: DecideCtx,
   dispatches: ScheduledDispatch[],
   prompt: PromptState,
-  resumeAfterResult: boolean,
   primaryDecision?: DecisionRecord,
   response?: DecideResult,
 ): Promise<ParkResult> {
   if (dispatches.length === 0) return 'parked'
   const { event, sim, config, trace, deps, runIdentity, scope } = ctx
-  const soulWork = dispatches.find((dispatch) => dispatch.soulWork !== undefined)?.soulWork
-  if (!await deps.ports.renewLease(scope, event.event_id, config.leaseTtlSeconds)) {
+  const soulWork = stagedSoulWork(dispatches)
+  if (!(await deps.ports.renewLease(
+    ctx.fence,
+    config.leaseTtlSeconds,
+  ))) {
     return 'no_lease'
   }
   const pendingToolCalls = dispatches.map((item) => {
-    if (item.call.name === 'act') {
-      return { ...item.call, label: item.label, decisionUid: item.decisionUid }
-    }
-    if (item.soulWork === undefined) {
-      throw new Error('set_aspiration dispatch has no owning soul reflection')
+    if (!('soulWork' in item)) {
+      return {
+        ...item.call,
+        label: item.label,
+        decisionUid: item.decisionUid,
+      }
     }
     return {
       ...item.call,
@@ -1303,6 +1113,9 @@ async function parkDispatches(
   })
   const state: NewAgentState = {
     requestId: event.event_id,
+    controlEpoch: sim.controlEpoch,
+    captureSessionId: event.capture_session_id,
+    captureSequence: event.capture_sequence,
     userId: deps.tenant.userId,
     scope: { playerId: scope[0], simId: scope[1] },
     provider: sim.provider ?? 'openrouter',
@@ -1311,12 +1124,11 @@ async function parkDispatches(
     baseUrl: config.baseUrl,
     maxTokens: config.maxTokens,
     leaseTtlSeconds: config.leaseTtlSeconds,
-    activeRequestSpend: { ...ctx.activeRequestSpend },
+    dispatchedAtMs: Date.now(),
     pendingToolCalls,
-    resumeAfterResult,
+    unflushedCosts: { ...ctx.unflushedCosts },
     prompt,
     policy: {
-      actThreshold: config.actThreshold,
       comfortNeed: config.comfortNeed,
       criticalNeed: config.criticalNeed,
       maxConsecutive: config.maxConsecutive,
@@ -1332,13 +1144,14 @@ async function parkDispatches(
     hop: 0,
   }
   const decisions = [
-    ...dispatches.flatMap((dispatch) => dispatch.journal === undefined ? [] : [dispatch.journal]),
+    ...dispatches.flatMap((dispatch) => (dispatch.journal === undefined ? [] : [dispatch.journal])),
     ...(primaryDecision === undefined ? [] : [primaryDecision]),
   ]
   const settlement = response === undefined ? undefined : ingressSettlement(deps, response)
   let parked = await deps.ports.parkTurn(state, decisions, settlement, soulWork)
-  // A transaction rollback is safe to retry with the exact staged state. This keeps the generated
-  // dispatch UUID and soul output stable instead of paying for a second reflection generation.
+  // A failed acknowledgment can mean rollback or an ambiguous commit. The exact staged state lets
+  // the transaction prove either its pending claim or its already-committed postcondition without
+  // minting another dispatch UUID or paying for another reflection generation.
   if (!parked) parked = await deps.ports.parkTurn(state, decisions, settlement, soulWork)
   if (parked && soulWork !== undefined) soulWork.settled = true
   return parked ? 'parked' : 'persistence_error'
@@ -1352,20 +1165,23 @@ async function persistTerminalTurn(
   response: DecideResult,
 ): Promise<ParkResult | 'settled'> {
   if (dispatches.length > 0) {
-    const snapshot = prompt ?? await promptState(
+    const snapshot =
+      prompt ??
+      (await promptState(
       ctx,
-      ctx.event.game_time.abs_ticks,
+      ctx.event.sim_context.world.abs_ticks,
       ctx.sim.memoryWindowStartTicks,
       ctx.sim.memoryCursorId,
-    )
-    const parked = await parkDispatches(ctx, dispatches, snapshot, false, decision, response)
+      ))
+    const parked = await parkDispatches(ctx, dispatches, snapshot, decision, response)
     if (parked === 'parked') await recordParkedDispatches(dispatches)
     return parked
   }
-  await ctx.deps.ports.noteDecision(
-    ctx.scope, decision, ingressSettlement(ctx.deps, response),
+  await ctx.deps.ports.noteDecision(ctx.fence, decision, ingressSettlement(ctx.deps, response))
+  await releaseLeaseBestEffort(
+    ctx.deps.ports,
+    ctx.fence,
   )
-  await releaseLeaseBestEffort(ctx.deps.ports, ctx.scope, ctx.event.event_id)
   return 'settled'
 }
 
@@ -1373,7 +1189,7 @@ async function releaseUnsettledSoulWork(
   ctx: DecideCtx,
   dispatches: readonly ScheduledDispatch[],
 ): Promise<void> {
-  const work = dispatches.find((dispatch) => dispatch.soulWork !== undefined)?.soulWork
+  const work = stagedSoulWork(dispatches)
   if (work === undefined || work.settled) return
   work.settled = true
   try {
@@ -1381,6 +1197,14 @@ async function releaseUnsettledSoulWork(
   } catch (error) {
     console.error('[decide] failed to release scheduled work', error)
   }
+}
+
+function stagedSoulWork(
+  dispatches: readonly ScheduledDispatch[],
+): StagedSoulWork | undefined {
+  return dispatches.find(
+    (dispatch): dispatch is AspirationScheduledDispatch => 'soulWork' in dispatch,
+  )?.soulWork
 }
 
 async function recordParkedDispatches(dispatches: readonly ScheduledDispatch[]): Promise<void> {
@@ -1396,16 +1220,18 @@ async function promptState(
   const { event, scope, sim, deps } = ctx
   const recent = await deps.ports.recentLife(
     { playerId: scope[0], simId: scope[1] },
-    { upToAbsTicks: nowTicks, sinceAbsTicks: since, afterDecisionId: sinceDecisionId },
+    {
+      upToAbsTicks: nowTicks,
+      sinceAbsTicks: since,
+      afterDecisionId: sinceDecisionId,
+    },
   )
   const ordinal = memoryStageOrdinal(event.sim_context['age'])
   return {
     soul: sim.soul ?? '',
-    memories: formatMemories(currentStageView(
-      await deps.ports.loadMemories(scope),
-      ordinal,
-      nowTicks,
-    )),
+    memories: formatMemories(
+      currentStageView(await deps.ports.loadMemories(scope), ordinal, nowTicks),
+    ),
     recentJournal: formatRecentLife(recent),
     sinceAbsTicks: since,
     sinceDecisionId,
@@ -1422,91 +1248,139 @@ async function runSchedules(
   const { sim, scope, deps, event } = ctx
   const ageOrdinal = memoryStageOrdinal(event.sim_context['age'])
   const memoryIntervalTicks = Math.max(1, sim.memoryFlushIntervalDays) * DAY_TICKS
-  const reserved = await deps.ports.reserveScheduledWork(scope, nowTicks, {
+  const reserved = await deps.ports.reserveScheduledWork(ctx.fence, nowTicks, {
     memoryIntervalTicks,
     soulIntervalTicks: Math.max(1, sim.soulReflectionIntervalDays) * DAY_TICKS,
     observedStage: ageOrdinal,
-    claimOwner: event.event_id,
     claimTtlSeconds: Math.max(1, ctx.config.leaseTtlSeconds + 30),
     aspirationStage: TEEN_ORDINAL,
   })
-
-  let stage = reserved.stage
-  let hadFinalStagePeriod = stage?.phase === 'final_period' || stage?.phase === 'await_memory'
-  const memoriesBefore = await deps.ports.loadMemories(scope)
-  const visibleMemories = memoriesBefore.filter(
-    (row) => row.absTicks <= nowTicks,
-  )
-  const memoryReservation = reserved.memory
-    ?? (stage?.phase === 'final_period' ? stage : null)
-  const memoryStage = stage?.fromStage ?? ageOrdinal ?? -1
-  const memoryCtx = { ...ctx, activeRequestSpend: { ...ctx.activeRequestSpend } }
-  const soulCtx = { ...ctx, activeRequestSpend: { ...ctx.activeRequestSpend } }
-  const memoryTask = memoryReservation === null
-    ? Promise.resolve({ committed: false, stage: null })
-    : runMemoryFlush(memoryCtx, apiKey, memoryReservation, memoryStage).catch(async (error) => {
-      await deps.ports.releaseScheduledWork(memoryReservation)
-      throw error
-    })
-  const soulTask = reserved.soul !== null
-    ? runSoulReflection(soulCtx, apiKey, visibleMemories, reserved.soul).catch(async (error) => {
-      await deps.ports.releaseScheduledWork(reserved.soul as ScheduleReservation)
-      throw error
-    })
-    : Promise.resolve([])
+  let memoriesBefore: MemoryRow[]
+  try {
+    memoriesBefore = await deps.ports.loadMemories(scope)
+  } catch (error) {
+    ctx.trace.noteError(`schedule memory load failed: ${brief(error)}`)
+    await releaseScheduleBestEffort(ctx, reserved.memory, reserved.stage, reserved.soul)
+    return []
+  }
+  const memoryTask = runMemoryAndStageSchedule(ctx, apiKey, nowTicks, reserved, ageOrdinal)
+  const soulTask = reserved.soul === null
+    ? Promise.resolve([])
+    : runSoulReflection(
+        ctx,
+        apiKey,
+        memoriesBefore.filter((row) => row.absTicks <= nowTicks),
+        reserved.soul as ScheduleReservation,
+      )
   const [memoryResult, soulResult] = await Promise.allSettled([memoryTask, soulTask])
-  Object.assign(ctx.activeRequestSpend, memoryCtx.activeRequestSpend, soulCtx.activeRequestSpend)
-  const dispatches = soulResult.status === 'fulfilled' ? soulResult.value : []
+  const revoked = [memoryResult, soulResult].find(
+    (result): result is PromiseRejectedResult =>
+      result.status === 'rejected' && result.reason instanceof ExecutionRevokedError,
+  )
+  if (revoked !== undefined) {
+    await releaseScheduleBestEffort(ctx, reserved.memory, reserved.stage, reserved.soul)
+    throw revoked.reason
+  }
+  if (memoryResult.status === 'rejected') {
+    ctx.trace.noteError(`memory/stage schedule failed: ${brief(memoryResult.reason)}`)
+  }
+  if (soulResult.status === 'rejected') {
+    ctx.trace.noteError(`soul schedule failed: ${brief(soulResult.reason)}`)
+    await releaseScheduleBestEffort(ctx, reserved.soul)
+  }
+  return soulResult.status === 'fulfilled' ? soulResult.value : []
+}
 
-  if (stage !== null) {
+async function runMemoryAndStageSchedule(
+  ctx: DecideCtx,
+  apiKey: string,
+  nowTicks: number,
+  reserved: ReservedSchedules,
+  ageOrdinal: number | null,
+): Promise<void> {
+  let stage = reserved.stage
+  let outstandingStage = stage
+  let outstandingMemory = reserved.memory ?? (stage?.phase === 'final_period' ? stage : null)
+  let hadFinalStagePeriod = stage?.phase === 'final_period' || stage?.phase === 'await_memory'
+  try {
+    const memoryStage = stage?.fromStage ?? ageOrdinal ?? -1
+    const memoryResult = outstandingMemory === null
+      ? { committed: false, stage: null }
+      : await runMemoryFlush(ctx, apiKey, outstandingMemory, memoryStage)
+    outstandingMemory = null
+
+    if (stage === null) return
     if (stage.phase === 'await_memory') {
-      if (memoryResult.status !== 'fulfilled' || !memoryResult.value.committed) {
-        await deps.ports.releaseScheduledWork(stage)
-        return dispatches
+      if (!memoryResult.committed) {
+        await ctx.deps.ports.releaseScheduledWork(stage)
+        outstandingStage = null
+        return
       }
       const waitingStage = stage
-      try {
-        stage = await deps.ports.advanceStageAfterMemory(scope, waitingStage)
-      } catch (error) {
-        await deps.ports.releaseScheduledWork(waitingStage)
-        throw error
-      }
+      stage = await ctx.deps.ports.advanceStageAfterMemory(waitingStage)
       if (stage === null) {
-        await deps.ports.releaseScheduledWork(waitingStage)
-        return dispatches
+        await ctx.deps.ports.releaseScheduledWork(waitingStage)
+        outstandingStage = null
+        return
       }
+      outstandingStage = stage
       hadFinalStagePeriod = true
     } else if (stage.phase === 'final_period') {
-      if (memoryResult.status !== 'fulfilled' || !memoryResult.value.committed) return dispatches
-      stage = memoryResult.value.stage
-      if (stage === null) return dispatches
+      if (!memoryResult.committed) {
+        outstandingStage = null
+        return
+      }
+      stage = memoryResult.stage
+      outstandingStage = stage
+      if (stage === null) return
       hadFinalStagePeriod = true
     }
 
     // A previously failed regular flush may end before the observed age-up. Persist the remainder
     // as this same stage job's final-period phase before attempting its summary.
     if (stage.phase === 'final_period') {
-      const finalStage = stage
-      const remainder = await runMemoryFlush(ctx, apiKey, finalStage, finalStage.fromStage ?? -1)
-        .catch(async (error) => {
-          await deps.ports.releaseScheduledWork(finalStage)
-          throw error
-        })
-      if (!remainder.committed || remainder.stage === null) return dispatches
+      const remainder = await runMemoryFlush(
+        ctx,
+        apiKey,
+        stage,
+        stage.fromStage ?? -1,
+      )
+      if (!remainder.committed || remainder.stage === null) {
+        outstandingStage = null
+        return
+      }
       stage = remainder.stage
+      outstandingStage = stage
       hadFinalStagePeriod = true
     }
 
-    const memoriesAfter = (await deps.ports.loadMemories(scope))
-      .filter((row) => row.absTicks <= nowTicks)
-    const summaryStage = stage
-    await runStageSummary(ctx, apiKey, summaryStage, memoriesAfter, hadFinalStagePeriod)
-      .catch(async (error) => {
-        await deps.ports.releaseScheduledWork(summaryStage)
-        throw error
-      })
+    const memoriesAfter = (await ctx.deps.ports.loadMemories(ctx.scope)).filter(
+      (row) => row.absTicks <= nowTicks,
+    )
+    await runStageSummary(ctx, apiKey, stage, memoriesAfter, hadFinalStagePeriod)
+    outstandingStage = null
+  } catch (error) {
+    await releaseScheduleBestEffort(ctx, outstandingMemory, outstandingStage)
+    throw error
   }
-  return dispatches
+}
+
+async function releaseScheduleBestEffort(
+  ctx: DecideCtx,
+  ...reservations: readonly (ScheduleReservation | null)[]
+): Promise<void> {
+  const released = new Set<string>()
+  for (const reservation of reservations) {
+    if (reservation === null) continue
+    const key = `${reservation.workId}:${reservation.claimToken}`
+    if (released.has(key)) continue
+    released.add(key)
+    try {
+      await ctx.deps.ports.releaseScheduledWork(reservation)
+    } catch (error) {
+      console.error('[decide] failed to release scheduled work', error)
+    }
+  }
 }
 
 async function runMemoryFlush(
@@ -1516,10 +1390,12 @@ async function runMemoryFlush(
   stageOrdinal: number,
 ): Promise<{ committed: boolean; stage: ScheduleReservation | null }> {
   const stage = memoryStageLabel(stageOrdinal) ?? 'adult'
-  const start = reservation.kind === 'stage_transition'
+  const start =
+    reservation.kind === 'stage_transition'
     ? reservation.finalPeriodStartTicks
     : reservation.windowStartTicks
-  const end = reservation.kind === 'stage_transition'
+  const end =
+    reservation.kind === 'stage_transition'
     ? reservation.finalPeriodEndTicks
     : reservation.windowEndTicks
   if (start === null || end === null) {
@@ -1531,10 +1407,12 @@ async function runMemoryFlush(
     {
       upToAbsTicks: end,
       sinceAbsTicks: start,
-      afterDecisionId: reservation.kind === 'stage_transition'
+      afterDecisionId:
+        reservation.kind === 'stage_transition'
         ? reservation.finalPeriodStartDecisionId
         : reservation.inputStartDecisionId,
-      throughDecisionId: reservation.kind === 'stage_transition'
+      throughDecisionId:
+        reservation.kind === 'stage_transition'
         ? reservation.finalPeriodEndDecisionId
         : reservation.inputEndDecisionId,
     },
@@ -1548,9 +1426,7 @@ async function runMemoryFlush(
     },
     days: windowDays,
   })
-  const generated = await scheduledGenerate(
-    ctx, apiKey, reservation, 'reflect_memory', generation,
-  )
+  const generated = await scheduledGenerate(ctx, apiKey, reservation, 'reflect_memory', generation)
   if (generated === null) {
     await ctx.deps.ports.releaseScheduledWork(reservation)
     return { committed: false, stage: null }
@@ -1562,15 +1438,17 @@ async function runMemoryFlush(
   }
   try {
     if (reservation.kind === 'stage_transition') {
-      const advanced = await ctx.deps.ports.commitStageFinalPeriod(
-        ctx.scope, reservation, { stage, body: memory },
-      )
+      const advanced = await ctx.deps.ports.commitStageFinalPeriod(reservation, {
+        stage,
+        body: memory,
+      })
       if (advanced === null) await ctx.deps.ports.releaseScheduledWork(reservation)
       return { committed: advanced !== null, stage: advanced }
     }
-    const committed = await ctx.deps.ports.commitMemoryWork(
-      ctx.scope, reservation, { stage, body: memory },
-    )
+    const committed = await ctx.deps.ports.commitMemoryWork(reservation, {
+      stage,
+      body: memory,
+    })
     if (!committed) await ctx.deps.ports.releaseScheduledWork(reservation)
     return { committed, stage: null }
   } catch (error) {
@@ -1586,15 +1464,17 @@ async function runSoulReflection(
   reservation: ScheduleReservation,
 ): Promise<ScheduledDispatch[]> {
   const ageOrdinal = memoryStageOrdinal(ctx.event.sim_context['age'])
-  const active = activeAspiration(ctx.event.sim_context)
-  const options = ambitionsFromContext(ctx.event.sim_context)
-    .filter((option) => option.label !== active)
-  const mayChoose = ageOrdinal === TEEN_ORDINAL
-    && reservation.dependsOnWorkId !== null && options.length > 0
-  const rememberedLife = formatMemories(periodMemories(memoriesBefore).filter(
-    (row) => row.absTicks < reservation.windowEndTicks,
-  ))
-  const currentWindow = formatRecentLife(await ctx.deps.ports.recentLife(
+  const active = ctx.event.sim_context.aspiration?.name ?? null
+  const options = ctx.event.sim_context.aspiration_options.filter(
+    (option) => option.label !== active,
+  )
+  const mayChoose =
+    ageOrdinal === TEEN_ORDINAL && reservation.dependsOnWorkId !== null && options.length > 0
+  const rememberedLife = formatMemories(
+    periodMemories(memoriesBefore).filter((row) => row.absTicks < reservation.windowEndTicks),
+  )
+  const currentWindow = formatRecentLife(
+    await ctx.deps.ports.recentLife(
     { playerId: ctx.scope[0], simId: ctx.scope[1] },
     {
       upToAbsTicks: reservation.windowEndTicks,
@@ -1602,7 +1482,8 @@ async function runSoulReflection(
       afterDecisionId: reservation.inputStartDecisionId,
       throughDecisionId: reservation.inputEndDecisionId,
     },
-  ))
+    ),
+  )
   const generation = buildGeneration({
     kind: 'soul_reflection',
     prompt: {
@@ -1636,7 +1517,7 @@ async function runSoulReflection(
     : null
   if (call === null) {
     try {
-      if (!await ctx.deps.ports.commitSoulWork(ctx.scope, reservation, soul)) {
+      if (!(await ctx.deps.ports.commitSoulWork(reservation, soul))) {
         await ctx.deps.ports.releaseScheduledWork(reservation)
       }
     } catch (error) {
@@ -1646,17 +1527,17 @@ async function runSoulReflection(
     return []
   }
   const soulWork: StagedSoulWork = {
-    scope: ctx.scope,
     reservation,
     soul,
     settled: false,
   }
   const option = options.find((item) => item.aspiration === call.args['aspiration'])
   const label = option?.label ?? String(call.args['aspiration'] ?? '')
-  const actionLabel = `Choose aspiration: ${label}`
-  return [{
+  const dispatchLabel = `Choose aspiration: ${label}`
+  return [
+    {
     call,
-    label: actionLabel,
+    label: dispatchLabel,
     decisionUid: generated.trace.decisionUid,
     journal: {
       eventId: ctx.event.event_id,
@@ -1664,16 +1545,17 @@ async function runSoulReflection(
       source: 'reflection_aspiration',
       idempotencyKey: `schedule:${reservation.workId}:${reservation.phase}:${call.id}`,
       trigger: 'reflect',
-      actionHash: String(call.args['aspiration'] ?? ''),
-      actionLabel,
       usedLlm: true,
       ...decisionClock(ctx.event),
     },
     soulWork,
     async afterPark() {
-      generated.trace.toolCall('set_aspiration', call.args, { dispatchId: call.id })
+        generated.trace.toolCall('set_aspiration', call.args, {
+          dispatchId: call.id,
+        })
+      },
     },
-  }]
+  ]
 }
 
 async function runStageSummary(
@@ -1695,7 +1577,7 @@ async function runStageSummary(
   const stage = memoryStageLabel(from)
   if (to !== from + 1 || started === null || days <= 1 || stage === null) {
     try {
-      if (await ctx.deps.ports.commitStageWork(ctx.scope, reservation, null)) return
+      if (await ctx.deps.ports.commitStageWork(reservation, null)) return
     } catch (error) {
       await ctx.deps.ports.releaseScheduledWork(reservation)
       throw error
@@ -1704,13 +1586,16 @@ async function runStageSummary(
     return
   }
   const priorOrdinal = MEMORY_STAGES.indexOf(stage)
-  const priorStages = formatMemories(stageMemories(memoriesBefore).filter(
+  const priorStages = formatMemories(
+    stageMemories(memoriesBefore).filter(
     (row) => MEMORY_STAGES.indexOf(row.stage as (typeof MEMORY_STAGES)[number]) < priorOrdinal,
-  ))
+    ),
+  )
   const periodNotes = formatMemories(periodMemoriesForStage(memoriesBefore, stage))
   const exactWindow = hasFinalPeriod
     ? ''
-    : formatRecentLife(await ctx.deps.ports.recentLife(
+    : formatRecentLife(
+        await ctx.deps.ports.recentLife(
       { playerId: ctx.scope[0], simId: ctx.scope[1] },
       {
         upToAbsTicks: transitionTicks,
@@ -1718,10 +1603,9 @@ async function runStageSummary(
         afterDecisionId: reservation.inputStartDecisionId,
         throughDecisionId: reservation.inputEndDecisionId,
       },
-    ))
-  const stageMaterial = [periodNotes, exactWindow]
-    .filter(Boolean)
-    .join('\n')
+        ),
+      )
+  const stageMaterial = [periodNotes, exactWindow].filter(Boolean).join('\n')
   const generation = buildGeneration({
     kind: 'stage_summary',
     prompt: { simContext: ctx.event.sim_context },
@@ -1729,13 +1613,7 @@ async function runStageSummary(
     priorStages,
     stagePeriods: stageMaterial,
   })
-  const generated = await scheduledGenerate(
-    ctx,
-    apiKey,
-    reservation,
-    'reflect_stage',
-    generation,
-  )
+  const generated = await scheduledGenerate(ctx, apiKey, reservation, 'reflect_stage', generation)
   if (generated === null) {
     await ctx.deps.ports.releaseScheduledWork(reservation)
     return
@@ -1746,7 +1624,12 @@ async function runStageSummary(
     return
   }
   try {
-    if (!await ctx.deps.ports.commitStageWork(ctx.scope, reservation, { stage, body: summary })) {
+    if (
+      !(await ctx.deps.ports.commitStageWork(reservation, {
+        stage,
+        body: summary,
+      }))
+    ) {
       await ctx.deps.ports.releaseScheduledWork(reservation)
     }
   } catch (error) {
@@ -1763,7 +1646,7 @@ async function scheduledGenerate(
   generation: GenerationSpec,
   tools?: unknown,
 ): Promise<{ reply: GenerateResult; trace: DecisionTrace } | null> {
-  const { event, sim, config, deps, runIdentity, scope } = ctx
+  const { event, sim, config, deps, runIdentity } = ctx
   const requestId = `schedule:${reservation.workId}:${reservation.phase}`
   const body = {
     ...event,
@@ -1771,18 +1654,22 @@ async function scheduledGenerate(
     type: trigger,
     urgent: false,
     payload: {},
-    available_actions: [],
+    available_actions: {
+      dynamic: { entries: [], health: { status: 'ready' as const, reasons: [] } },
+      life: { entries: [], health: { status: 'ready' as const, reasons: [] } },
+    },
   }
-  const trace = new DecisionTrace(deps.recorder, body, { sessionId: ctx.trace.sessionId })
+  const trace = new DecisionTrace(deps.recorder, body, {
+    sessionId: ctx.trace.sessionId,
+  })
   trace.setRunIdentity(runIdentity)
   trace.begin()
   const admission = await admitGeneration({
-    scope,
-    requestId: event.event_id,
+    fence: ctx.fence,
     budgetUsd: sim.budgetUsd,
-    activeRequestSpend: ctx.activeRequestSpend,
     deadline: deps.deadline,
     leaseTtlSeconds: config.leaseTtlSeconds,
+    unflushedCosts: ctx.unflushedCosts,
     lifetimeSpend: deps.ports.lifetimeSpend,
     renewLease: deps.ports.renewLease,
   })
@@ -1791,44 +1678,44 @@ async function scheduledGenerate(
     return null
   }
   if (admission.kind === 'deadline') {
-    trace.decision('reflect', { usedLlm: false, error: 'request deadline exhausted before reflection' })
+    trace.decision('reflect', {
+      usedLlm: false,
+      error: 'request deadline exhausted before reflection',
+    })
     return null
   }
   if (admission.kind === 'no_lease') {
-    trace.decision('no_lease', { usedLlm: false, error: 'lease expired before reflection' })
+    trace.decision('no_lease', {
+      usedLlm: false,
+      error: 'lease expired before reflection',
+    })
     return null
   }
   try {
-    const reply = await deps.ports.generate(
-      {
+    const reply = await deps.ports.generate({
+      fence: ctx.fence,
+      maxLlmCallsPerHour: config.maxLlmCallsPerHour,
+      provider: {
         provider: sim.provider ?? 'openrouter',
         model: sim.model as string,
         apiKey,
-        ...(config.baseUrl ? { baseUrl: config.baseUrl } : {}),
+        ...(config.baseUrl === null ? {} : { baseUrl: config.baseUrl }),
       },
-      {
-        system: generation.system,
-        messages: generation.messages,
-        maxTokens: config.maxTokens,
-        timeoutMs: admission.timeoutMs,
-        runConfigDigest: runIdentity.configDigest,
-        beginAttempt: (attempt) =>
-          deps.ports.tryBeginLlmAttempt(scope, config.maxLlmCallsPerHour, attempt),
-        finishAttempt: (attemptId, outcome, error) =>
-          deps.ports.finishLlmAttempt(scope, attemptId, outcome, error),
-        ...(tools === undefined ? {} : { tools }),
-      },
-    )
-    if (reply.meta.costUsd !== null) ctx.activeRequestSpend[trace.decisionUid] = reply.meta.costUsd
-    trace.llmCall({ ...reply.meta }, {
-      promptLayers: generation.layers,
+      system: generation.system,
       messages: generation.messages,
-      rawResponse: reply.rawResponse,
-      responseText: safeJson({ text: reply.text, tool_calls: reply.toolCalls }),
+      maxTokens: config.maxTokens,
+      timeoutMs: admission.timeoutMs,
+      runConfigDigest: runIdentity.configDigest,
+      ...(tools === undefined ? {} : { tools }),
     })
-    trace.decision('reflect', { usedLlm: true, reason: reply.text?.trim() || null })
+    recordOperationalGeneration(trace, generation, reply, ctx.unflushedCosts)
+    trace.decision('reflect', {
+      usedLlm: true,
+      reason: reply.text?.trim() || null,
+    })
     return { reply, trace }
   } catch (error) {
+    if (error instanceof ExecutionRevokedError) throw error
     if (error instanceof LlmCapacityExhaustedError) {
       trace.decision('budget', {
         usedLlm: error.attemptsStarted > 0,
@@ -1841,67 +1728,14 @@ async function scheduledGenerate(
   }
 }
 
-interface Ambition {
-  aspiration: string
-  label: string
-  category: string | null
-}
-
-function ambitionsFromContext(simContext: unknown): Ambition[] {
-  const raw = recordValue(simContext)?.['aspiration_options']
-  if (!Array.isArray(raw)) return []
-  return raw.flatMap((value) => {
-    const item = recordValue(value)
-    const aspiration = stringValue(item?.['aspiration'])
-    const label = stringValue(item?.['label'])
-    return aspiration === null || label === null
-      ? []
-      : [{ aspiration, label, category: stringValue(item?.['category']) }]
-  })
-}
-
-function activeAspiration(simContext: unknown): string | null {
-  return stringValue(recordValue(recordValue(simContext)?.['aspiration'])?.['name'])
-}
-
-function buildSetAspirationTool(options: readonly Ambition[]) {
-  return {
-    name: 'set_aspiration',
-    description: 'Commit to one aspiration from the available choices, or call nothing.',
-    parameters: {
-      type: 'object',
-      properties: {
-        aspiration: {
-          type: 'string',
-          enum: options.map((option) => option.aspiration),
-          description: options.map((option) => `${option.aspiration} = ${option.label}`).join('; '),
-        },
-      },
-      required: ['aspiration'],
-    },
-  } as const
-}
-
-function safeSetAspiration(
-  toolCalls: readonly { id?: string; name?: string; args?: Record<string, unknown> }[],
-  valid: ReadonlySet<string>,
-): SetAspirationDispatch | null {
-  const selected = toolCalls.find((call) =>
-    call.name === 'set_aspiration'
-    && valid.has(String(call.args?.['aspiration'] ?? '')),
-  )
-  return selected === undefined
-    ? null
-    : createSetAspirationDispatch(String(selected.args?.['aspiration'] ?? ''))
-}
-
 function decisionClock(
-  event: GameEvent,
+  event: OperationalGameEvent,
 ): Pick<DecisionRecord, 'absTicks' | 'simDay' | 'simHour' | 'causedBy'> {
+  const clock = simClockFromContext(event.sim_context)
   return {
-    absTicks: event.game_time.abs_ticks,
-    simDay: event.game_time.sim_day,
-    simHour: event.game_time.sim_hour,
+    absTicks: clock.absTicks,
+    simDay: clock.simDay,
+    simHour: clock.simHour,
     causedBy: stringValue(event.payload['caused_by']) || null,
   }
 }
@@ -1923,22 +1757,34 @@ async function settleNoLease(
   error: string,
   provider = 'drive',
 ): Promise<DecideResult> {
+  if (ctx.event.urgent || ctx.event.type === 'queue_idle') {
+    return errorEnvelope(
+      200,
+      'DECISION_BUSY',
+      error,
+      'retry the same immutable event',
+      true,
+    )
+  }
   const responseOptions = { usedLlm, provider, error }
   const result = responseResult(ctx.event.event_id, 'busy', responseOptions)
-  await ctx.deps.ports.noteDecision(ctx.scope, turnDecision(ctx, {
+  await ctx.deps.ports.noteDecision(
+    ctx.fence,
+    turnDecision(ctx, {
     source: 'no_lease',
     usedLlm,
-  }), ingressSettlement(ctx.deps, result))
+    }),
+    ingressSettlement(ctx.deps, result),
+  )
   return respond(ctx.trace, ctx.event.event_id, 'busy', 'no_lease', responseOptions)
 }
 
 async function releaseLeaseBestEffort(
   ports: DecidePorts,
-  scope: Scope,
-  requestId: string,
+  fence: ExecutionFence,
 ): Promise<void> {
   try {
-    await ports.releaseLease(scope, requestId)
+    await ports.releaseLease(fence)
   } catch (error) {
     console.error('[decide] failed to release lease', error)
   }
@@ -1949,22 +1795,12 @@ async function settlePersistenceError(
   usedLlm: boolean,
   error: string,
 ): Promise<DecideResult> {
-  await releaseLeaseBestEffort(ctx.deps.ports, ctx.scope, ctx.event.event_id)
+  await releaseLeaseBestEffort(
+    ctx.deps.ports,
+    ctx.fence,
+  )
   ctx.trace.decision('error', { usedLlm, error })
   return errorEnvelope(200, 'INGRESS_FINALIZATION_FAILED', error, undefined, true)
-}
-
-interface IngressSignals {
-  urgent: boolean
-  menuTruncated: boolean
-}
-
-/** Project the one current ingress contract into prompt/pacing signals. */
-function normalizeIngress(event: GameEvent): IngressSignals {
-  return {
-    urgent: event.urgent,
-    menuTruncated: event.available_actions_health.status !== 'ready',
-  }
 }
 
 export function runIdentityFor(sim: SimConfig, config: DecideConfig): RunIdentity {
@@ -1972,16 +1808,13 @@ export function runIdentityFor(sim: SimConfig, config: DecideConfig): RunIdentit
     provider: sim.provider,
     model: sim.model as string,
     codeVersion:
-      process.env['SIMS4AI_CODE_VERSION']
-      ?? process.env['VERCEL_GIT_COMMIT_SHA']
-      ?? null,
+      process.env['SIMS4AI_CODE_VERSION'] ?? process.env['VERCEL_GIT_COMMIT_SHA'] ?? null,
     params: {
       budgetUsd: sim.budgetUsd,
       maxLlmCallsPerHour: config.maxLlmCallsPerHour,
       minResponseIntervalS: sim.minResponseIntervalS,
       memoryFlushIntervalDays: sim.memoryFlushIntervalDays,
       soulReflectionIntervalDays: sim.soulReflectionIntervalDays,
-      actThreshold: config.actThreshold,
       comfortNeed: config.comfortNeed,
       criticalNeed: config.criticalNeed,
       maxConsecutive: config.maxConsecutive,
@@ -1989,9 +1822,8 @@ export function runIdentityFor(sim: SimConfig, config: DecideConfig): RunIdentit
       dedupeTtlSeconds: config.dedupeTtlSeconds,
       maxTokens: config.maxTokens,
       blockedTools: [...config.blockedTools],
-      baseUrlDigest: config.baseUrl === null
-        ? null
-        : createHash('sha256').update(config.baseUrl).digest('hex'),
+      baseUrlDigest:
+        config.baseUrl === null ? null : createHash('sha256').update(config.baseUrl).digest('hex'),
     },
   }
   return { ...identity, configDigest: configDigest(identity) }
@@ -2002,16 +1834,7 @@ const brief = (error: unknown): string =>
 
 const recordValue = (value: unknown): Record<string, unknown> | null =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
+    ? (value as Record<string, unknown>)
     : null
 
-const stringValue = (value: unknown): string | null => typeof value === 'string' ? value : null
-
-function safeJson(value: unknown): string | null {
-  try {
-    return JSON.stringify(value, (_key, item: unknown) =>
-      typeof item === 'number' && !Number.isFinite(item) ? null : item) ?? null
-  } catch {
-    return null
-  }
-}
+const stringValue = (value: unknown): string | null => (typeof value === 'string' ? value : null)

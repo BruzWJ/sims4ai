@@ -23,10 +23,10 @@ import type { Db } from '../../../packages/db/index'
 import { scopeKey } from '../../../packages/db/index'
 
 export interface LifeEntry {
-  /** The agent's own first-person line; `null` for an autopilot act (renders as the bare `action`). */
+  /** The agent's own first-person line; `null` for an autopilot act. */
   reason: string | null
-  /** Humanised affordance label. `null` for a pure thought. */
-  action: string | null
+  /** Humanised action label. `null` for a pure thought. */
+  actionLabel: string | null
   /** What the game reported back: `acted`, `failed`, `gone`… `null` while still in flight. */
   status: string | null
   /** The action this turn was a consequence of, if any (the causal chain). */
@@ -83,7 +83,7 @@ export async function loadRecentLife(
   }[])
     .map((r) => ({
       reason: r.description,
-      action: r.action_label,
+      actionLabel: r.action_label,
       status: r.status,
       causedBy: r.caused_by,
       simDay: r.sim_day,
@@ -105,17 +105,16 @@ export function formatRecentLife(entries: readonly LifeEntry[]): string {
       const when =
         e.simDay === null ? '' : `day ${e.simDay}${e.simHour === null ? '' : ` ${e.simHour}:00`} — `
       const desc = e.reason === null ? '' : e.reason.trim()
-      const isAct = e.action !== null && e.action !== ''
+      const hasActionLabel = e.actionLabel !== null && e.actionLabel !== ''
 
       // A current decision is either still awaiting its result (`null`) or has one exact executor
       // status. Only a real adverse outcome earns a marker.
       const settled = e.status === null || e.status === 'acted'
-      const outcome = isAct && !settled ? ` [${e.status}]` : ''
-
+      const outcome = settled ? '' : ` [${e.status}]`
       // Deliberated act OR a thought: the model's own sentence is the whole line.
       if (desc !== '') return `${when}${desc}${outcome}`
       // Autopilot act: the bare label, no invented reason.
-      if (isAct) return `${when}${e.action}${outcome}`
+      if (hasActionLabel) return `${when}${e.actionLabel}${outcome}`
       // A malformed/non-narrative operational row is not part of remembered life.
       return null
     })

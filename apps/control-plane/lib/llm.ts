@@ -22,6 +22,11 @@ import { APICallError, generateText, jsonSchema } from 'ai'
 import type { JSONSchema7, ToolSet } from 'ai'
 import { createHash } from 'node:crypto'
 
+import type {
+  ProviderAttemptIdentity,
+  ProviderAttemptSettlement,
+} from '../../../packages/db/index'
+
 export interface TokenUsage {
   promptTokens: number
   completionTokens: number
@@ -75,22 +80,8 @@ export interface GenerateOptions {
   /** Exact physical-attempt gate, invoked immediately before every provider request. */
   beginAttempt: (attempt: ProviderAttemptIdentity) => Promise<string | null>
   /** Persist the physical provider outcome before interpreting the returned generation. */
-  finishAttempt: (
-    attemptId: string,
-    outcome: ProviderAttemptOutcome,
-    error: string | null,
-  ) => Promise<void>
+  finishAttempt: (attemptId: string, settlement: ProviderAttemptSettlement) => Promise<void>
 }
-
-export interface ProviderAttemptIdentity {
-  provider: string
-  model: string
-  providerConfigDigest: string
-  runConfigDigest: string
-  retryOrdinal: number
-}
-
-export type ProviderAttemptOutcome = 'ok' | 'error'
 
 export class LlmCapacityExhaustedError extends Error {
   readonly attemptsStarted: number
@@ -277,14 +268,6 @@ export function getModel(cfg: ProviderConfig): CachedModel {
   return model
 }
 
-export function clearProviderCache(): void {
-  modelCache.clear()
-}
-
-export function providerCacheSize(): number {
-  return modelCache.size
-}
-
 /* ─── tools ────────────────────────────────────────────────────────────────── */
 
 /**
@@ -389,13 +372,17 @@ export async function generate(
       })
     } catch (err) {
       lastErr = err
-      await opts.finishAttempt(attemptId, 'error', providerFailureDetail(err))
+      await opts.finishAttempt(attemptId, {
+        outcome: 'error',
+        error: providerFailureDetail(err),
+      })
       if (abortSignal.aborted || attempt >= MAX_ATTEMPTS || !isRetryable(err)) break
       await abortableSleep(250 * 2 ** (attempt - 1), abortSignal)
       continue
     }
-    await opts.finishAttempt(attemptId, 'ok', null)
-    return buildResult(cfg, result, performance.now() - started, attempt)
+    const built = buildResult(cfg, result, performance.now() - started, attempt)
+    await opts.finishAttempt(attemptId, { outcome: 'ok' })
+    return built
   }
   throw lastErr ?? abortSignal.reason
 }

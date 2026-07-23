@@ -5,11 +5,6 @@ import importlib
 import inspect
 import sys
 import types
-from pathlib import Path
-
-
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "sims4_ai_mod"))
 
 
 class _Span:
@@ -65,7 +60,7 @@ class _GuestInfo:
         )
 
 
-def _install_runtime(monkeypatch, *, calendar_confirmed=True):
+def _install_runtime(monkeypatch, *, create_result=501):
     date_and_time = types.ModuleType("date_and_time")
     date_and_time.create_time_span = lambda hours=0, minutes=0: _Span(hours * 100 + minutes)
     monkeypatch.setitem(sys.modules, "date_and_time", date_and_time)
@@ -146,43 +141,21 @@ def _install_runtime(monkeypatch, *, calendar_confirmed=True):
         guid64 = 7002
         creation_ui_option = situation_types.SituationCreationUIOption.NOT_AVAILABLE
 
-    seed = types.SimpleNamespace(situation_id=501)
-    node = types.SimpleNamespace(uid=900, get_situation_seed=lambda: seed)
-
     class SituationManager:
         def __init__(self):
             self.create_calls = []
 
         def create_situation(self, situation, **kwargs):
             self.create_calls.append((situation, kwargs))
-            return 501
-
-    class DramaScheduler:
-        def __init__(self):
-            self.cancel_calls = []
-
-        @staticmethod
-        def scheduled_nodes_gen():
-            return iter((node,))
-
-        def cancel_scheduled_node(self, uid):
-            self.cancel_calls.append(uid)
-            return True
+            return create_result
 
     manager = SituationManager()
-    drama_scheduler = DramaScheduler()
-    manager.drama_scheduler = drama_scheduler
-    calendar = types.SimpleNamespace(
-        is_on_calendar=lambda uid: calendar_confirmed and uid == 900,
-    )
     situation_manager = types.SimpleNamespace(types={7001: BirthdayParty, 7002: HiddenSituation})
     job_manager = types.SimpleNamespace(get=lambda guid: host_job if int(guid) == 8001 else None)
     clock = types.SimpleNamespace(sim_now=_Time(1000))
 
     services = types.ModuleType("services")
     services.get_zone_situation_manager = lambda: manager
-    services.drama_scheduler_service = lambda: drama_scheduler
-    services.calendar_service = lambda: calendar
     services.time_service = lambda: clock
     services.current_zone_id = lambda: 77
     services.sim_info_manager = lambda: types.SimpleNamespace(
@@ -219,7 +192,7 @@ def test_enumeration_binds_every_native_input_and_has_stable_exact_identity(monk
     plan = first[0]
     assert plan["situation"] is birthday
     assert plan["zone_id"] == 77                         # current valid native venue
-    assert plan["scheduled_ticks"] == 1100               # bounded one-hour native horizon
+    assert plan["scheduled_time"].absolute_ticks() == 1100  # bounded one-hour native horizon
     assert plan["scoring_enabled"] is True               # native household preference
     assert plan["activity_ids"] == (8101,)                # required tuning, not omitted
     assert tuple((g.sim_id, g.job_type.guid64) for g in plan["guest_list"].guest_info_gen()) == (
@@ -232,22 +205,14 @@ def test_enumeration_binds_every_native_input_and_has_stable_exact_identity(monk
     assert plan["identity"] == second[0]["identity"]
 
 
-def test_execution_uses_native_scheduler_and_confirms_calendar_entry(monkeypatch):
+def test_execution_uses_the_native_situation_manager_boundary(monkeypatch):
     info, birthday, manager, _clock = _install_runtime(monkeypatch)
     calendar_actions = _module()
     plan = calendar_actions.enumerate_plans(info)[0][0]
-    plan["action_id"] = "calendar-action"
 
     result = calendar_actions.execute_plan(plan, info)
 
-    assert result == {
-        "status": "acted",
-        "action_id": "calendar-action",
-        "label": "Schedule Birthday Party in one hour",
-        "scheduled_situation_id": 501,
-        "calendar_entry_id": 900,
-        "scheduled_time": 1100,
-    }
+    assert result == {"status": "acted"}
     assert manager.create_calls == [(birthday, {
         "guest_list": plan["guest_list"],
         "user_facing": True,
@@ -261,24 +226,21 @@ def test_execution_uses_native_scheduler_and_confirms_calendar_entry(monkeypatch
     assert "_event_data_map" not in source
 
 
-def test_execution_refuses_to_claim_success_without_calendar_confirmation(monkeypatch):
-    info, _birthday, manager, _clock = _install_runtime(monkeypatch, calendar_confirmed=False)
+def test_execution_reports_failure_when_native_creation_returns_none(monkeypatch):
+    info, _birthday, manager, _clock = _install_runtime(monkeypatch, create_result=None)
     calendar_actions = _module()
     plan = calendar_actions.enumerate_plans(info)[0][0]
-    plan["action_id"] = "calendar-action"
 
     result = calendar_actions.execute_plan(plan, info)
 
-    assert result["status"] == "failed"
-    assert result["error"] == "scheduled situation was not confirmed on calendar"
-    assert manager.drama_scheduler.cancel_calls == [900]
+    assert result == {"status": "failed"}
+    assert len(manager.create_calls) == 1
 
 
 def test_execution_rejects_a_cached_plan_whose_bound_inputs_changed(monkeypatch):
     info, _birthday, manager, _clock = _install_runtime(monkeypatch)
     calendar_actions = _module()
     plan = calendar_actions.enumerate_plans(info)[0][0]
-    plan["action_id"] = "calendar-action"
     plan["zone_id"] = 88  # still a valid venue, but not the exact plan the menu identified
 
     result = calendar_actions.execute_plan(plan, info)
@@ -309,7 +271,7 @@ def test_enumeration_rejects_every_noncanonical_host_before_native_calls(monkeyp
         touched = []
         info = types.SimpleNamespace(
             sim_id=value,
-            get_sim_instance=lambda: touched.append(True),
+            get_sim_instance=lambda touched=touched: touched.append(True),
         )
         assert calendar_actions.enumerate_plans(info) == (
             [], ["calendar_sim_identity_unavailable"],
@@ -321,13 +283,12 @@ def test_execution_rejects_invalid_or_noncanonical_cached_host_before_sim_access
     info, _birthday, manager, _clock = _install_runtime(monkeypatch)
     calendar_actions = _module()
     plan = calendar_actions.enumerate_plans(info)[0][0]
-    plan["action_id"] = "calendar-action"
 
     for value in (0, -1, None, "1234", True):
         touched = []
         invalid = types.SimpleNamespace(
             sim_id=value,
-            get_sim_instance=lambda: touched.append(True),
+            get_sim_instance=lambda touched=touched: touched.append(True),
         )
         assert calendar_actions.execute_plan(plan, invalid)["status"] == "gone"
         assert touched == []

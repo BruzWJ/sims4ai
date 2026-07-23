@@ -40,9 +40,12 @@ addopts = "-ra --strict-markers"
 line-length = 100
 target-version = "py312"
 
+[tool.ruff.per-file-target-version]
+"sims4_ai_mod/ai_sim_mod/**/*.py" = "py37"
+
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "N", "RUF"]
 ignore = ["E501"]   # handled by formatter
 
 [tool.ruff.lint.per-file-ignores]
-"sims4_ai_mod/**/*.py" = ["UP", "N818"]   # py3.7-compatible; preserve %-format and exception names
+"sims4_ai_mod/ai_sim_mod/**/*.py" = ["UP031"]   # game log formatting targets Python 3.7

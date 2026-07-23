@@ -18,7 +18,7 @@ Sims 4; complete the in-game checks in Setup before concluding that a remaining 
 
 ---
 
-## `make build-mod` fails: "Python 3.7 not found"
+## `bun run mod:build` fails: "Python 3.7 not found"
 
 **Symptom:**
 
@@ -36,22 +36,18 @@ modern WSL box there is nothing to install.
 
 ```bash
 make python37     # CPython 3.7.17 into ~/.local/python37 — a few minutes, once
-make build-mod
+bun run mod:build
 ```
 
-`build.py` looks for `python3.7` on PATH, then `~/.local/python37/bin/python3.7`, then a Windows
-`python.exe` under `C:\Python37\` or `…\AppData\Local\Programs\Python\Python37\`. After
-`make python37` it finds the second one on its own, and `make python37` is a no-op if the
-interpreter is already built.
+`build.py` uses `PYTHON37` when set, then `python3.7`/`python37` on PATH, then
+`~/.local/python37/bin/python3.7`. After `make python37` it finds the last one on its own, and the
+target is a no-op if the interpreter is already built.
 
 If you have 3.7 somewhere else, point at it explicitly:
 
 ```bash
-PYTHON37=/path/to/python3.7 make build-mod
+PYTHON37=/path/to/python3.7 bun run mod:build
 ```
-
-> The Windows fallback is a trap under WSL: `build.py` compiles into a temp directory on the *WSL*
-> filesystem (`/tmp/sims4ai-build-*`), which a Windows `python.exe` cannot see. Use a Linux-side 3.7.
 
 ---
 
@@ -291,26 +287,88 @@ loaded lot should show activity within two minutes even if nothing is happening 
 
 ## The model is never called
 
-**Cause:** no provider credential for the account that owns the Sim, or no model on the Sim.
+There are three distinct states: no physical attempt started, an attempt started but failed or is
+still pending, or a provider response returned and reached research recording. Check them in that
+order; a failed attempt does not create a `research.llm_call` row.
 
 Provider keys are **not** in `.env`. They are per-user and stored in the database. The three
 runtime variables are `NEXT_PUBLIC_APP_URL`, `DATABASE_URL`, and `BETTER_AUTH_SECRET`; the only
 additional template value is the isolated `SIMS4AI_TEST_DATABASE_URL` used by test tooling. None
 of them is a provider key.
 
-**Fix:** sign in, go to **`/settings`**, paste your OpenRouter key. Then in `/sims`, open
-**Configure** and choose a text-and-tool-capable model from the searchable list OpenRouter makes
-available to that key. If the list reports that the key is missing or rejected, replace it in
-`/settings` and retry. Check what the provider actually said:
+**1. No attempt:** inspect the current Sim configuration and only the existence of its credential
+(never select the secret value). The same request's `research.decision.error` explains admission,
+budget, or missing-model failures that occurred before a provider attempt:
 
 ```sql
-SELECT ts, model, outcome, error FROM research.llm_call ORDER BY ts DESC LIMIT 20;
+WITH configured AS (
+  SELECT c.*,
+    coalesce(c.params->>'credential_key',
+      upper(regexp_replace(coalesce(c.provider, 'openrouter'), '[^A-Za-z0-9]', '_', 'g'))
+      || '_API_KEY') AS credential_key
+  FROM sim.config AS c
+  WHERE c.player_id = 'PLAYER_ID' AND c.sim_id = 'SIM_ID'
+)
+SELECT c.status, c.provider, c.model, c.credential_key,
+  EXISTS (
+    SELECT 1 FROM sim.user_setting AS setting
+    WHERE setting.user_id = c.user_id AND setting.key = c.credential_key
+      AND nullif(btrim(setting.value), '') IS NOT NULL
+  ) AS credential_configured
+FROM configured AS c;
+
+SELECT decision.ts, decision.outcome, decision.error
+FROM research.decision AS decision
+JOIN research.sim AS seen ON seen.sim_uid = decision.sim_uid
+WHERE seen.player_id = 'PLAYER_ID' AND seen.sim_id = 'SIM_ID'
+ORDER BY decision.ts DESC LIMIT 20;
 ```
 
-- **401 / 403** — key invalid, expired, or billing-blocked. Verify at https://openrouter.ai/keys.
-- **400 `model not found`** — a previously saved model was removed or renamed. Open Configure and
-  choose a current model from the refreshed list.
+Sign in, put the OpenRouter key in **`/settings`**, then choose a text-and-tool-capable model under
+the Sim's **Configure** dialog.
+
+**2. Attempt started:** `sim.llm_call` is the exact append-only hourly counter. It deliberately
+contains only the scope and attempt timestamp:
+
+```sql
+SELECT to_timestamp(attempt.ts) AS started_at
+FROM sim.llm_call AS attempt
+JOIN sim.config AS config
+  ON attempt.scope = config.player_id || chr(31) || config.sim_id
+WHERE config.player_id = 'PLAYER_ID' AND config.sim_id = 'SIM_ID'
+ORDER BY attempt.id DESC LIMIT 20;
+```
+
+The replace-in-place `sim.provider_attempt` row reports health for the latest requested provider
+configuration. It never duplicates the served model, tokens, or cost:
+
+```sql
+SELECT attempt.provider, attempt.requested_model, attempt.provider_config_digest,
+  attempt.run_config_digest, attempt.outcome, attempt.error,
+  to_timestamp(attempt.ts) AS started_at,
+  to_timestamp(attempt.completed_at) AS completed_at
+FROM sim.provider_attempt AS attempt
+WHERE attempt.scope = 'PLAYER_ID' || chr(31) || 'SIM_ID';
+```
+
+- **401 / 403** — key invalid, expired, or billing-blocked. Verify it at https://openrouter.ai/keys.
+- **400 `model not found`** — choose a current model from the refreshed Configure list.
 - **429** — rate-limited or out of credits. Wait, top up, or switch models.
+
+Counter timestamps are append-only; provider health is replaced by each newly admitted attempt.
+After a model or run-configuration change, `ai.status` rejects health evidence whose requested
+provider, requested model, or run digest no longer matches.
+
+**3. Response returned:** served-model, token, cost, and latency telemetry live in
+`research.llm_call` after the asynchronous research writer flushes:
+
+```sql
+SELECT call.ts, call.model, call.finish_reason, call.latency_ms, call.total_tokens, call.cost_usd
+FROM research.llm_call AS call
+JOIN research.sim AS seen ON seen.sim_uid = call.sim_uid
+WHERE seen.player_id = 'PLAYER_ID' AND seen.sim_id = 'SIM_ID'
+ORDER BY call.ts DESC LIMIT 20;
+```
 
 ---
 
@@ -398,7 +456,8 @@ SELECT model, count(*), sum(total_tokens), sum(cost_usd)
 FROM research.llm_call GROUP BY model;
 
 -- did the actions it chose actually work?
-SELECT status, count(*) FROM research.tool_call GROUP BY status;
+SELECT status, count(*) FROM research.tool_call
+WHERE phase = 'result' GROUP BY status;
 ```
 
 ---

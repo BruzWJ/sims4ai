@@ -11,3 +11,4 @@ export const simClockSchema = z.object({
   simHour: nullableSimHourSchema,
   absTicks: nullableAbsTicksSchema,
 }).strict()
+export type SimClock = z.infer<typeof simClockSchema>

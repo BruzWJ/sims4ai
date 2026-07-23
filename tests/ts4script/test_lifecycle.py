@@ -54,12 +54,22 @@ def test_household_worker_applies_response_on_originating_game_generation(monkey
     monkeypatch.setattr(lifecycle.sim_context, "household_identity", lambda: ("10", "Goths"))
     monkeypatch.setattr(lifecycle.player_id, "get_player_id", lambda: "player")
     monkeypatch.setattr(lifecycle.game_thread, "generation", lambda: 12)
+    capture_session_id = lifecycle.capture.begin(12)
 
     posted = threading.Event()
+    outbound = []
     monkeypatch.setattr(
         lifecycle.http_client,
         "post_household",
-        lambda _body: posted.set() or {"sims": [{"sim_id": "1", "status": "enabled"}]},
+        lambda body: (
+            outbound.append(body)
+            or posted.set()
+            or {
+                "capture_session_id": capture_session_id,
+                "player_id": "player",
+                "sims": [{"sim_id": "1", "status": "enabled"}],
+            }
+        ),
     )
     applied = []
     emitted = []
@@ -70,7 +80,7 @@ def test_household_worker_applies_response_on_originating_game_generation(monkey
         lifecycle.event_hooks,
         "emit_all",
         lambda etype, payload=None, now=None, urgent=False:
-            emitted.append((etype, urgent, list(applied))) or 1,
+            emitted.append((etype, urgent, now, list(applied))) or 1,
     )
     queued = []
     submitted = threading.Event()
@@ -82,18 +92,165 @@ def test_household_worker_applies_response_on_originating_game_generation(monkey
 
     monkeypatch.setattr(lifecycle.game_thread, "submit", submit)
 
-    lifecycle._sync_household()
+    lifecycle._sync_household(wake_at=456.25)
     assert posted.wait(1)
     assert submitted.wait(1)
     assert applied == []
     assert emitted == []
     assert queued[0][1] == 12
+    assert outbound == [{
+        "capture_session_id": capture_session_id,
+        "player_id": "player",
+        "household_id": "10",
+        "household_name": "Goths",
+        "sims": [{"sim_id": "1"}],
+    }]
+    assert not lifecycle.capture.is_current_session(12, capture_session_id)
 
     queued[0][0]()  # stand in for the generation-matched game-thread pump
-    assert applied == [{"sims": [{"sim_id": "1", "status": "enabled"}]}]
-    assert emitted == [("heartbeat", False, [{
+    assert applied == [{
+        "player_id": "player",
+        "sims": [{"sim_id": "1", "status": "enabled"}],
+    }]
+    assert emitted == [("heartbeat", False, 456.25, [{
+        "player_id": "player",
         "sims": [{"sim_id": "1", "status": "enabled"}],
     }])]
+    assert lifecycle.capture.is_current_session(12, capture_session_id)
+
+
+def test_household_registration_is_fifo_across_capture_sessions(monkeypatch):
+    generation = [12]
+    monkeypatch.setattr(
+        lifecycle.sim_context,
+        "household_roster",
+        lambda: [{"sim_id": "1"}],
+    )
+    monkeypatch.setattr(
+        lifecycle.sim_context,
+        "household_identity",
+        lambda: ("10", "Goths"),
+    )
+    monkeypatch.setattr(lifecycle.player_id, "get_player_id", lambda: "player")
+    monkeypatch.setattr(
+        lifecycle.game_thread,
+        "generation",
+        lambda: generation[0],
+    )
+    first_session = lifecycle.capture.begin(12)
+    first_started = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+    outbound = []
+
+    def post_household(body):
+        outbound.append(body["capture_session_id"])
+        if len(outbound) == 1:
+            first_started.set()
+            assert release_first.wait(1)
+        else:
+            second_started.set()
+        return {
+            "capture_session_id": body["capture_session_id"],
+            "player_id": "player",
+            "sims": [{"sim_id": "1", "status": "enabled"}],
+        }
+
+    monkeypatch.setattr(
+        lifecycle.http_client,
+        "post_household",
+        post_household,
+    )
+    queued = []
+    both_submitted = threading.Event()
+
+    def submit(job, generation=None):
+        queued.append((job, generation))
+        if len(queued) == 2:
+            both_submitted.set()
+        return True
+
+    monkeypatch.setattr(lifecycle.game_thread, "submit", submit)
+    applied = []
+    monkeypatch.setattr(
+        lifecycle.driven,
+        "replace_from_household_response",
+        lambda response: applied.append(response),
+    )
+    monkeypatch.setattr(
+        lifecycle.event_hooks,
+        "emit_all",
+        lambda *_args, **_kwargs: 1,
+    )
+
+    lifecycle._sync_household(zone_generation=12)
+    assert first_started.wait(1)
+    generation[0] = 13
+    second_session = lifecycle.capture.begin(13)
+    lifecycle._sync_household(zone_generation=13)
+    assert not second_started.wait(0.05)
+
+    release_first.set()
+    assert second_started.wait(1)
+    assert both_submitted.wait(1)
+    assert outbound == [first_session, second_session]
+
+    queued[0][0]()
+    assert applied == []
+    assert not lifecycle.capture.is_current_session(13, second_session)
+    queued[1][0]()
+    assert len(applied) == 1
+    assert lifecycle.capture.is_current_session(13, second_session)
+
+
+def test_household_response_must_echo_the_exact_capture_session(monkeypatch):
+    monkeypatch.setattr(lifecycle.sim_context, "household_roster", lambda: [{"sim_id": "1"}])
+    monkeypatch.setattr(lifecycle.sim_context, "household_identity", lambda: ("10", "Goths"))
+    monkeypatch.setattr(lifecycle.player_id, "get_player_id", lambda: "player")
+    monkeypatch.setattr(lifecycle.game_thread, "generation", lambda: 12)
+    capture_session_id = lifecycle.capture.begin(12)
+    monkeypatch.setattr(
+        lifecycle.http_client,
+        "post_household",
+        lambda _body: {
+            "capture_session_id": "00000000-0000-4000-8000-000000000001",
+            "player_id": "player",
+            "sims": [{"sim_id": "1", "status": "enabled"}],
+        },
+    )
+    queued = []
+    submitted = threading.Event()
+    monkeypatch.setattr(
+        lifecycle.game_thread,
+        "submit",
+        lambda job, generation=None: (
+            queued.append((job, generation)) or submitted.set() or True
+        ),
+    )
+    applied = []
+    emitted = []
+    cleared = []
+    monkeypatch.setattr(
+        lifecycle.driven,
+        "replace_from_household_response",
+        lambda response: applied.append(response),
+    )
+    monkeypatch.setattr(lifecycle.driven, "clear", lambda: cleared.append(True))
+    monkeypatch.setattr(
+        lifecycle.event_hooks,
+        "emit_all",
+        lambda *_args, **_kwargs: emitted.append(True),
+    )
+
+    lifecycle._sync_household(zone_generation=12)
+    assert submitted.wait(1)
+    queued[0][0]()
+
+    assert queued[0][1] == 12
+    assert applied == []
+    assert emitted == []
+    assert cleared == [True]
+    assert not lifecycle.capture.is_current_session(12, capture_session_id)
 
 
 def test_household_contract_failure_clears_stale_enabled_projection(monkeypatch):
@@ -117,8 +274,11 @@ def test_unhealthy_player_identity_keeps_zone_suppressed_and_sends_nothing(monke
     cleared = []
     outbound = []
     installs = []
+    starts = []
     error = lifecycle.player_id.PlayerIdentityError("identity file is unreadable")
-    monkeypatch.setattr(lifecycle.game_thread, "start", lambda _after_drain: True)
+    monkeypatch.setattr(
+        lifecycle.game_thread, "start", lambda _after_drain: starts.append(True) or True,
+    )
     monkeypatch.setattr(lifecycle.game_thread, "generation", lambda: 19)
     monkeypatch.setattr(lifecycle.event_hooks, "clear_runtime_state", lambda: None)
     monkeypatch.setattr(
@@ -158,11 +318,13 @@ def test_unhealthy_player_identity_keeps_zone_suppressed_and_sends_nothing(monke
 
     assert suppressed == [True]
     assert cleared == [True]
+    assert starts == []
     assert installs == []
     assert outbound == []
     assert snapshot["healthy"] is False
+    assert snapshot["active"] is False
     assert snapshot["player_identity"]["error"] == str(error)
-    assert any(item["stage"] == "player_identity" for item in snapshot["errors"])
+    assert snapshot["errors"][0]["stage"] == "generation_fence"
 
 
 def test_context_contract_failure_marks_lifecycle_unhealthy(monkeypatch):
@@ -236,7 +398,7 @@ def test_zone_ready_records_component_health_for_event_transport(monkeypatch):
     assert lifecycle._on_zone_ready() is True
     snapshot = lifecycle.health(21)
 
-    assert suppressed == [True, False]
+    assert suppressed == [True]
     assert pump_callbacks == [lifecycle.dispatch_coordinator.poll_on_sim_thread]
     assert synced == [21]
     assert snapshot["zone_generation"] == 21
@@ -284,7 +446,8 @@ def test_required_state_bus_failure_is_visible_but_does_not_block_zone(monkeypat
     assert synced == [22]
     assert snapshot["healthy"] is False
     assert snapshot["components"]["state_bus"]["missing_members"] == ["MoodChange"]
-    assert snapshot["errors"][0]["stage"] == "state_bus_install"
+    assert snapshot["components"]["state_bus"]["errors"][0]["stage"] == "resolve_member"
+    assert snapshot["errors"] == []
 
 
 def test_stale_teardown_cannot_stop_a_new_zone(monkeypatch):
@@ -306,7 +469,18 @@ def test_stale_teardown_cannot_stop_a_new_zone(monkeypatch):
 def test_zone_teardown_invalidates_workers_and_clears_zone_local_state(monkeypatch):
     calls = []
     lifecycle._begin_zone(12)
+    capture_session_id = lifecycle.capture.begin(12)
+    lifecycle.capture.activate(12, capture_session_id)
     monkeypatch.setattr(lifecycle.event_hooks, "set_suppressed", lambda flag: calls.append(("suppress", flag)))
+    clear_capture = lifecycle.capture.clear
+    monkeypatch.setattr(
+        lifecycle.capture,
+        "clear",
+        lambda generation=None: (
+            calls.append(("capture", generation))
+            or clear_capture(generation)
+        ),
+    )
     monkeypatch.setattr(
         lifecycle.heartbeat,
         "stop",
@@ -317,6 +491,11 @@ def test_zone_teardown_invalidates_workers_and_clears_zone_local_state(monkeypat
         "teardown",
         lambda zone_generation=None: calls.append(("events", zone_generation)) or True,
     )
+    monkeypatch.setattr(
+        lifecycle.tool_executor,
+        "clear_runtime_state",
+        lambda: calls.append(("settlements", None)),
+    )
     monkeypatch.setattr(lifecycle.game_thread, "stop", lambda: calls.append(("pump", None)))
     monkeypatch.setattr(lifecycle.available_actions, "clear", lambda: calls.append(("actions", None)))
     monkeypatch.setattr(lifecycle.event_hooks, "clear_runtime_state", lambda: calls.append(("pace", None)))
@@ -325,6 +504,8 @@ def test_zone_teardown_invalidates_workers_and_clears_zone_local_state(monkeypat
     lifecycle._on_zone_teardown()
 
     assert calls == [
-        ("suppress", True), ("heartbeat", 12), ("events", 12), ("pump", None),
-        ("actions", None), ("pace", None), ("driven", None),
+        ("suppress", True), ("capture", 12), ("driven", None),
+        ("heartbeat", 12), ("events", 12),
+        ("settlements", None), ("pump", None), ("actions", None), ("pace", None),
     ]
+    assert not lifecycle.capture.is_current_session(12, capture_session_id)

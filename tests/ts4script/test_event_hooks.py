@@ -2,9 +2,14 @@
 import sys
 import threading
 import types
+import uuid
 
 import ai_sim_mod.event_hooks as eh
 import pytest
+
+_WAIT_WIRE_ID = "d" * 64
+_PLAYER_ID = "player-00000000000000000000000000000001"
+_CONTROL_EPOCH = 7
 
 
 class _Info:
@@ -45,22 +50,20 @@ def _healthy_mod_health(generation):
     }
 
 
-def _wire_response(request_id, tool_calls, settled_results=None):
-    response = {
+def _wire_response(request_id, tool_calls):
+    return {
         "request_id": request_id,
         "reply": "",
         "provider": "drive",
         "tool_calls": tool_calls,
         "decision": "act" if tool_calls else "noop",
     }
-    if settled_results is not None:
-        response["settlement_receipt"] = {
-            "receipt_id": "10000000-0000-4000-8000-000000000001",
-            "request_id": request_id,
-            "result_fingerprint": eh.dispatch_coordinator.result_fingerprint(settled_results),
-            "dispatch_ids": list(settled_results),
-        }
-    return response
+
+
+def _committed():
+    committed = threading.Event()
+    committed.set()
+    return committed
 
 
 def _context(day=3, sim_time="14:30", abs_ticks=123, game_speed=1, on_lot=True):
@@ -79,19 +82,61 @@ def _context(day=3, sim_time="14:30", abs_ticks=123, game_speed=1, on_lot=True):
 
 def _snapshot():
     return {
-        "available_actions": [],
-        "available_actions_health": {"status": "ready", "reasons": []},
+        "available_actions": {
+            "dynamic": {
+                "entries": [],
+                "health": {"status": "ready", "reasons": []},
+            },
+            "life": {
+                "entries": [],
+                "health": {"status": "ready", "reasons": []},
+            },
+        },
     }
 
 
+def _decision_state(ctx=None, snapshot=None):
+    return {
+        "sim_context": ctx if ctx is not None else _context(),
+        **(snapshot if snapshot is not None else _snapshot()),
+    }
+
+
+def _project_enabled(*sim_ids, control_epoch=_CONTROL_EPOCH):
+    eh.control_projection.replace_from_household_response({
+        "player_id": _PLAYER_ID,
+        "sims": [
+            {
+                "sim_id": str(sim_id),
+                "status": "enabled",
+                "control_epoch": control_epoch,
+            }
+            for sim_id in sim_ids
+        ],
+    })
+
+
 def _event_body(etype="heartbeat", payload=None, scope=None, ctx=None, snapshot=None,
-                dedupe_key=None):
+                dedupe_key=None, control_epoch=_CONTROL_EPOCH):
+    event_id = str(uuid.uuid4())
+    exact_scope = scope if scope is not None else {
+        "player_id": _PLAYER_ID,
+        "sim_id": "1",
+    }
+    identity = eh.capture.publish(
+        exact_scope["sim_id"],
+        1,
+        event_id,
+        lambda _identity, _committed: True,
+    )
     return eh._build_event(
+        event_id,
         etype,
         payload,
-        scope if scope is not None else {"player_id": "player-00000000000000000000000000000001", "sim_id": "1"},
-        ctx if ctx is not None else _context(),
-        snapshot if snapshot is not None else _snapshot(),
+        exact_scope,
+        control_epoch,
+        identity,
+        _decision_state(ctx, snapshot),
         _healthy_mod_health(1),
         dedupe_key=dedupe_key,
     )
@@ -100,12 +145,16 @@ def _event_body(etype="heartbeat", payload=None, scope=None, ctx=None, snapshot=
 @pytest.fixture(autouse=True)
 def _reset(monkeypatch):
     eh.reset_for_test()
+    eh.capture.reset_for_test()
+    capture_session_id = eh.capture.begin(1)
+    eh.capture.activate(1, capture_session_id)
     eh.sim_context.reset_contract_health()
+    eh.control_projection.clear()
+    _project_enabled("1")
     default = _Info("1")
     eh.configure(
         driven_sims=lambda: [default],
-        scope_of=lambda si: {"player_id": "player-00000000000000000000000000000001", "sim_id": str(si.sim_id)},
-        context_of=lambda _si: _context(),
+        scope_of=lambda si: {"player_id": _PLAYER_ID, "sim_id": str(si.sim_id)},
         health_of=_healthy_mod_health,
     )
     # These call sites originate on the Sim thread in game. Host tests execute the capture inline.
@@ -116,19 +165,17 @@ def _reset(monkeypatch):
     )
     monkeypatch.setattr(eh.game_thread, "generation", lambda: 1)
     monkeypatch.setattr(
-        eh.available_actions,
-        "snapshot",
-        lambda _si: {
-            "available_actions": [],
-            "available_actions_health": {"status": "ready", "reasons": []},
-        },
+        eh.decision_snapshot, "capture", lambda _si, fresh=False: _decision_state(),
     )
     monkeypatch.setattr(eh.http_client, "post_event", lambda _body: {})
     yield
 
 
 def test_motive_contract_failure_suppresses_event_decisions(monkeypatch):
-    monkeypatch.setattr(eh.sim_context, "contract_healthy", lambda stage=None: False)
+    monkeypatch.setattr(
+        eh.decision_snapshot, "capture",
+        lambda _si, fresh=False: (_ for _ in ()).throw(ValueError("motives unavailable")),
+    )
     posted = []
     monkeypatch.setattr(eh.http_client, "post_event", lambda body: posted.append(body) or {})
 
@@ -138,14 +185,214 @@ def test_motive_contract_failure_suppresses_event_decisions(monkeypatch):
 
 def test_per_sim_floor_debounces_across_types_without_pacing_another_sim():
     a, b = _Info("1001"), _Info("1002")
+    _project_enabled("1001", "1002")
 
     assert eh.emit("mood_change", sim_info=a, now=100.0) is True
     assert eh.emit("social_incoming", sim_info=a, now=103.0) is False
     assert eh.emit("social_incoming", sim_info=b, now=103.0) is True
 
 
+def test_scheduler_reserves_urgent_and_causal_workers_beyond_bounded_routine_capacity(
+        monkeypatch):
+    started = []
+
+    class HeldThread:
+        def __init__(self, target, args, name):
+            self.target = target
+            self.args = args
+            self.name = name
+            self.daemon = False
+
+        def start(self):
+            started.append(self)
+
+        def join(self, _timeout=None):
+            pass
+
+    monkeypatch.setattr(eh.threading, "Thread", HeldThread)
+    scheduler = eh._EVENT_SCHEDULER
+    routine_item = ("routine", {}, None, 1, None, _committed())
+    causal_item = ("queue_idle", {}, None, 1, None, _committed())
+    urgent_item = ("fire", {}, None, 1, None, _committed())
+
+    assert scheduler.submit(routine_item, "routine") is True
+    assert len(started) == eh._EVENT_WORKER_LIMIT
+    names = {thread.name for thread in started}
+    assert {"Sims4AI-events-urgent-0", "Sims4AI-events-urgent-1"} <= names
+    assert {"Sims4AI-events-causal-0", "Sims4AI-events-causal-1"} <= names
+    assert all(
+        scheduler.submit(routine_item, "routine")
+        for _ in range(eh._ROUTINE_QUEUE_LIMIT - 1)
+    )
+    assert scheduler.submit(routine_item, "routine") is False
+    assert all(
+        scheduler.submit(causal_item, "causal")
+        and scheduler.submit(urgent_item, "urgent")
+        for _ in range(eh._ROUTINE_QUEUE_LIMIT + 1)
+    )
+    assert len(started) == eh._EVENT_WORKER_LIMIT
+
+    for work in scheduler._queues.values():
+        scheduler._discard(work)
+    scheduler.stop()
+
+
+def test_scheduler_stop_fences_held_retries_and_in_progress_submissions(monkeypatch):
+    scheduler = eh._EventScheduler()
+    retry_held = threading.Event()
+    release_retry = threading.Event()
+    delivery_done = threading.Event()
+    deliveries = []
+
+    def hold_retry(_delay):
+        retry_held.set()
+        release_retry.wait(1)
+
+    def delivered(value):
+        deliveries.append(value)
+        delivery_done.set()
+
+    monkeypatch.setattr(eh, "_emit_worker", lambda *_item: False)
+    monkeypatch.setattr(eh.time, "sleep", hold_retry)
+    item = (
+        "queue_idle", _event_body(), _Info("1"), 1, delivered, _committed(),
+    )
+    assert scheduler.submit(item, "causal")
+    assert retry_held.wait(1)
+
+    scheduler.stop()
+    release_retry.set()
+    assert delivery_done.wait(1)
+    for thread in scheduler._threads:
+        thread.join(1)
+    assert deliveries == [False]
+    assert scheduler._queues["causal"].empty()
+
+    submit_entered = threading.Event()
+    release_submit = threading.Event()
+    stopped = threading.Event()
+    submitted = []
+    discarded = []
+
+    class BlockingQueue(eh.queue.Queue):
+        def put_nowait(self, value):
+            submit_entered.set()
+            release_submit.wait(1)
+            return super().put_nowait(value)
+
+    class HeldThread:
+        @staticmethod
+        def join(_timeout=None):
+            pass
+
+    scheduler = eh._EventScheduler()
+    scheduler._queues["causal"] = BlockingQueue()
+    monkeypatch.setattr(
+        scheduler,
+        "_spawn",
+        lambda _work, _lossless, _name: scheduler._threads.append(HeldThread()),
+    )
+    item = ("queue_idle", {}, None, 1, discarded.append, _committed())
+    submitter = threading.Thread(
+        target=lambda: submitted.append(scheduler.submit(item, "causal")),
+    )
+    submitter.start()
+    assert submit_entered.wait(1)
+    stopper = threading.Thread(target=lambda: (scheduler.stop(), stopped.set()))
+    stopper.start()
+    assert not stopped.wait(0.05)
+
+    release_submit.set()
+    submitter.join(1)
+    stopper.join(1)
+    assert submitted == [True]
+    assert stopped.is_set()
+    assert discarded == [False]
+
+
+def test_causal_scheduler_drops_a_stale_epoch_without_retry(monkeypatch):
+    scheduler = eh._EventScheduler()
+    delivered = []
+    done = threading.Event()
+    _project_enabled("1", control_epoch=_CONTROL_EPOCH + 1)
+    monkeypatch.setattr(
+        eh.http_client, "post_event",
+        lambda *_args: pytest.fail("stale epoch reached HTTP"),
+    )
+
+    assert scheduler.submit((
+        "queue_idle", _event_body(), _Info("1"), 1,
+        lambda value: (delivered.append(value), done.set()),
+        _committed(),
+    ), "causal")
+    assert done.wait(1)
+    scheduler.stop()
+    assert delivered == [False]
+
+
+def test_stale_queue_idle_notifies_once_so_the_coordinator_can_recapture(monkeypatch):
+    scheduler = eh._EventScheduler()
+    body = _event_body(etype="queue_idle")
+    delivered = []
+    done = threading.Event()
+    _project_enabled("1")
+    eh.capture.publish(
+        "1",
+        1,
+        "00000000-0000-4000-8000-000000000501",
+        lambda _identity, _committed: True,
+    )
+    monkeypatch.setattr(
+        eh.http_client,
+        "post_event",
+        lambda *_args: pytest.fail("stale queue-idle reached HTTP"),
+    )
+
+    assert scheduler.submit((
+        "queue_idle",
+        body,
+        _Info("1"),
+        1,
+        lambda value: (delivered.append(value), done.set()),
+        _committed(),
+    ), "causal")
+    assert done.wait(1)
+    scheduler.stop()
+    assert delivered == [False]
+
+
+def test_stale_ordinary_work_is_dropped_without_completion_signal(monkeypatch):
+    scheduler = eh._EventScheduler()
+    body = _event_body(etype="mood_change")
+    delivered = []
+    eh.capture.publish(
+        "1",
+        1,
+        "00000000-0000-4000-8000-000000000502",
+        lambda _identity, _committed: True,
+    )
+    monkeypatch.setattr(
+        eh.http_client,
+        "post_event",
+        lambda *_args: pytest.fail("stale ordinary work reached HTTP"),
+    )
+
+    assert scheduler.submit((
+        "mood_change",
+        body,
+        _Info("1"),
+        1,
+        delivered.append,
+        _committed(),
+    ), "routine")
+    scheduler._queues["routine"].join()
+    scheduler.stop()
+    assert delivered == []
+
+
 def test_per_type_interval_is_dynamic_and_per_sim():
     a, b = _Info("1001"), _Info("1002")
+    _project_enabled("1001", "1002")
     novel = "some_affordance_the_game_invented"
 
     assert eh.emit(novel, sim_info=a, now=100.0) is True
@@ -154,18 +401,21 @@ def test_per_type_interval_is_dynamic_and_per_sim():
     assert eh.emit(novel, sim_info=b, now=120.0) is True
 
 
-def test_urgent_bypasses_type_debounce_but_not_the_per_sim_floor():
+def test_urgent_and_queue_idle_bypass_all_routine_pacing():
     a, b = _Info("1001"), _Info("1002")
+    _project_enabled("1001", "1002")
 
     assert eh.emit("fire_started", sim_info=a, now=100.0, urgent=True) is True
-    assert eh.emit("fire_started", sim_info=a, now=101.0, urgent=True) is False
-    assert eh.emit("fire_started", sim_info=a, now=108.0, urgent=True) is True
+    assert eh.emit("fire_started", sim_info=a, now=101.0, urgent=True) is True
+    assert eh.emit("fire_started", sim_info=a, now=101.1, urgent=True) is True
     assert eh.emit("fire_started", sim_info=b, now=101.0, urgent=True) is True
-    assert eh.emit("queue_idle", sim_info=a, now=109.0) is True
+    assert eh.emit("queue_idle", sim_info=a, now=101.2) is True
+    assert eh.emit("queue_idle", sim_info=a, now=101.3) is True
 
 
 def test_suppression_blocks_even_urgent_emission():
     a = _Info("1001")
+    _project_enabled("1001")
     eh.set_suppressed(True)
     assert eh.emit("fire_started", sim_info=a, now=100.0, urgent=True) is False
     eh.set_suppressed(False)
@@ -177,52 +427,75 @@ def test_emit_requires_an_explicit_sim_even_when_a_roster_exists():
     assert eh.emit("queue_idle", now=100.0) is False
 
 
-def test_build_event_uses_the_captured_snapshot_object():
-    scope = {"player_id": "player-00000000000000000000000000000001", "sim_id": "1"}
-    ctx = _context(day=6, sim_time="14:30", game_speed=2, abs_ticks=999, on_lot=False)
-    snapshot = {
-        "available_actions": [{"id": "eat", "label": "Eat"}],
-        "available_actions_health": {"status": "partial", "reasons": ["nearby_action_cap"]},
-    }
-    ev = eh._build_event(
-        "need_critical", {"need": "Energy", "urgent": False}, scope, ctx, snapshot,
-        _healthy_mod_health(1), urgent=True,
-    )
-
-    assert ev["type"] == "need_critical"
-    assert ev["game_time"] == {"sim_day": 6, "sim_hour": 14, "abs_ticks": 999}
-    assert ev["scope"] == scope
-    assert ev["on_lot"] is False
-    assert ev["game_speed"] == 2
-    assert ev["urgent"] is True
-    assert ev["payload"] == {"need": "Energy", "urgent": False}
-    assert ev["available_actions"] == [{"id": "eat", "label": "Eat"}]
-    assert ev["available_actions_health"] == {
-        "status": "partial", "reasons": ["nearby_action_cap"],
-    }
 def test_build_event_rejects_an_incomplete_snapshot_instead_of_rewriting_it():
+    event_id = "00000000-0000-4000-8000-000000000101"
+    identity = eh.capture.publish(
+        "1", 1, event_id, lambda _identity, _committed: True,
+    )
     with pytest.raises(KeyError):
         eh._build_event(
-            "heartbeat", None, {"player_id": "player-00000000000000000000000000000001", "sim_id": "1"}, _context(),
-            {"available_actions": []}, _healthy_mod_health(1),
+            event_id,
+            "heartbeat", None,
+            {"player_id": _PLAYER_ID, "sim_id": "1"},
+            _CONTROL_EPOCH,
+            identity,
+            _decision_state(snapshot={}), _healthy_mod_health(1),
         )
 
 
-def test_emit_fails_closed_when_the_current_context_shape_is_incomplete():
-    eh.configure(context_of=lambda _si: {"world": _context()["world"]})
-    assert eh.emit("heartbeat", sim_info=_Info("1"), now=100.0) is False
+def test_emit_treats_sim_context_as_the_sole_owner_of_world_fields(monkeypatch):
+    context = {"world": _context()["world"]}
+    posted = {}
+    complete = threading.Event()
+    monkeypatch.setattr(
+        eh.decision_snapshot, "capture", lambda _si, fresh=False: _decision_state(context),
+    )
+
+    def capture(body):
+        posted.update(body)
+        complete.set()
+        return _wire_response(body["event_id"], [])
+
+    monkeypatch.setattr(eh.http_client, "post_event", capture)
+
+    assert eh.emit("heartbeat", sim_info=_Info("1"), now=100.0) is True
+    assert complete.wait(1.0)
+    assert posted["sim_context"] == context
+    assert "game_time" not in posted
+    assert "on_lot" not in posted
+    assert "game_speed" not in posted
 
 
 def test_emit_captures_scope_context_and_menu_together(monkeypatch):
     captured = {}
     posted = threading.Event()
+    _project_enabled("42")
+    action = {
+        "id": "c" * 64,
+        "label": "Chat",
+        "target": "Bob",
+        "category": "social",
+        "commodities": ["social"],
+    }
     snapshot = {
-        "available_actions": [{"id": "chat", "label": "Chat"}],
-        "available_actions_health": {
-            "status": "partial", "reasons": ["potential_interactions_unavailable"],
+        "available_actions": {
+            "dynamic": {
+                "entries": [action],
+                "health": {
+                    "status": "partial",
+                    "reasons": ["potential_interactions_unavailable"],
+                },
+            },
+            "life": {
+                "entries": [],
+                "health": {"status": "ready", "reasons": []},
+            },
         },
     }
-    monkeypatch.setattr(eh.available_actions, "snapshot", lambda _si: snapshot)
+    monkeypatch.setattr(
+        eh.decision_snapshot, "capture",
+        lambda _si, fresh=False: _decision_state(snapshot=snapshot),
+    )
 
     def fake_post_event(body):
         captured["body"] = body
@@ -233,88 +506,273 @@ def test_emit_captures_scope_context_and_menu_together(monkeypatch):
     assert eh.emit("mood_change", sim_info=_Info("42"), now=100.0) is True
     assert posted.wait(1.0)
     assert captured["body"]["scope"]["sim_id"] == "42"
+    assert captured["body"]["control_epoch"] == _CONTROL_EPOCH
+    assert captured["body"]["capture_session_id"] == eh.capture.session_id(1)
+    assert captured["body"]["capture_sequence"].isdigit()
+    assert int(captured["body"]["capture_sequence"]) > 0
     assert captured["body"]["sim_context"]["needs"] == {"Energy": 50}
     assert captured["body"]["available_actions"] == snapshot["available_actions"]
-    assert captured["body"]["available_actions_health"] == snapshot["available_actions_health"]
+    assert "available_actions_health" not in captured["body"]
     assert captured["body"]["payload"] == {}
     assert captured["body"]["mod_health"] == _healthy_mod_health(1)
 
 
-def test_emit_worker_forwards_the_idle_fresh_menu_in_the_tool_result(monkeypatch):
-    captured = {}
-    fresh = {
-        "status": "failed",
-        "error": "action vanished",
-        "available_actions": [{"id": "retry", "label": "Try Again"}],
-        "sim_context": {"mood": "Fine"},
+def test_event_producers_share_one_capture_sequence(monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(
+        eh._EVENT_SCHEDULER,
+        "submit",
+        lambda item, lane: scheduled.append((item, lane)) or True,
+    )
+    _project_enabled("41", "42")
+
+    assert eh.emit("heartbeat", sim_info=_Info("41"), now=100.0)
+    assert eh.emit("queue_idle", sim_info=_Info("42"), now=100.0)
+
+    bodies = [item[1] for item, _lane in scheduled]
+    assert [body["capture_sequence"] for body in bodies] == ["1", "2"]
+    assert {body["capture_session_id"] for body in bodies} == {
+        eh.capture.session_id(1),
     }
 
+
+def test_rejected_scheduler_slot_does_not_publish_or_consume_sequence(monkeypatch):
+    scheduled = []
+
+    def submit(item, lane):
+        scheduled.append((item, lane))
+        return len(scheduled) != 2
+
+    monkeypatch.setattr(eh._EVENT_SCHEDULER, "submit", submit)
+    info = _Info("1")
+    assert eh.emit("queue_idle", sim_info=info, now=100.0)
+    assert eh.emit("queue_idle", sim_info=info, now=101.0) is False
+    first = scheduled[0][0][1]
+    rejected = scheduled[1][0][1]
+    assert capture_current(first)
+    assert not eh.capture.is_current_request(
+        "1",
+        1,
+        rejected["capture_session_id"],
+        rejected["capture_sequence"],
+        rejected["event_id"],
+    )
+    assert eh.emit("queue_idle", sim_info=info, now=102.0)
+    assert scheduled[2][0][1]["capture_sequence"] == "2"
+
+
+def test_reentrant_snapshot_cannot_bypass_routine_pacing(monkeypatch):
+    scheduled = []
+    nested = []
+    info = _Info("1")
     monkeypatch.setattr(
-        eh.http_client,
-        "post_event",
-        lambda request: _wire_response(request["event_id"], [{
-            "id": "00000000-0000-4000-8000-000000000001",
-            "name": "act",
-            "args": {"action_id": "gone", "reason": "", "preempt": False},
-        }]),
+        eh._EVENT_SCHEDULER,
+        "submit",
+        lambda item, lane: scheduled.append((item, lane)) or True,
     )
 
-    def fake_tools_result(body):
-        captured["result"] = body
-        return _wire_response(body["request_id"], [], body["results"])
+    def capture_state(_info, fresh=False):
+        if not nested:
+            nested.append(eh.emit(
+                "mood_change",
+                sim_info=info,
+                now=100.0,
+            ))
+        return _decision_state()
 
-    monkeypatch.setattr(eh.http_client, "post_tools_result", fake_tools_result)
-    def fake_execute(calls, **_kwargs):
-        captured["dispatch_id"] = calls[0]["id"]
-        return {calls[0]["id"]: dict(fresh)}
+    monkeypatch.setattr(eh.decision_snapshot, "capture", capture_state)
 
-    monkeypatch.setattr(eh.tool_executor, "execute_batch", fake_execute)
-    body = eh._build_event(
+    assert eh.emit("heartbeat", sim_info=info, now=100.0)
+    assert nested == [False]
+    assert [(item[0], lane) for item, lane in scheduled] == [
+        ("heartbeat", "routine"),
+    ]
+
+
+def test_queue_idle_delivery_is_terminal_exactly_once_across_competing_paths(
+        monkeypatch):
+    scheduled = []
+    delivered = []
+    monkeypatch.setattr(
+        eh._EVENT_SCHEDULER,
+        "submit",
+        lambda item, lane: scheduled.append((item, lane)) or True,
+    )
+
+    assert eh.emit(
         "queue_idle",
-        {"caused_by": "previous"},
-        {"player_id": "player-00000000000000000000000000000001", "sim_id": "1"},
-        _context(),
-        _snapshot(),
-        _healthy_mod_health(1),
+        sim_info=_Info("1"),
+        now=100.0,
+        delivered=delivered.append,
+    )
+    completion = scheduled[0][0][4]
+    gate = threading.Barrier(3)
+    workers = [
+        threading.Thread(
+            target=lambda value=value: (gate.wait(), completion(value)),
+        )
+        for value in (True, False)
+    ]
+    for worker in workers:
+        worker.start()
+    gate.wait()
+    for worker in workers:
+        worker.join(1)
+
+    assert len(delivered) == 1
+
+
+def capture_current(body):
+    return eh.capture.is_current_request(
+        body["scope"]["sim_id"],
+        1,
+        body["capture_session_id"],
+        body["capture_sequence"],
+        body["event_id"],
     )
 
-    eh._emit_worker("queue_idle", body, sim_info=_Info("1"))
 
-    assert captured["result"]["request_id"] == body["event_id"]
-    assert captured["result"]["results"] == {"00000000-0000-4000-8000-000000000001": fresh}
-    assert captured["dispatch_id"] == "00000000-0000-4000-8000-000000000001"
+def test_newer_chat_publication_revokes_an_inflight_event_response(monkeypatch):
+    info = _Info("1")
+    body = _event_body()
+    entered = threading.Event()
+    release = threading.Event()
+    outcome = []
 
+    def post_event(_body):
+        entered.set()
+        assert release.wait(1)
+        return _wire_response(body["event_id"], [])
 
-def test_emit_worker_does_not_fabricate_a_menu_for_a_busy_result(monkeypatch):
-    captured = {}
-    monkeypatch.setattr(
-        eh.http_client,
-        "post_event",
-        lambda request: _wire_response(request["event_id"], [{
-            "id": "00000000-0000-4000-8000-000000000001",
-            "name": "act",
-            "args": {"action_id": "cook", "reason": "hungry", "preempt": False},
-        }]),
+    monkeypatch.setattr(eh.http_client, "post_event", post_event)
+    worker = threading.Thread(target=lambda: outcome.append(
+        eh._emit_worker(
+            "heartbeat", body, info, 1, None, _committed(),
+        )
+    ))
+    worker.start()
+    assert entered.wait(1)
+    chat_request = "00000000-0000-4000-8000-000000000503"
+    chat_identity = eh.capture.publish(
+        "1", 1, chat_request, lambda _identity, _committed: True,
     )
+    chat = eh.tool_executor.submit_response(
+        _wire_response(chat_request, []),
+        chat_request,
+        sim_info=info,
+        generation=1,
+        control_epoch=_CONTROL_EPOCH,
+        **chat_identity,
+    )
+    release.set()
+    worker.join(1)
+
+    assert chat.wait()["request_id"] == chat_request
+    assert outcome == [False]
+
+
+def test_event_capture_stops_immediately_when_the_zone_session_is_cleared(monkeypatch):
+    scheduled = []
     monkeypatch.setattr(
-        eh.http_client,
-        "post_tools_result",
-        lambda body: (
-            captured.setdefault("result", body)
-                and _wire_response(body["request_id"], [], body["results"])
+        eh._EVENT_SCHEDULER,
+        "submit",
+        lambda item, lane: scheduled.append((item, lane)) or True,
+    )
+    assert eh.capture.clear(1)
+
+    assert eh.emit("queue_idle", sim_info=_Info("1"), now=100.0) is False
+    assert scheduled == []
+
+
+def test_queue_idle_requests_a_fresh_snapshot_while_other_events_use_the_ttl(monkeypatch):
+    captures = []
+    _project_enabled("41", "42")
+    monkeypatch.setattr(
+        eh.decision_snapshot,
+        "capture",
+        lambda info, fresh=False: (
+            captures.append((info.sim_id, fresh)) or _decision_state()
         ),
     )
     monkeypatch.setattr(
-        eh.tool_executor,
-        "execute_batch",
-        lambda calls, **_kw: {calls[0]["id"]: {"status": "acted"}},
+        eh.http_client,
+        "post_event",
+        lambda body: _wire_response(body["event_id"], []),
     )
+
+    assert eh.emit("queue_idle", sim_info=_Info("41"), now=100.0) is True
+    assert eh.emit("mood_change", sim_info=_Info("42"), now=100.0) is True
+    assert captures == [(41, True), (42, False)]
+
+
+def test_emit_worker_hands_the_exact_response_to_settlement_without_waiting(
+        monkeypatch):
     body = _event_body()
+    response = _wire_response(body["event_id"], [{
+        "id": "00000000-0000-4000-8000-000000000001",
+        "name": "act",
+        "args": {"action_id": _WAIT_WIRE_ID, "reason": "", "preempt": False},
+    }])
+    submitted = {}
+    delivered = []
+    info = _Info("1")
+    monkeypatch.setattr(eh.http_client, "post_event", lambda _body: response)
 
-    eh._emit_worker("heartbeat", body, sim_info=_Info("1"))
+    def submit(received, request_id, **kwargs):
+        submitted.update(response=received, request_id=request_id, **kwargs)
+        return object()
 
-    assert captured["result"]["results"]["00000000-0000-4000-8000-000000000001"] == {"status": "acted"}
-    assert "available_actions" not in captured["result"]["results"]["00000000-0000-4000-8000-000000000001"]
+    monkeypatch.setattr(eh.tool_executor, "submit_response", submit)
+
+    assert eh._emit_worker(
+        "heartbeat", body, info, 1, delivered.append, _committed(),
+    ) is True
+    completed = submitted.pop("completed")
+    assert submitted == {
+        "response": response,
+        "request_id": body["event_id"],
+        "sim_info": info,
+        "generation": 1,
+        "control_epoch": _CONTROL_EPOCH,
+        "capture_session_id": body["capture_session_id"],
+        "capture_sequence": body["capture_sequence"],
+    }
+    assert delivered == []
+
+    completed({}, None)
+    assert delivered == [True]
+
+
+def test_emit_worker_waits_for_publication_commit_before_http(monkeypatch):
+    body = _event_body()
+    committed = threading.Event()
+    posted = threading.Event()
+    outcome = []
+    monkeypatch.setattr(
+        eh.http_client,
+        "post_event",
+        lambda request: (
+            posted.set() or _wire_response(request["event_id"], [])
+        ),
+    )
+    worker = threading.Thread(
+        target=lambda: outcome.append(eh._emit_worker(
+            "heartbeat",
+            body,
+            _Info("1"),
+            1,
+            None,
+            committed,
+        )),
+    )
+    worker.start()
+
+    assert not posted.wait(0.05)
+    committed.set()
+    worker.join(1)
+
+    assert outcome == [True]
+    assert posted.is_set()
 
 
 def test_emit_worker_does_not_acknowledge_a_200_error_envelope(monkeypatch):
@@ -324,64 +782,23 @@ def test_emit_worker_does_not_acknowledge_a_200_error_envelope(monkeypatch):
         lambda request: _wire_response(request["event_id"], [{
             "id": "00000000-0000-4000-8000-000000000001",
             "name": "act",
-            "args": {"action_id": "wait", "reason": "", "preempt": False},
+            "args": {"action_id": _WAIT_WIRE_ID, "reason": "", "preempt": False},
         }]),
     )
     attempted = []
     monkeypatch.setattr(
         eh.tool_executor,
-        "run_response_loop",
+        "submit_response",
         lambda *_args, **_kwargs: attempted.append(True) or (_ for _ in ()).throw(
             eh.http_client.ControlPlaneError("not settled")
         ),
     )
 
-    eh._emit_worker("heartbeat", _event_body(), _Info("1"))
+    assert eh._emit_worker(
+        "heartbeat", _event_body(), _Info("1"), 1, None, _committed(),
+    ) is False
 
     assert attempted == [True]
-
-
-def test_emit_worker_posts_captured_result_if_zone_changes_during_tool_execution(monkeypatch):
-    state = {"generation": 7}
-    posted = []
-    monkeypatch.setattr(
-        eh.http_client,
-        "post_event",
-        lambda request: _wire_response(request["event_id"], [{
-            "id": "00000000-0000-4000-8000-000000000001",
-            "name": "act",
-            "args": {"action_id": "wait", "reason": "", "preempt": False},
-        }]),
-    )
-    monkeypatch.setattr(
-        eh.tool_executor,
-        "execute_batch",
-        lambda calls, **_kw: state.update(generation=8)
-            or {calls[0]["id"]: {"status": "failed"}},
-    )
-    monkeypatch.setattr(eh.game_thread, "generation", lambda: state["generation"])
-    monkeypatch.setattr(
-        eh.http_client,
-        "post_tools_result",
-        lambda body: (
-            posted.append(body)
-                or _wire_response(body["request_id"], [], body["results"])
-        ),
-    )
-    body = _event_body()
-
-    eh._emit_worker("heartbeat", body, sim_info=_Info("1"), zone_generation=7)
-
-    assert posted == [{
-        "request_id": body["event_id"],
-        "results": {"00000000-0000-4000-8000-000000000001": {"status": "failed"}},
-    }]
-
-
-def test_driven_returns_only_the_explicit_roster():
-    household = [_Info("1"), _Info("2"), _Info("3")]
-    eh.configure(driven_sims=lambda: household)
-    assert eh.driven() == household
 
 
 def test_empty_or_unreadable_roster_has_no_selected_sim_fallback():
@@ -394,12 +811,14 @@ def test_empty_or_unreadable_roster_has_no_selected_sim_fallback():
 
 def test_emit_all_reaches_every_explicitly_driven_sim():
     household = [_Info("1"), _Info("2"), _Info("3")]
+    _project_enabled("1", "2", "3")
     eh.configure(driven_sims=lambda: household)
     assert eh.emit_all("heartbeat", now=500.0) == 3
 
 
 def test_emit_all_keeps_going_when_one_sim_fails(monkeypatch):
     household = [_Info("1"), _Info("2"), _Info("3")]
+    _project_enabled("1", "2", "3")
     eh.configure(driven_sims=lambda: household)
     real = eh.emit
 
@@ -436,27 +855,80 @@ def _descriptor():
     return {"id": "wave", "label": "Wave", "category": "Social", "target": "someone"}
 
 
+def _installed_world_wrapper(monkeypatch):
+    aop_module = types.ModuleType("interactions.aop")
+    aop_module.AffordanceObjectPair = type("AffordanceObjectPair", (), {})
+    monkeypatch.setitem(sys.modules, "interactions.aop", aop_module)
+    captured = {}
+
+    def inject_to(target, name):
+        assert target is aop_module.AffordanceObjectPair
+        assert name == "execute_interaction"
+
+        def decorate(wrapper):
+            captured["wrapper"] = wrapper
+            return wrapper
+
+        return decorate
+
+    monkeypatch.setattr(eh._injector, "inject_to", inject_to)
+    assert eh.install() is True
+    return captured["wrapper"]
+
+
 def test_model_interaction_is_visible_to_other_driven_sims(monkeypatch):
     actor, witness = _WorldSim("Actor"), _WorldSim("Witness")
     actor_info, witness_info = _Info("1", actor), _Info("2", witness)
     eh.configure(driven_sims=lambda: [actor_info, witness_info])
-    monkeypatch.setattr(eh, "_describe", lambda *_a: _descriptor())
+    described = []
+    monkeypatch.setattr(
+        eh.dynamic_actions,
+        "describe_executed",
+        lambda interaction: described.append(interaction) or _descriptor(),
+    )
     emitted = []
     monkeypatch.setattr(eh, "emit", lambda etype, **kw: emitted.append((etype, kw)) or True)
 
     # Model pushes are user-directed in the game (`is_autonomous=False`), but remain world events
     # for the other lives sharing that world. The actor does not perceive its own act twice.
-    eh._notice_interaction(_Interaction(actor, autonomous=False))
+    interaction = _Interaction(actor, autonomous=False)
+    eh._notice_interaction(interaction)
 
+    assert described == [interaction]
     assert [call[1]["sim_info"].sim_id for call in emitted] == [2]
     assert emitted[0][1]["payload"]["autonomous"] is False
+
+
+def test_private_capability_envelope_is_not_a_world_event(monkeypatch):
+    actor, witness = _WorldSim("Actor"), _WorldSim("Witness")
+    actor_info, witness_info = _Info("1", actor), _Info("2", witness)
+    eh.configure(driven_sims=lambda: [actor_info, witness_info])
+    private_affordance = types.SimpleNamespace(guid64=123)
+    emitted = []
+    monkeypatch.setattr(eh, "emit", lambda *_args, **_kwargs: emitted.append(True))
+    interaction = _Interaction(actor, autonomous=False)
+    interaction.affordance = private_affordance
+    parameters = {"_sims4ai_operation": object()}
+    interaction.aop = types.SimpleNamespace(
+        affordance=private_affordance,
+        target=None,
+        interaction_parameters=parameters,
+    )
+    interaction.context = object()
+    interaction.interaction_parameters = parameters
+
+    assert eh.dynamic_actions.describe_executed(interaction) is None
+
+    eh._notice_interaction(interaction)
+
+    assert emitted == []
 
 
 def test_world_interaction_is_visible_to_every_nearby_driven_sim(monkeypatch):
     world_actor = _WorldSim("Neighbor")
     driven = [_Info("1", _WorldSim("One")), _Info("2", _WorldSim("Two"))]
     eh.configure(driven_sims=lambda: driven)
-    monkeypatch.setattr(eh, "_describe", lambda *_a: {
+    monkeypatch.setattr(eh.dynamic_actions, "describe_executed", lambda *_a: {
         **_descriptor(), "label": "Fire Emergency Death Starvation", "category": "Emergency",
     })
     emitted = []
@@ -477,19 +949,7 @@ def test_world_interaction_is_visible_to_every_nearby_driven_sim(monkeypatch):
 
 
 def test_world_hook_observes_only_after_original_succeeds(monkeypatch):
-    aop_module = types.ModuleType("interactions.aop")
-    aop_module.AffordanceObjectPair = type("AffordanceObjectPair", (), {})
-    monkeypatch.setitem(sys.modules, "interactions.aop", aop_module)
-    captured = {}
-
-    def fake_inject_to(_target, _name):
-        def decorate(wrapper):
-            captured["wrapper"] = wrapper
-            return wrapper
-        return decorate
-
-    monkeypatch.setattr(eh._injector, "inject_to", fake_inject_to)
-    assert eh.install() is True
+    wrapper = _installed_world_wrapper(monkeypatch)
     interaction = _Interaction(_WorldSim("Actor"), autonomous=True)
     sequence = []
     monkeypatch.setattr(eh, "_notice_interaction", lambda seen: sequence.append(("notice", seen)))
@@ -498,33 +958,22 @@ def test_world_hook_observes_only_after_original_succeeds(monkeypatch):
         sequence.append(("original", args))
         return "executed"
 
-    assert captured["wrapper"](succeeds, interaction) == "executed"
+    assert wrapper(succeeds, interaction) == "executed"
     assert [kind for kind, _value in sequence] == ["original", "notice"]
 
     sequence.clear()
-    assert captured["wrapper"](lambda *_a: False, interaction) is False
+    assert wrapper(lambda *_a: False, interaction) is False
     assert sequence == []
 
 
 def test_world_hook_handler_failure_is_reported_without_breaking_the_act(monkeypatch):
-    aop_module = types.ModuleType("interactions.aop")
-    aop_module.AffordanceObjectPair = type("AffordanceObjectPair", (), {})
-    monkeypatch.setitem(sys.modules, "interactions.aop", aop_module)
-    captured = {}
-
-    def fake_inject_to(_target, _name):
-        def decorate(wrapper):
-            captured["wrapper"] = wrapper
-            return wrapper
-        return decorate
-
-    monkeypatch.setattr(eh._injector, "inject_to", fake_inject_to)
-    assert eh.install() is True
+    wrapper = _installed_world_wrapper(monkeypatch)
     monkeypatch.setattr(
         eh, "_notice_interaction", lambda _seen: (_ for _ in ()).throw(RuntimeError("bad hook")),
     )
 
-    assert captured["wrapper"](lambda *_a: "executed", _Interaction(_WorldSim("A"), True)) == "executed"
+    interaction = _Interaction(_WorldSim("A"), True)
+    assert wrapper(lambda *_a: "executed", interaction) == "executed"
     snapshot = eh.installation_health()
     assert snapshot["installed"] is True
     assert snapshot["healthy"] is False
@@ -536,168 +985,36 @@ def test_emit_queue_idle_tags_each_dispatch_for_causal_dedupe(monkeypatch):
     monkeypatch.setattr(
         eh,
         "emit",
-        lambda etype, payload=None, sim_info=None, now=None, urgent=False, dedupe_key=None:
+        lambda etype, payload=None, sim_info=None, now=None, urgent=False, dedupe_key=None,
+        delivered=None:
             calls.append((etype, payload, sim_info, urgent, dedupe_key)) or True,
     )
     info = _Info("1")
-    eh.emit_queue_idle(sim_info=info, caused_by="00000000-0000-4000-8000-000000000011", caused_by_label="Take Shower")
-    eh.emit_queue_idle(sim_info=info, caused_by="00000000-0000-4000-8000-000000000012", caused_by_label="Take Shower")
-    eh.emit_queue_idle(sim_info=info, caused_by="00000000-0000-4000-8000-000000000011", caused_by_label="Take Shower")
-    assert [call[4] for call in calls] == [
-        "queue_idle:00000000-0000-4000-8000-000000000011", "queue_idle:00000000-0000-4000-8000-000000000012", "queue_idle:00000000-0000-4000-8000-000000000011",
-    ]
-    assert calls[0] == (
+    dispatch_id = "00000000-0000-4000-8000-000000000011"
+    assert eh.emit_queue_idle(
+        sim_info=info, caused_by=dispatch_id, caused_by_label="Take Shower",
+    )
+    assert calls == [(
         "queue_idle",
-        {"caused_by": "00000000-0000-4000-8000-000000000011", "caused_by_label": "Take Shower"},
+        {"caused_by": dispatch_id, "caused_by_label": "Take Shower"},
         info,
         False,
-        "queue_idle:00000000-0000-4000-8000-000000000011",
-    )
+        f"queue_idle:{dispatch_id}",
+    )]
 
     body = _event_body(
-        "queue_idle", calls[0][1], {"player_id": "player-00000000000000000000000000000001", "sim_id": "1"},
+        "queue_idle", calls[0][1], {"player_id": _PLAYER_ID, "sim_id": "1"},
         dedupe_key=calls[0][4],
     )
-    assert body["dedupe_key"] == "queue_idle:00000000-0000-4000-8000-000000000011"
-    assert body["payload"]["caused_by"] == "00000000-0000-4000-8000-000000000011"
-
-
-def test_finish_callback_wakes_once_after_queue_settles_idle(monkeypatch):
-    import ai_sim_mod.available_actions as aa
-    from ai_sim_mod import dispatch_coordinator
-
-    emitted = []
-    dispatch_coordinator.reset_for_test()
-    registered = {}
-    from interactions.interaction_finisher import FinishingType
-    class IdleQueue:
-        running = None
-
-        def __len__(self):
-            return 0
-
-    idle_sim = types.SimpleNamespace(queue=IdleQueue())
-    info = _Info("1", idle_sim)
-    monkeypatch.setattr(aa, "_is_idle", lambda _sim: True)
-    monkeypatch.setattr(aa.game_thread, "generation", lambda: 1)
-    monkeypatch.setattr(aa.game_thread, "submit", lambda job, generation=None: job() or True)
-    monkeypatch.setattr(
-        eh,
-        "emit_queue_idle",
-        lambda sim_info=None, caused_by=None, caused_by_label=None:
-            emitted.append((sim_info, caused_by, caused_by_label)) or True,
-    )
-
-    class Interaction:
-        finishing_type = FinishingType.NATURAL
-
-        def register_on_finishing_callback(self, callback):
-            registered["callback"] = callback
-
-        def unregister_on_finishing_callback(self, callback):
-            registered.setdefault("unregistered", []).append(callback)
-
-    aa._wire_finish_callback(
-        types.SimpleNamespace(interaction=Interaction()), info, "00000000-0000-4000-8000-000000000042", "Take Shower"
-    )
-    registered["callback"](object())
-    registered["callback"](object())
-    assert emitted == []
-    assert registered["unregistered"] == [registered["callback"]]
-    dispatch_coordinator.acknowledge("00000000-0000-4000-8000-000000000042", has_menu=False)
-    dispatch_coordinator.poll_on_sim_thread(1)
-
-    assert emitted == [(info, "00000000-0000-4000-8000-000000000042", "Take Shower")]
-
-
-def test_finish_callback_fails_closed_for_cancellation_or_unknown_outcome(monkeypatch):
-    import ai_sim_mod.available_actions as aa
-    from ai_sim_mod import dispatch_coordinator
-
-    dispatch_coordinator.reset_for_test()
-    callbacks = []
-    unregistered = []
-    emitted = []
-    from interactions.interaction_finisher import FinishingType
-    monkeypatch.setattr(aa.game_thread, "generation", lambda: 1)
-    monkeypatch.setattr(aa.game_thread, "submit", lambda job, generation=None: job() or True)
-    monkeypatch.setattr(
-        eh, "emit_queue_idle", lambda **kwargs: emitted.append(kwargs) or True,
-    )
-
-    class Interaction:
-        def __init__(self, finishing_type):
-            self.finishing_type = finishing_type
-
-        def register_on_finishing_callback(self, callback):
-            callbacks.append(callback)
-
-        def unregister_on_finishing_callback(self, callback):
-            unregistered.append(callback)
-
-    info = _Info("1", types.SimpleNamespace(queue=types.SimpleNamespace(running=None)))
-    for dispatch_id, finishing_type in (
-            ("00000000-0000-4000-8000-0000000000ca", FinishingType.CANCELED),
-            ("00000000-0000-4000-8000-0000000000dd", object())):
-        aa._wire_finish_callback(
-            types.SimpleNamespace(interaction=Interaction(finishing_type)),
-            info, dispatch_id, "Take Shower",
-        )
-
-    callbacks[0](object())
-    callbacks[0](object())
-    callbacks[1](object())
-    dispatch_coordinator.acknowledge("00000000-0000-4000-8000-0000000000ca", has_menu=False)
-    dispatch_coordinator.acknowledge("00000000-0000-4000-8000-0000000000dd", has_menu=False)
-
-    assert emitted == []
-    assert unregistered == callbacks
-    assert dispatch_coordinator.register("00000000-0000-4000-8000-0000000000ca", info, "Retry", 1) is True
-    assert dispatch_coordinator.register("00000000-0000-4000-8000-0000000000dd", info, "Retry", 1) is True
-
-
-def test_finish_callback_degrades_without_an_exact_interaction_callback_contract():
-    import ai_sim_mod.available_actions as aa
-
-    aa._wire_finish_callback(types.SimpleNamespace(interaction=None), _Info("1"), "a", "Action")
-    aa._wire_finish_callback(object(), _Info("1"), "a", "Action")
-    aa._wire_finish_callback(
-        types.SimpleNamespace(interaction=types.SimpleNamespace(
-            register_on_finishing_callback=lambda _callback: None,
-        )), _Info("1"), "a", "Action",
-    )
-
-
-def test_falsey_execute_result_is_not_reported_as_an_observed_act(monkeypatch):
-    aop_module = types.ModuleType("interactions.aop")
-    aop_module.AffordanceObjectPair = type("AffordanceObjectPair", (), {})
-    monkeypatch.setitem(sys.modules, "interactions.aop", aop_module)
-    captured = {}
-
-    def fake_inject_to(_target, _name):
-        def decorate(wrapper):
-            captured["wrapper"] = wrapper
-            return wrapper
-        return decorate
-
-    monkeypatch.setattr(eh._injector, "inject_to", fake_inject_to)
-    assert eh.install() is True
-    noticed = []
-    monkeypatch.setattr(eh, "_notice_interaction", noticed.append)
-
-    class FalseyResult:
-        def __bool__(self):
-            return False
-
-    assert not captured["wrapper"](lambda *_a: FalseyResult(), object())
-    assert noticed == []
+    assert body["dedupe_key"] == f"queue_idle:{dispatch_id}"
+    assert body["payload"]["caused_by"] == dispatch_id
 
 
 def test_driven_sim_perceives_its_own_engine_autonomy(monkeypatch):
     actor = _WorldSim("Actor")
     actor_info = _Info("1", actor)
     eh.configure(driven_sims=lambda: [actor_info])
-    monkeypatch.setattr(eh, "_describe", lambda *_a: _descriptor())
+    monkeypatch.setattr(eh.dynamic_actions, "describe_executed", lambda *_a: _descriptor())
     emitted = []
     monkeypatch.setattr(eh, "emit", lambda etype, **kw: emitted.append((etype, kw)) or True)
 

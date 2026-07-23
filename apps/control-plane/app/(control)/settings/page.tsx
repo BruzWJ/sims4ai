@@ -6,9 +6,8 @@
  *      set a key".
  *   2. The API key the in-game mod authenticates with. This is the one that scopes Sims to you.
  *
- * Both are per-USER, not global: `sim.user_setting` is keyed by the better-auth id, and a minted
- * key carries that same id as its Unkey `identity.externalId`. That join is what makes a Sim the
- * human configured here the same Sim the mod is allowed to drive.
+ * Both are per-user: `sim.user_setting` is keyed by `auth.user.id`, which is also carried by each
+ * minted API-key row and used to scope the Sims the mod may drive.
  */
 'use client'
 

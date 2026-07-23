@@ -4,6 +4,7 @@ import type { NewAgentState } from '../agent'
 import type { SimConfig } from '../control'
 import type {
   DecisionRecord as OperationalDecisionRecord,
+  ExecutionFence,
   IngressClaim,
   IngressSettlement,
   ScheduleReservation,
@@ -14,60 +15,38 @@ import {
   decideEvent,
   deriveDedupeKey,
   gameEventSchema,
+  isNoSimEvent,
   projectStateChange,
   resolveConfig,
   type DecideDeps,
   type DecidePorts,
   type EventResponseBody,
+  type OperationalGameEvent,
 } from '../decide'
-import { LlmCapacityExhaustedError, type CallMeta, type GenerateResult } from '../llm'
+import { LlmCapacityExhaustedError } from '../llm'
 import { BufferedRecorder } from '../recording/buffered'
-import type { DecisionRecord, LlmCallRecord, ResearchRecord } from '../recording/models'
+import type { DecisionRecord, LlmCallRecord } from '../recording/models'
 import type { RecordSink } from '../recording/sink'
-import { QueueRecorder, type Recorder } from '../recording/writer'
+import { QueueRecorder } from '../recording/writer'
 import { createRequestDeadline } from '../request-deadline'
-import { GAME_EVENT } from './game-event.fixture'
+import {
+  CAPTURE_SEQUENCE,
+  CAPTURE_SESSION_ID,
+  EAT,
+  GAME_EVENT,
+  NAP,
+  SELL_APPLE,
+  availableActions,
+  gameEvent,
+} from './game-event.fixture'
+import { replyWithMeta } from './llm.fixture'
+import { MemoryRecorder } from './recorder.fixture'
 
-class FakeRecorder implements Recorder {
-  readonly enabled = true
-  readonly records: ResearchRecord[] = []
-  emit(record: ResearchRecord): void { this.records.push(record) }
-  stats() {
-    return {
-      queued: 0, written: 0, dropped: 0, failed: 0, pending: 0,
-      running: false, startError: null,
-    }
-  }
-  async start(): Promise<void> {}
-  async close(): Promise<void> {}
-}
-
-const META: CallMeta = {
-  provider: 'openrouter',
-  model: 'served/model',
-  generationId: 'generation-1',
-  finishReason: 'stop',
-  latencyMs: 10,
-  attempt: 1,
-  usage: {
-    promptTokens: 20,
-    completionTokens: 5,
-    totalTokens: 25,
-    reasoningTokens: 0,
-    cachedPromptTokens: 0,
-  },
+const reply = replyWithMeta({
   costUsd: '0.00002',
-  reasoningText: null,
   rawUsage: { cost: '0.00002' },
-}
-
-const reply = (over: Partial<GenerateResult> = {}): GenerateResult => ({
-  text: 'I let this moment pass.',
-  toolCalls: [],
-  rawResponse: { id: 'raw-1' },
-  meta: META,
-  ...over,
 })
+const SERVE_FOOD_ID = 'f'.repeat(64)
 
 const simConfig = (over: Partial<SimConfig> = {}): SimConfig => ({
   userId: 'user-1',
@@ -77,6 +56,10 @@ const simConfig = (over: Partial<SimConfig> = {}): SimConfig => ({
   householdId: 'house-1',
   householdName: 'Goth',
   status: 'enabled',
+  controlEpoch: 0,
+  admittedCaptureSessionId: null,
+  admittedCaptureSequence: null,
+  admittedRequestId: null,
   provider: 'openrouter',
   model: 'requested/model',
   maxLlmCallsPerHour: null,
@@ -96,92 +79,44 @@ const simConfig = (over: Partial<SimConfig> = {}): SimConfig => ({
   ...over,
 })
 
-const EAT = {
-  id: 'eat', label: 'Eat Leftovers', target: 'Fridge',
-  category: 'object', commodities: ['hunger'], social: false,
-}
-const NAP = {
-  id: 'nap', label: 'Nap', target: 'Bed',
-  category: 'object', commodities: ['energy'], social: false,
-}
-const DRINK_PLASMA = {
-  id: 'drink-plasma', label: 'Drink Plasma', target: 'Plasma Pack',
-  category: 'object', commodities: ['vampire_power'], social: false,
-}
-
-const baseSimContext: Record<string, unknown> = {
-  sim_name: 'Bella',
-  age: 'Age.TEEN',
-  mood: { name: 'Fine', intensity: 0 },
-  needs: { hunger: 60, energy: 60 },
-  traits: [],
-  skills: {},
-  relationships: [],
-  career: null,
-  location: { current: 'area 1' },
-  on_lot: true,
-  is_idle: true,
-  world: { day: 3, sim_time: '09:00', abs_ticks: 42, game_speed: 1 },
-}
-
-const event = (over: Record<string, unknown> = {}): Record<string, unknown> => {
-  const contextOverride = typeof over['sim_context'] === 'object'
-      && over['sim_context'] !== null && !Array.isArray(over['sim_context'])
-    ? over['sim_context'] as Record<string, unknown>
-    : {}
-  const worldOverride = typeof contextOverride['world'] === 'object'
-      && contextOverride['world'] !== null && !Array.isArray(contextOverride['world'])
-    ? contextOverride['world'] as Record<string, unknown>
-    : {}
-  return {
-    event_id: '00000000-0000-4000-8000-000000000401',
-    type: 'queue_idle',
-    scope: { player_id: 'player-00000000000000000000000000000001', sim_id: '1' },
-    ts: 1_700_000_000,
-    game_time: { sim_day: 3, sim_hour: 9, abs_ticks: 42 },
-    on_lot: true,
-    game_speed: 1,
-    urgent: false,
-    payload: {},
-    available_actions: [EAT, NAP],
-    available_actions_health: { status: 'ready', reasons: [] },
-    mod_health: {
-      zone_generation: 1,
-      active: true,
-      healthy: true,
-      components: {
-        world_hook: { installed: true, healthy: true, errors: [] },
-        state_bus: {
-          zone_generation: 1,
-          installed: true,
-          healthy: true,
-          required_members: ['BuffBeganEvent'],
-          registered_members: ['BuffBeganEvent'],
-          missing_members: [],
-          counters: { handled: 0, emitted: 0, filtered: 0 },
-          errors: [],
-        },
-        heartbeat: { installed: true, healthy: true, errors: [] },
-      },
-      player_identity: {
-        healthy: true, source: 'account_id', path: 'client.account.id', error: null,
-      },
-      errors: [],
-    },
+const event = (over: Record<string, unknown> = {}): OperationalGameEvent => gameEvent({
+    available_actions: availableActions([EAT, NAP]),
     ...over,
-    sim_context: {
-      ...baseSimContext,
-      ...contextOverride,
-      world: { ...(baseSimContext['world'] as Record<string, unknown>), ...worldOverride },
-    },
-  }
-}
+  }) as OperationalGameEvent
+
+const executionFence = (
+  over: Partial<ExecutionFence> = {},
+): ExecutionFence => ({
+  scope: ['player-00000000000000000000000000000001', '1'],
+  controlEpoch: 0,
+  captureSessionId: CAPTURE_SESSION_ID,
+  captureSequence: CAPTURE_SEQUENCE,
+  requestId: GAME_EVENT.event_id,
+  ...over,
+})
+
+const ingressClaim = (
+  over: Partial<IngressClaim> = {},
+): IngressClaim => ({
+  kind: 'event',
+  userId: 'user-1',
+  playerId: 'player-00000000000000000000000000000001',
+  simId: '1',
+  requestId: GAME_EVENT.event_id,
+  requestHash: 'a'.repeat(64),
+  captureSessionId: CAPTURE_SESSION_ID,
+  captureSequence: CAPTURE_SEQUENCE,
+  controlEpoch: 0,
+  token: '00000000-0000-4000-8000-000000000402',
+  ...over,
+})
 
 const scheduleReservation = (
   over: Partial<ScheduleReservation> = {},
 ): ScheduleReservation => ({
   workId: '01900000-0000-7000-8000-000000000100',
   claimToken: '01900000-0000-7000-8000-000000000101',
+  fence: executionFence(),
   lane: 'memory',
   kind: 'memory_period',
   phase: 'generate',
@@ -208,7 +143,7 @@ interface Harness {
   deps: DecideDeps
   ports: DecidePorts
   log: string[]
-  recorder: FakeRecorder
+  recorder: MemoryRecorder
   parked: () => NewAgentState | null
   operational: () => OperationalDecisionRecord[]
 }
@@ -218,11 +153,10 @@ function harness(
   config: SimConfig = simConfig(),
 ): Harness {
   const log: string[] = []
-  const recorder = new FakeRecorder()
+  const recorder = new MemoryRecorder()
   const operational: OperationalDecisionRecord[] = []
   let parkedState: NewAgentState | null = null
   const base: DecidePorts = {
-    verifyOwnership: async () => ({ ok: true }),
     getSim: async () => config,
     providerCredential: async () => 'secret',
     prepareSchedules: async () => ({
@@ -233,13 +167,14 @@ function harness(
       soulReflectionAtTicks: config.soulReflectionAtTicks ?? 0,
       soul: config.soul,
     }),
-    reserveScheduledWork: async (_scope, nowTicks, options) => {
+    reserveScheduledWork: async (fence, nowTicks, options) => {
       const stageDue = options.observedStage !== null && config.memoryStage !== null
         && options.observedStage > config.memoryStage
       const needsFinal = stageDue && config.stageStartTicks !== null
         && nowTicks - config.stageStartTicks >= options.memoryIntervalTicks
       const stage = stageDue
         ? scheduleReservation({
+          fence,
           lane: 'stage',
           kind: 'stage_transition',
           phase: needsFinal ? 'final_period' : 'stage_summary',
@@ -258,6 +193,7 @@ function harness(
       const memory = stage === null
         && (config.memoryWindowStartTicks ?? nowTicks) + options.memoryIntervalTicks <= nowTicks
         ? scheduleReservation({
+          fence,
           windowStartTicks: config.memoryWindowStartTicks ?? nowTicks,
           windowEndTicks: nowTicks,
           inputStartTicks: config.memoryWindowStartTicks ?? nowTicks,
@@ -271,6 +207,7 @@ function harness(
         || aspirationStageWorkId !== null
       const soul = soulDue
         ? scheduleReservation({
+          fence,
           workId: '01900000-0000-7000-8000-000000000200',
           claimToken: '01900000-0000-7000-8000-000000000201',
           lane: 'soul',
@@ -287,17 +224,17 @@ function harness(
     releaseScheduledWork: async () => {},
     commitMemoryWork: async () => true,
     commitSoulWork: async () => true,
-    commitStageFinalPeriod: async (_scope, reservation) => ({
+    commitStageFinalPeriod: async (reservation) => ({
       ...reservation,
       phase: 'stage_summary',
     }),
-    advanceStageAfterMemory: async (_scope, reservation) => ({
+    advanceStageAfterMemory: async (reservation) => ({
       ...reservation,
       phase: 'stage_summary',
     }),
     commitStageWork: async () => true,
     loadMemories: async () => [],
-    recordModHealth: async () => {},
+    recordModHealth: async () => true,
     claim: async () => 'ok',
     acquireLease: async () => true,
     releaseLease: async () => {},
@@ -310,18 +247,10 @@ function harness(
     recentActionIds: async () => [],
     consecutiveSameAction: async () => 0,
     noteDecision: async (_scope, record) => { operational.push(record) },
-    tryBeginLlmAttempt: async () => '1',
-    finishLlmAttempt: async () => {},
     secondsSinceLastDecision: async () => null,
     recentLife: async () => [],
     lifetimeSpend: async () => '0',
-    generate: async (_provider, options) => {
-      const attemptId = await options.beginAttempt({
-        provider: 'openrouter', model: 'model-a', providerConfigDigest: 'p'.repeat(64),
-        runConfigDigest: options.runConfigDigest, retryOrdinal: 1,
-      })
-      if (attemptId === null) throw new LlmCapacityExhaustedError(0)
-      await options.finishAttempt(attemptId, 'ok', null)
+    generate: async () => {
       return reply()
     },
   }
@@ -344,17 +273,24 @@ function harness(
       recorder,
       tenant: { userId: 'user-1' },
       deadline: createRequestDeadline(60_000),
+      ingress: ingressClaim(),
     },
   }
 }
 
 const wire = (result: Awaited<ReturnType<typeof decideEvent>>): EventResponseBody =>
   result.body as EventResponseBody
-const firstAct = (result: Awaited<ReturnType<typeof decideEvent>>) => {
-  const call = wire(result).tool_calls[0]
-  if (call?.name !== 'act') throw new Error('expected act dispatch')
-  return call
-}
+const admittedDeps = (h: Harness, admitted: OperationalGameEvent): DecideDeps => ({
+  ...h.deps,
+  ingress: ingressClaim({
+    requestId: admitted.event_id,
+    controlEpoch: admitted.control_epoch,
+    captureSessionId: admitted.capture_session_id,
+    captureSequence: admitted.capture_sequence,
+    playerId: admitted.scope.player_id,
+    simId: admitted.scope.sim_id,
+  }),
+})
 const decisions = (h: Harness): DecisionRecord[] => h.recorder.records.filter(
   (record): record is DecisionRecord => record.kind === 'decision',
 )
@@ -365,7 +301,7 @@ describe('pure decision helpers', () => {
   it('accepts only the exact current event envelope', () => {
     expect(gameEventSchema.parse(GAME_EVENT)).toMatchObject({
       event_id: '00000000-0000-4000-8000-000000000401',
-      available_actions_health: { status: 'ready', reasons: [] },
+      available_actions: structuredClone(GAME_EVENT.available_actions),
       mod_health: { healthy: true, player_identity: { healthy: true } },
     })
     expect(gameEventSchema.safeParse({ ...GAME_EVENT, ts: null }).success).toBe(false)
@@ -375,54 +311,47 @@ describe('pure decision helpers', () => {
     const withoutUrgency: Record<string, unknown> = { ...GAME_EVENT }
     delete withoutUrgency['urgent']
     expect(gameEventSchema.safeParse(withoutUrgency).success).toBe(false)
+    for (const field of ['capture_session_id', 'capture_sequence']) {
+      const missing: Record<string, unknown> = { ...GAME_EVENT }
+      delete missing[field]
+      expect(gameEventSchema.safeParse(missing).success).toBe(false)
+    }
+    for (const captureSequence of ['0', '01', '-1', 1]) {
+      expect(gameEventSchema.safeParse({
+        ...GAME_EVENT,
+        capture_sequence: captureSequence,
+      }).success).toBe(false)
+    }
+    expect(gameEventSchema.safeParse({
+      ...GAME_EVENT,
+      capture_session_id: 'capture-session',
+    }).success).toBe(false)
     expect(gameEventSchema.safeParse({ ...GAME_EVENT, urgent: 1 }).success).toBe(false)
     expect(gameEventSchema.safeParse({ ...GAME_EVENT, unexpected: true }).success).toBe(false)
+    expect(gameEventSchema.safeParse({ ...GAME_EVENT, dedupe_key: '' }).success).toBe(false)
+    expect(gameEventSchema.safeParse({ ...GAME_EVENT, dedupe_key: null }).success).toBe(false)
   })
 
   it('accepts the exact current clock and rejects noncanonical values', () => {
     expect(gameEventSchema.safeParse(event({
-      game_time: { sim_day: 0, sim_hour: 0, abs_ticks: 0 },
       sim_context: {
         world: { day: 0, sim_time: '00:00', abs_ticks: 0, game_speed: 1 },
       },
     })).success).toBe(true)
     expect(gameEventSchema.safeParse(event({
-      game_time: { sim_day: 6, sim_hour: 23, abs_ticks: Number.MAX_SAFE_INTEGER },
       sim_context: {
         world: {
           day: 6, sim_time: '23:59', abs_ticks: Number.MAX_SAFE_INTEGER, game_speed: 1,
           pack_clock_detail: 'preserved',
         },
       },
-    })).success).toBe(true)
+    })).success).toBe(false)
     expect(gameEventSchema.safeParse(event({
-      game_time: { sim_day: null, sim_hour: null, abs_ticks: null },
       sim_context: {
         world: { day: null, sim_time: null, abs_ticks: null, game_speed: 1 },
       },
     })).success).toBe(true)
 
-    expect(gameEventSchema.safeParse(event({
-      game_time: { sim_day: '6', sim_hour: 9, abs_ticks: 900 },
-    })).success).toBe(false)
-    expect(gameEventSchema.safeParse(event({
-      game_time: { sim_day: 7, sim_hour: 9, abs_ticks: 900 },
-    })).success).toBe(false)
-    expect(gameEventSchema.safeParse(event({
-      game_time: { sim_day: -1, sim_hour: 9, abs_ticks: 900 },
-    })).success).toBe(false)
-    expect(gameEventSchema.safeParse(event({
-      game_time: { sim_day: 6, sim_hour: 24, abs_ticks: 900 },
-    })).success).toBe(false)
-    expect(gameEventSchema.safeParse(event({
-      game_time: { sim_day: 6, sim_hour: -1, abs_ticks: 900 },
-    })).success).toBe(false)
-    expect(gameEventSchema.safeParse(event({
-      game_time: { sim_day: 6, sim_hour: 9, abs_ticks: 0.5 },
-    })).success).toBe(false)
-    expect(gameEventSchema.safeParse(event({
-      game_time: { sim_day: 6, sim_hour: 9, abs_ticks: Number.MAX_SAFE_INTEGER + 1 },
-    })).success).toBe(false)
     expect(gameEventSchema.safeParse(event({
       sim_context: {
         world: { day: '6', sim_time: '09:00', abs_ticks: 900, game_speed: 1 },
@@ -433,8 +362,15 @@ describe('pure decision helpers', () => {
         world: { day: 7, sim_time: '09:00', abs_ticks: 900, game_speed: 1 },
       },
     })).success).toBe(false)
-    expect(gameEventSchema.safeParse(event({ game_speed: Number.POSITIVE_INFINITY })).success)
-      .toBe(false)
+    expect(gameEventSchema.safeParse(event({
+      sim_context: { world: { sim_time: '24:00' } },
+    })).success).toBe(false)
+    expect(gameEventSchema.safeParse(event({
+      sim_context: { world: { abs_ticks: Number.MAX_SAFE_INTEGER + 1 } },
+    })).success).toBe(false)
+    expect(gameEventSchema.safeParse(event({
+      sim_context: { world: { game_speed: Number.POSITIVE_INFINITY } },
+    })).success).toBe(false)
   })
 
   it('accepts only exact canonical wire identities', () => {
@@ -451,6 +387,26 @@ describe('pure decision helpers', () => {
       { player_id: 1, sim_id: '1' },
     ]) {
       expect(gameEventSchema.safeParse(event({ scope })).success).toBe(false)
+    }
+    const noSim = gameEvent({
+      scope: {
+        player_id: 'player-00000000000000000000000000000001',
+        sim_id: '0',
+      },
+      sim_context: { sim_id: '0' },
+      available_actions: availableActions([]),
+    })
+    expect(gameEventSchema.safeParse(noSim).success).toBe(true)
+    expect(noSim).not.toHaveProperty('capture_session_id')
+    expect(noSim).not.toHaveProperty('capture_sequence')
+    for (const simId of ['00', ' 0', '0 ', 0]) {
+      expect(gameEventSchema.safeParse(gameEvent({
+        scope: {
+          player_id: 'player-00000000000000000000000000000001',
+          sim_id: simId,
+        },
+        sim_context: { sim_id: simId },
+      })).success).toBe(false)
     }
   })
 
@@ -469,6 +425,7 @@ describe('pure decision helpers', () => {
 
   it('derives one open-ended dedupe shape for every event type', () => {
     const parsed = gameEventSchema.parse(event({ type: 'unknown_pack_event' }))
+    if (isNoSimEvent(parsed)) throw new Error('expected operational event')
     expect(deriveDedupeKey(parsed)).toBe('unknown_pack_event:1:3:9')
   })
 
@@ -544,41 +501,25 @@ describe('pure decision helpers', () => {
 })
 
 describe('pre-record gates', () => {
-  it('verifies player ownership before reading or recording the Sim', async () => {
+  it('starts work only from the exact ingress execution admitted before decision gates', async () => {
     const h = harness()
     await decideEvent(event(), h.deps)
-    expect(h.log.indexOf('verifyOwnership')).toBeLessThan(h.log.indexOf('getSim'))
+    expect(h.log.indexOf('getSim')).toBeLessThan(h.log.indexOf('recordModHealth'))
     expect(h.log.indexOf('getSim')).toBeLessThan(h.log.indexOf('claim'))
   })
 
-  it('returns 403 with no record for a foreign player', async () => {
-    const h = harness({
-      verifyOwnership: async () => ({ ok: false, reason: 'owned_by_another_tenant' }),
-    })
-    const result = await decideEvent(event(), h.deps)
-    expect(result.status).toBe(403)
+  it('rejects an event that does not match its admitted ingress execution', async () => {
+    const h = harness()
+    h.deps.ingress = ingressClaim({ captureSequence: '2' })
+
+    await expect(decideEvent(event(), h.deps)).rejects.toThrow(
+      'decision event does not match its admitted ingress execution',
+    )
     expect(h.recorder.records).toEqual([])
-    expect(h.log).not.toContain('getSim')
+    expect(h.log).not.toContain('recordModHealth')
   })
 
-  it('returns an unrecorded HTTP-200 error envelope when ownership lookup crashes', async () => {
-    const h = harness({
-      verifyOwnership: async () => { throw new Error('ownership database unavailable') },
-    })
-    const result = await decideEvent(event(), h.deps)
-    expect(result.status).toBe(200)
-    expect(result.body).toEqual({
-      error: {
-        code: 'OWNERSHIP_UNAVAILABLE',
-        message: 'Error: ownership database unavailable',
-        retryable: true,
-      },
-    })
-    expect(h.recorder.records).toEqual([])
-    expect(h.log).not.toContain('getSim')
-  })
-
-  it('records a nullable-run error after ownership when Sim lookup crashes', async () => {
+  it('records a nullable-run error when Sim lookup crashes', async () => {
     const h = harness({
       getSim: async () => { throw new Error('Sim lookup failed') },
     })
@@ -678,8 +619,8 @@ describe('recorded gates', () => {
   })
 
   it.each([
-    [{ on_lot: false }, 'off_lot'],
-    [{ game_speed: 3 }, 'fast_forward'],
+    [{ sim_context: { on_lot: false } }, 'off_lot'],
+    [{ sim_context: { world: { game_speed: 3 } } }, 'fast_forward'],
   ])('records %s as %s', async (change, outcome) => {
     const h = harness()
     await decideEvent(event(change), h.deps)
@@ -704,21 +645,27 @@ describe('recorded gates', () => {
         return 'ok'
       },
     })
-    await decideEvent(event({
+    const first = event({
       event_id: '00000000-0000-4000-8000-000000000411',
+      capture_sequence: '11',
       dedupe_key: 'queue_idle:dispatch-1',
       payload: { caused_by: 'dispatch-1' },
-    }), h.deps)
-    await decideEvent(event({
+    })
+    await decideEvent(first, admittedDeps(h, first))
+    const second = event({
       event_id: '00000000-0000-4000-8000-000000000412',
+      capture_sequence: '12',
       dedupe_key: 'queue_idle:dispatch-2',
       payload: { caused_by: 'dispatch-2' },
-    }), h.deps)
-    await decideEvent(event({
+    })
+    await decideEvent(second, admittedDeps(h, second))
+    const replay = event({
       event_id: '00000000-0000-4000-8000-000000000413',
+      capture_sequence: '13',
       dedupe_key: 'queue_idle:dispatch-1',
       payload: { caused_by: 'dispatch-1' },
-    }), h.deps)
+    })
+    await decideEvent(replay, admittedDeps(h, replay))
 
     expect(keys).toEqual([
       'queue_idle:dispatch-1',
@@ -737,21 +684,23 @@ describe('recorded gates', () => {
       noteDecision: async (_scope, record) => { records.push(record) },
       generate: async () => { throw new Error('provider unavailable') },
     })
-    await decideEvent(event({
+    const witnessed = event({
       event_id: '00000000-0000-4000-8000-000000000414',
-      type: 'aop:serve_food',
+      capture_sequence: '14',
+      type: SERVE_FOOD_ID,
       payload: {
         autonomous: true,
         actor: { sim_id: '1', name: 'Bella Goth' },
         what: 'Serve dinner',
       },
-    }), h.deps)
+    })
+    await decideEvent(witnessed, admittedDeps(h, witnessed))
 
     expect(records.find((record) => record.source === 'witnessed_autonomy')).toMatchObject({
       eventId: '00000000-0000-4000-8000-000000000414',
       source: 'witnessed_autonomy',
       idempotencyKey: 'witnessed_autonomy:00000000-0000-4000-8000-000000000414',
-      actionHash: 'aop:serve_food',
+      actionId: SERVE_FOOD_ID,
       actionLabel: 'Serve dinner',
       usedLlm: false,
       absTicks: 42,
@@ -764,7 +713,7 @@ describe('recorded gates', () => {
       noteDecision: async (_scope, record) => { records.push(record) },
     })
     await decideEvent(event({
-      type: 'aop:serve_food',
+      type: SERVE_FOOD_ID,
       payload: {
         autonomous: true,
         actor: { sim_id: '2', name: 'Mortimer Goth' },
@@ -781,7 +730,7 @@ describe('recorded gates', () => {
       what: 'Serve dinner',
     }
     const cases: Array<{
-      raw: Record<string, unknown>
+      raw: OperationalGameEvent
       paced?: boolean
       expected: number
     }> = [
@@ -790,9 +739,20 @@ describe('recorded gates', () => {
         expected: 0,
       },
       { raw: event({ type: 'mood_changed', payload: autonomy }), paced: true, expected: 0 },
-      { raw: event({ type: 'aop:serve_food', payload: autonomy, on_lot: false }), expected: 1 },
-      { raw: event({ type: 'aop:serve_food', payload: autonomy, game_speed: 3 }), expected: 1 },
-      { raw: event({ type: 'aop:serve_food', payload: autonomy }), expected: 1 },
+      {
+        raw: event({
+          type: SERVE_FOOD_ID, payload: autonomy, sim_context: { on_lot: false },
+        }),
+        expected: 1,
+      },
+      {
+        raw: event({
+          type: SERVE_FOOD_ID, payload: autonomy,
+          sim_context: { world: { game_speed: 3 } },
+        }),
+        expected: 1,
+      },
+      { raw: event({ type: SERVE_FOOD_ID, payload: autonomy }), expected: 1 },
     ]
     for (const testCase of cases) {
       const records: OperationalDecisionRecord[] = []
@@ -809,32 +769,6 @@ describe('recorded gates', () => {
     }
   })
 
-  it('surfaces an unavailable exact-action menu instead of treating it as a healthy empty menu', async () => {
-    const h = harness()
-    const result = await decideEvent(event({
-      available_actions: [],
-      available_actions_health: {
-        status: 'unavailable',
-        reasons: ['potential_interactions unavailable'],
-      },
-    }), h.deps)
-    expect(wire(result).decision).toBe('noop')
-    expect(decision(h)).toMatchObject({
-      outcome: 'noop',
-      error: 'action menu unavailable: potential_interactions unavailable',
-    })
-    expect(h.log).toContain('generate')
-  })
-
-  it('rejects a zero Sim identity before touching tenancy', async () => {
-    const h = harness()
-    const result = await decideEvent(
-      event({ scope: { player_id: 'player-00000000000000000000000000000001', sim_id: '0' } }), h.deps,
-    )
-    expect(result).toMatchObject({ status: 400, body: { error: { code: 'INVALID_EVENT' } } })
-    expect(decisions(h)).toEqual([])
-    expect(h.log).not.toContain('verifyOwnership')
-  })
 })
 
 describe('lease-loss settlement', () => {
@@ -856,7 +790,7 @@ describe('lease-loss settlement', () => {
 
   it('settles an unavailable initial lease before any generation', async () => {
     const h = harness({ acquireLease: async () => false })
-    const result = await decideEvent(event(), h.deps)
+    const result = await decideEvent(event({ type: 'mood_changed' }), h.deps)
 
     expectTerminalSettlement(h, result, 'no_lease')
     expect(wire(result).decision).toBe('busy')
@@ -864,9 +798,29 @@ describe('lease-loss settlement', () => {
     expect(h.log).not.toContain('parkTurn')
   })
 
+  it.each([
+    ['urgent', event({ type: 'fire_started', urgent: true })],
+    ['queue_idle', event({
+      type: 'queue_idle',
+      payload: { caused_by: '00000000-0000-4000-8000-000000000111' },
+    })],
+  ])('leaves a lossless %s event retryable when the lease is unavailable', async (_lane, input) => {
+    const h = harness({ acquireLease: async () => false })
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const result = await decideEvent(input, h.deps)
+      expect(result.body).toMatchObject({
+        error: { code: 'DECISION_BUSY', retryable: true },
+      })
+    }
+    expect(decisions(h)).toEqual([])
+    expect(h.operational()).toEqual([])
+    expect(h.log).not.toContain('generate')
+  })
+
   it('settles lease loss at the pre-generation renewal', async () => {
     const h = harness({ renewLease: async () => false })
-    const result = await decideEvent(event(), h.deps)
+    const result = await decideEvent(event({ type: 'mood_changed' }), h.deps)
 
     expectTerminalSettlement(h, result, 'no_lease')
     expect(h.log).not.toContain('generate')
@@ -881,11 +835,11 @@ describe('lease-loss settlement', () => {
         text: 'I eat because I am hungry.',
         toolCalls: [{
           id: 'eat-now', name: 'act',
-          args: { action_id: 'eat', reason: 'I eat because I am hungry.' },
+          args: { action_id: EAT.id, reason: 'I eat because I am hungry.' },
         }],
       }),
     })
-    const lostResult = await decideEvent(event(), lost.deps)
+    const lostResult = await decideEvent(event({ type: 'mood_changed' }), lost.deps)
     expectTerminalSettlement(lost, lostResult, 'no_lease')
     expect(lost.log).not.toContain('parkTurn')
 
@@ -895,7 +849,7 @@ describe('lease-loss settlement', () => {
         text: 'I eat because I am hungry.',
         toolCalls: [{
           id: 'eat-now', name: 'act',
-          args: { action_id: 'eat', reason: 'I eat because I am hungry.' },
+          args: { action_id: EAT.id, reason: 'I eat because I am hungry.' },
         }],
       }),
     })
@@ -914,149 +868,84 @@ describe('lease-loss settlement', () => {
 })
 
 describe('one model-first loop', () => {
-  it('does not spend rate capacity when the provider credential is missing', async () => {
+  it('keeps an unavailable action diagnostic while presenting no action tool', async () => {
+    const detail = 'potential_interactions unavailable'
+    let toolsOffered = true
+    const actions = availableActions([])
+    actions.dynamic.health = { status: 'unavailable', reasons: [detail] }
     const h = harness({
-      providerCredential: async () => null,
-      releaseLease: async () => { throw new Error('lease cleanup failed') },
-    })
-    const result = await decideEvent(event({ available_actions: [] }), h.deps)
-
-    expect(wire(result).tool_calls).toEqual([])
-    expect(h.log).not.toContain('tryBeginLlmAttempt')
-    expect(h.log).not.toContain('generate')
-    expect(h.log).toContain('releaseLease')
-    expect(decision(h)).toMatchObject({
-      outcome: 'no_actions',
-      error: 'fallback:model_unavailable',
-    })
-  })
-
-  it('keeps a committed loop guard when lease cleanup fails', async () => {
-    const h = harness({
-      providerCredential: async () => null,
-      consecutiveSameAction: async () => 8,
-      releaseLease: async () => { throw new Error('lease cleanup failed') },
-    })
-    const result = await decideEvent(event({
-      sim_context: { age: 'Age.TEEN', is_idle: true, needs: { hunger: 5 } },
-    }), h.deps)
-
-    expect(wire(result).decision).toBe('loop_capped')
-    expect(decision(h)?.outcome).toBe('loop_guard')
-  })
-
-  it('asks the model for an idle heartbeat', async () => {
-    const menu = Array.from({ length: 13 }, (_, index) => ({
-      ...EAT, id: `nearby-${index}`, label: `Nearby ${index}`, commodities: [],
-    })).concat([{ ...NAP, id: 'phone-late', label: 'Call Friend', commodities: [] }])
-    const h = harness({
-      generate: async (_provider, options) => {
-        expect(JSON.stringify(options.tools)).toContain('phone-late')
+      generate: async (options) => {
+        toolsOffered = options.tools !== undefined
         return reply()
       },
     })
-    await decideEvent(event({ type: 'heartbeat', available_actions: menu }), h.deps)
-    expect(h.log).toContain('generate')
-    expect(decision(h)?.outcome).toBe('noop')
+
+    const result = await decideEvent(event({
+      available_actions: actions,
+    }), h.deps)
+
+    expect(wire(result)).toMatchObject({ decision: 'noop', tool_calls: [] })
+    expect(toolsOffered).toBe(false)
+    expect(decision(h)?.error).toBe(`action choices unavailable: ${detail}`)
   })
 
-  it('keeps a noncritical model noop instead of overwriting it with drive', async () => {
+  it('persists and dispatches a life-management action through act', async () => {
+    let tools: string[] = []
     const h = harness({
-      generate: async () => reply({ text: 'I want to stay here.' }),
-      releaseLease: async () => { throw new Error('lease cleanup failed') },
-    })
-    const result = await decideEvent(event(), h.deps)
-    expect(wire(result).tool_calls).toEqual([])
-    expect(wire(result).decision).toBe('noop')
-    expect(decision(h)?.outcome).toBe('noop')
-    expect(h.log).toContain('releaseLease')
-  })
-
-  it('uses drive after a model noop only when a visible motive is critical', async () => {
-    const h = harness({ generate: async () => reply({ text: 'I would rather wait.' }) })
-    const result = await decideEvent(event({
-      sim_context: { age: 'Age.TEEN', is_idle: true, needs: { hunger: 5 } },
-    }), h.deps)
-    expect(firstAct(result).args.action_id).toBe('eat')
-    expect(decision(h)?.outcome).toBe('drive')
-    expect(decision(h)?.usedLlm).toBe(true)
-  })
-
-  it('matches a critical multiword motive to its canonical action commodity', async () => {
-    const h = harness({ tryBeginLlmAttempt: async () => null })
-    const result = await decideEvent(event({
-      sim_context: {
-        age: 'Age.YOUNGADULT', is_idle: true,
-        needs: { vampire_power: 5, hunger: 60 },
+      generate: async (options) => {
+        tools = ((options.tools ?? []) as { name: string }[]).map((tool) => tool.name)
+        return reply({
+          text: 'I sell the apple because I no longer need it.',
+          toolCalls: [{
+            name: 'act',
+            args: { action_id: SELL_APPLE.id, reason: 'I sell the apple.' },
+          }],
+        })
       },
-      available_actions: [EAT, DRINK_PLASMA],
-    }), h.deps)
-    expect(firstAct(result).args.action_id).toBe('drink-plasma')
-    expect(decision(h)?.outcome).toBe('budget')
-  })
-
-  it('falls through to drive when the provider errors', async () => {
-    const h = harness({ generate: async () => { throw new Error('provider down') } })
-    const result = await decideEvent(event({
-      sim_context: { age: 'Age.TEEN', is_idle: true, needs: { hunger: 5 } },
-    }), h.deps)
-    expect(wire(result).tool_calls).toHaveLength(1)
-    expect(decision(h)?.outcome).toBe('drive')
-    expect(h.recorder.records.some((record) =>
-      record.kind === 'llm_call')).toBe(false)
-  })
-
-  it('records provider failure as the cause when its fallback menu has no action', async () => {
-    const h = harness({ generate: async () => { throw new Error('provider down') } })
-    const result = await decideEvent(event(), h.deps)
-
-    expect(wire(result).tool_calls).toEqual([])
-    expect(decision(h)).toMatchObject({
-      outcome: 'no_actions',
-      error: 'fallback:provider_error',
     })
-    expect(h.recorder.records.some((record) => record.kind === 'llm_call')).toBe(false)
-  })
 
-  it('records budget while still dispatching the survival action', async () => {
-    const h = harness({ lifetimeSpend: async () => '5.00' }, simConfig({ budgetUsd: '5.00' }))
     const result = await decideEvent(event({
-      sim_context: { age: 'Age.TEEN', is_idle: true, needs: { hunger: 5 } },
+      available_actions: availableActions([EAT, NAP], [SELL_APPLE]),
     }), h.deps)
-    expect(h.log).not.toContain('generate')
-    expect(firstAct(result).args.action_id).toBe('eat')
-    expect(decision(h)?.outcome).toBe('budget')
-  })
 
-  it('records cumulative budget as the cause when no survival action is executable', async () => {
-    const h = harness({ lifetimeSpend: async () => '5.00' }, simConfig({ budgetUsd: '5.00' }))
-    const result = await decideEvent(event(), h.deps)
-
-    expect(wire(result).tool_calls).toEqual([])
-    expect(h.log).not.toContain('generate')
+    expect(tools).toEqual(['act'])
+    expect(wire(result)).toMatchObject({
+      decision: 'act',
+      tool_calls: [{
+        name: 'act', args: { action_id: SELL_APPLE.id },
+      }],
+    })
+    const parked = h.parked()
+    expect(parked?.pendingToolCalls[0]).toMatchObject({
+      name: 'act', label: SELL_APPLE.label,
+    })
+    expect(parked?.userId).toBe('user-1')
+    expect(parked?.pendingToolCalls[0]?.id).toBe(wire(result).tool_calls[0]?.id)
+    expect(parked?.pendingToolCalls[0]?.id).toMatch(/^[0-9a-f-]{36}$/)
+    expect(parked?.record.runIdentity.params).toMatchObject({
+      memoryFlushIntervalDays: 7, soulReflectionIntervalDays: 7, criticalNeed: 20,
+    })
+    expect(parked?.record.runIdentity.params).not.toHaveProperty('credential')
+    expect(h.operational().find((record) => record.source === 'act')).toMatchObject({
+      actionId: SELL_APPLE.id,
+      description: 'I sell the apple.',
+    })
     expect(decision(h)).toMatchObject({
-      outcome: 'no_actions',
-      error: 'fallback:budget: cumulative USD budget reached',
+      outcome: 'act', actionId: SELL_APPLE.id, actionLabel: SELL_APPLE.label,
+      reason: 'I sell the apple.',
     })
   })
 
-  it.each([
-    ['not-a-cost', '5.00', 'invalid spent accounting decimal'],
-    ['0', '', 'invalid budget accounting decimal'],
-  ])(
-    'fails closed before generation for malformed accounting values %s / %s',
-    async (spent, budget, error) => {
-      const h = harness({ lifetimeSpend: async () => spent }, simConfig({ budgetUsd: budget }))
-      const result = await decideEvent(event(), h.deps)
+  it('never routes a life-management entry through dynamic survival', async () => {
+    const h = harness({ providerCredential: async () => null })
+    const result = await decideEvent(event({
+      available_actions: availableActions([], [SELL_APPLE]),
+      sim_context: { needs: { hunger: 5 } },
+    }), h.deps)
 
-      expect(wire(result).tool_calls).toEqual([])
-      expect(h.log).not.toContain('generate')
-      expect(decision(h)).toMatchObject({
-        outcome: 'no_actions',
-        error: `fallback:budget: ${error}`,
-      })
-    },
-  )
+    expect(wire(result)).toMatchObject({ decision: 'noop', tool_calls: [] })
+    expect(h.parked()).toBeNull()
+  })
 
   it.each(['lifetimeSpend', 'renewLease'] as const)(
     'keeps a thrown %s admission failure outside provider fallback',
@@ -1088,6 +977,9 @@ describe('one model-first loop', () => {
         simId: '1',
         requestId: '00000000-0000-4000-8000-000000000401',
         requestHash: 'a'.repeat(64),
+        captureSessionId: CAPTURE_SESSION_ID,
+        captureSequence: CAPTURE_SEQUENCE,
+        controlEpoch: 0,
         token: '01900000-0000-7000-8000-000000000301',
       }
       h.deps.ingress = ingress
@@ -1107,7 +999,6 @@ describe('one model-first loop', () => {
       expect(h.log).toContain(failedPort)
       expect(h.log).toContain('releaseLease')
       expect(h.log).not.toContain('generate')
-      expect(h.log).not.toContain('tryBeginLlmAttempt')
       expect(h.log).not.toContain('parkTurn')
       expect(h.recorder.records.some((record) => record.kind === 'llm_call')).toBe(false)
       expect(decisions(h)).toEqual([
@@ -1131,148 +1022,46 @@ describe('one model-first loop', () => {
     },
   )
 
-  it('records every budget/drive no-action response in the operational clock', async () => {
+  it('records a rate-cap no-action only when no matching dynamic action exists', async () => {
     const notes: OperationalDecisionRecord[] = []
     const h = harness({
-      tryBeginLlmAttempt: async () => null,
+      generate: async () => { throw new LlmCapacityExhaustedError(0) },
       noteDecision: async (_scope, record) => { notes.push(record) },
     })
-    await decideEvent(event(), h.deps)
+    await decideEvent(event({ available_actions: availableActions([]) }), h.deps)
     expect(notes).toHaveLength(1)
     expect(notes[0]).toMatchObject({ source: 'fallback_no_actions', usedLlm: false })
     expect(notes[0]?.description).toBeUndefined()
-    expect(notes[0]?.actionHash).toBeUndefined()
+    expect(notes[0]?.actionId).toBeUndefined()
     expect(decision(h)).toMatchObject({
       outcome: 'no_actions',
-      error: 'fallback:rate_cap',
+      error: 'per-hour model-call cap reached; fallback:rate_cap',
     })
   })
 })
 
 describe('safe dispatch and durable continuation', () => {
-  it('requires a nonblank model reason without misclassifying it as an unoffered action', async () => {
-    const notes: OperationalDecisionRecord[] = []
-    const h = harness({
-      noteDecision: async (_scope, record) => { notes.push(record) },
-      generate: async () => reply({
-        text: 'I try.',
-        toolCalls: [{ id: 'bad-1', name: 'act', args: { action_id: 'eat' } }],
-      }),
-    })
-    const result = await decideEvent(event(), h.deps)
-    expect(wire(result).tool_calls).toEqual([])
-    expect(wire(result).decision).toBe('error')
-    expect(decision(h)).toMatchObject({
-      outcome: 'error',
-      error: 'act call missing authored reason',
-    })
-    expect(notes).toMatchObject([{ source: 'malformed_generation', usedLlm: true }])
-    expect(h.log).toContain('releaseLease')
-    expect(h.parked()).toBeNull()
-  })
+  it('records rejection for an unoffered action id', async () => {
+      const reason = 'I go.'
+      const h = harness({
+        generate: async () => reply({
+          text: 'I try.',
+          toolCalls: [{ name: 'act', args: { action_id: 'teleport', reason } }],
+        }),
+        releaseLease: async () => { throw new Error('lease cleanup failed') },
+      })
 
-  it('treats blank noop prose as malformed generation', async () => {
-    const h = harness({ generate: async () => reply({ text: '   ', toolCalls: [] }) })
-    const result = await decideEvent(event(), h.deps)
-    expect(wire(result).tool_calls).toEqual([])
-    expect(wire(result).decision).toBe('error')
-    expect(decision(h)).toMatchObject({
-      outcome: 'error',
-      error: 'noop missing authored sentence',
-    })
-  })
+      const result = await decideEvent(event(), h.deps)
 
-  it('does not replace critical malformed output with a survival action', async () => {
-    const h = harness({
-      generate: async () => reply({
-        text: 'I try.',
-        toolCalls: [{ id: 'bad-critical-reason', name: 'act', args: { action_id: 'eat' } }],
-      }),
+      expect(wire(result)).toMatchObject({ decision: 'noop', reply: reason, tool_calls: [] })
+      expect(decision(h)).toMatchObject({ outcome: 'rejected_action', actionId: null, reason })
+      expect(h.operational()[0]).toMatchObject({
+        source: 'rejected_action', description: reason, usedLlm: true,
+      })
+      expect(h.operational()[0]).not.toHaveProperty('actionId')
+      expect(h.log).toContain('releaseLease')
+      expect(h.parked()).toBeNull()
     })
-    const result = await decideEvent(event({
-      sim_context: { age: 'Age.TEEN', is_idle: true, needs: { hunger: 5 } },
-    }), h.deps)
-    expect(wire(result).tool_calls).toEqual([])
-    expect(wire(result).decision).toBe('error')
-    expect(decision(h)).toMatchObject({
-      outcome: 'error',
-      error: 'act call missing authored reason',
-    })
-    expect(h.log).toContain('releaseLease')
-    expect(h.parked()).toBeNull()
-  })
-
-  it('records rejected_action only for an explicit unoffered action id', async () => {
-    const notes: OperationalDecisionRecord[] = []
-    const h = harness({
-      noteDecision: async (_scope, record) => { notes.push(record) },
-      generate: async () => reply({
-        text: 'I try.',
-        toolCalls: [{
-          id: 'bad-2', name: 'act',
-          args: { action_id: 'teleport', reason: 'I go.' },
-        }],
-      }),
-      releaseLease: async () => { throw new Error('lease cleanup failed') },
-    })
-    const result = await decideEvent(event(), h.deps)
-    expect(wire(result).tool_calls).toEqual([])
-    expect(wire(result).decision).toBe('noop')
-    expect(wire(result).reply).toBe('I go.')
-    expect(decision(h)).toMatchObject({
-      outcome: 'rejected_action',
-      reason: 'I go.',
-    })
-    expect(notes).toMatchObject([{ description: 'I go.', usedLlm: true }])
-    expect(h.log).toContain('releaseLease')
-    expect(h.parked()).toBeNull()
-  })
-
-  it('does not replace a critical rejected action with a survival action', async () => {
-    const h = harness({
-      generate: async () => reply({
-        text: 'I teleport for food.',
-        toolCalls: [{
-          id: 'bad-critical', name: 'act',
-          args: { action_id: 'teleport', reason: 'I teleport for food.' },
-        }],
-      }),
-    })
-    const result = await decideEvent(event({
-      sim_context: { age: 'Age.TEEN', is_idle: true, needs: { hunger: 5 } },
-    }), h.deps)
-    expect(wire(result).tool_calls).toEqual([])
-    expect(wire(result).decision).toBe('noop')
-    expect(decision(h)?.outcome).toBe('rejected_action')
-    expect(h.log).toContain('releaseLease')
-    expect(h.parked()).toBeNull()
-  })
-
-  it('parks owner, policy, run identity, and dispatch before returning an act', async () => {
-    const h = harness({
-      generate: async () => reply({
-        text: 'I am going to eat.',
-        toolCalls: [{
-          id: 'tool-1', name: 'act',
-          args: { action_id: 'eat', reason: 'I eat because I am hungry.' },
-        }],
-      }),
-    })
-    const result = await decideEvent(event(), h.deps)
-    expect(wire(result).tool_calls).toHaveLength(1)
-    expect(h.log.indexOf('parkTurn')).toBeLessThan(h.log.indexOf('releaseLease') < 0 ? Infinity : h.log.indexOf('releaseLease'))
-    const state = h.parked()
-    expect(state?.userId).toBe('user-1')
-    expect(state?.pendingToolCalls[0]?.id).toBe(wire(result).tool_calls[0]?.id)
-    expect(state?.pendingToolCalls[0]?.id).toMatch(/^[0-9a-f-]{36}$/)
-    expect(state?.record.runIdentity.params).toMatchObject({
-      memoryFlushIntervalDays: 7,
-      soulReflectionIntervalDays: 7,
-      criticalNeed: 20,
-    })
-    expect(state?.record.runIdentity.params).not.toHaveProperty('credential')
-    expect(decision(h)?.reason).toBe('I eat because I am hungry.')
-  })
 
   it('does not return an action when its durable continuation cannot be parked', async () => {
     const h = harness({
@@ -1281,7 +1070,7 @@ describe('safe dispatch and durable continuation', () => {
         text: 'I am going to eat.',
         toolCalls: [{
           id: 'tool-1', name: 'act',
-          args: { action_id: 'eat', reason: 'I eat because I am hungry.' },
+          args: { action_id: EAT.id, reason: 'I eat because I am hungry.' },
         }],
       }),
     })
@@ -1300,13 +1089,13 @@ describe('request-wide generation deadline', () => {
     const now = 1_000
     let suppliedTimeout = 0
     const h = harness({
-      generate: async (_provider, options) => {
+      generate: async (options) => {
         suppliedTimeout = options.timeoutMs
         return reply({
           text: 'I eat because I am hungry.',
           toolCalls: [{
             id: 'before-cutoff', name: 'act',
-            args: { action_id: 'eat', reason: 'I eat because I am hungry.' },
+            args: { action_id: EAT.id, reason: 'I eat because I am hungry.' },
           }],
         })
       },
@@ -1321,10 +1110,10 @@ describe('request-wide generation deadline', () => {
     expect(h.log).not.toContain('releaseLease')
   })
 
-  it('settles a provider timeout without leaving an action or pending turn the mod never saw', async () => {
+  it('falls through from a provider timeout to a parked survival action', async () => {
     let now = 1_000
     const h = harness({
-      generate: async (_provider, options) => {
+      generate: async (options) => {
         expect(options.timeoutMs).toBe(100)
         now += 101
         throw new DOMException('request deadline', 'TimeoutError')
@@ -1334,16 +1123,17 @@ describe('request-wide generation deadline', () => {
 
     const result = await decideEvent(event(), h.deps)
 
-    expect(wire(result).tool_calls).toEqual([])
-    expect(h.parked()).toBeNull()
-    expect(h.log).toContain('releaseLease')
-    expect(h.operational()).toEqual([
-      expect.objectContaining({ source: 'fallback_no_actions', idempotencyKey: 'turn:00000000-0000-4000-8000-000000000401' }),
+    expect(wire(result).tool_calls).toMatchObject([
+      { name: 'act', args: { action_id: NAP.id } },
     ])
-    expect(decision(h)).toMatchObject({ outcome: 'no_actions', usedLlm: true })
+    expect(h.parked()?.pendingToolCalls[0]).toMatchObject({
+      label: NAP.label,
+    })
+    expect(h.log).not.toContain('releaseLease')
+    expect(decision(h)).toMatchObject({ outcome: 'drive', actionId: NAP.id, usedLlm: true })
   })
 
-  it('runs coincident schedules in parallel but blocks the ordinary call after the shared cutoff', async () => {
+  it('runs coincident schedules in parallel and uses survival after the shared cutoff', async () => {
     const DAY = 2_160_000
     let now = 1_000
     let generations = 0
@@ -1364,14 +1154,16 @@ describe('request-wide generation deadline', () => {
     h.deps.deadline = createRequestDeadline(100, () => now)
 
     const result = await decideEvent(event({
-      game_time: { sim_day: 1, sim_hour: 0, abs_ticks: 8 * DAY },
+      sim_context: { world: { day: 1, sim_time: '00:00', abs_ticks: 8 * DAY } },
     }), h.deps)
 
     expect(generations).toBe(2)
     expect(new Set(released.map((reservation) => reservation.lane))).toEqual(new Set(['memory', 'soul']))
-    expect(wire(result).tool_calls).toEqual([])
-    expect(h.parked()).toBeNull()
-    expect(h.log).toContain('releaseLease')
+    expect(wire(result).tool_calls).toMatchObject([
+      { name: 'act', args: { action_id: NAP.id } },
+    ])
+    expect(h.parked()?.pendingToolCalls[0]).toMatchObject({ args: { action_id: NAP.id } })
+    expect(h.log).not.toContain('releaseLease')
   })
 })
 
@@ -1394,14 +1186,16 @@ describe('independent scheduled memory', () => {
   const DAY = 2_160_000
 
   const ageUpEvent = (nowTicks: number) => event({
-    game_time: { sim_day: 1, sim_hour: 0, abs_ticks: nowTicks },
-    sim_context: { age: 'Age.TEEN', is_idle: true, needs: { hunger: 60 } },
-  })
-  const teenEvent = (nowTicks: number, over: Record<string, unknown> = {}) => event({
-    game_time: { sim_day: 1, sim_hour: 0, abs_ticks: nowTicks },
     sim_context: {
       age: 'Age.TEEN', is_idle: true, needs: { hunger: 60 },
-      aspiration_options: [{ aspiration: 'creative', label: 'Creative' }],
+      world: { day: 1, sim_time: '00:00', abs_ticks: nowTicks },
+    },
+  })
+  const teenEvent = (nowTicks: number, over: Record<string, unknown> = {}) => event({
+    sim_context: {
+      age: 'Age.TEEN', is_idle: true, needs: { hunger: 60 },
+      world: { day: 1, sim_time: '00:00', abs_ticks: nowTicks },
+      aspiration_options: [{ aspiration: 'creative', label: 'Creative', category: null }],
     },
     ...over,
   })
@@ -1417,7 +1211,7 @@ describe('independent scheduled memory', () => {
     const writes: unknown[] = []
     let calls = 0
     const h = harness({
-      commitMemoryWork: async (_scope, reservation, memory) => {
+      commitMemoryWork: async (reservation, memory) => {
         writes.push({ kind: 'period', period: reservation.period, ...memory })
         return true
       },
@@ -1431,7 +1225,7 @@ describe('independent scheduled memory', () => {
       soulReflectionAtTicks: 2 * DAY,
     }))
     await decideEvent(event({
-      game_time: { sim_day: 1, sim_hour: 0, abs_ticks: 8 * DAY },
+      sim_context: { world: { day: 1, sim_time: '00:00', abs_ticks: 8 * DAY } },
     }), h.deps)
     expect(h.log).toContain('reserveScheduledWork')
     expect(writes).toMatchObject([{ kind: 'period', period: 1 }])
@@ -1441,11 +1235,15 @@ describe('independent scheduled memory', () => {
   it('runs coincident schedules together and charges both before ordinary generation', async () => {
     let scheduledStarted = 0
     let calls = 0
+    const observedCosts: Record<string, string>[] = []
     let release!: () => void
     const barrier = new Promise<void>((resolve) => { release = resolve })
     const h = harness({
-      lifetimeSpend: async () => '0.99996',
-      generate: async (_provider, options) => {
+      lifetimeSpend: async (_scope, costs) => {
+        observedCosts.push({ ...costs })
+        return ['0.99996', '0.99998', '1.00000'][Object.keys(costs).length] ?? '1.00000'
+      },
+      generate: async (options) => {
         calls += 1
         const prompt = options.messages[0]?.content ?? ''
         if (prompt.includes('days of your life') || prompt.includes('noticed about yourself')) {
@@ -1457,11 +1255,18 @@ describe('independent scheduled memory', () => {
       },
     }, simConfig({ budgetUsd: '1.0000' }))
     const result = await decideEvent(event({
-      game_time: { sim_day: 1, sim_hour: 0, abs_ticks: 8 * DAY },
+      sim_context: { world: { day: 1, sim_time: '00:00', abs_ticks: 8 * DAY } },
     }), h.deps)
     expect(scheduledStarted).toBe(2)
     expect(calls).toBe(2)
-    expect(wire(result).tool_calls).toEqual([])
+    expect(observedCosts.slice(0, 2)).toEqual([{}, {}])
+    expect(Object.values(observedCosts[2] ?? {})).toEqual(['0.00002', '0.00002'])
+    expect(wire(result).tool_calls).toMatchObject([
+      { name: 'act', args: { action_id: NAP.id } },
+    ])
+    expect(h.parked()?.pendingToolCalls[0]).toMatchObject({ args: { action_id: NAP.id } })
+    expect(Object.values(h.parked()?.unflushedCosts ?? {}))
+      .toEqual(['0.00002', '0.00002'])
   })
 
   it('admits each coincident schedule against the cumulative budget and releases both claims', async () => {
@@ -1472,7 +1277,7 @@ describe('independent scheduled memory', () => {
     }, simConfig({ budgetUsd: '1.00' }))
 
     const result = await decideEvent(event({
-      game_time: { sim_day: 1, sim_hour: 0, abs_ticks: 8 * DAY },
+      sim_context: { world: { day: 1, sim_time: '00:00', abs_ticks: 8 * DAY } },
     }), h.deps)
 
     expect(h.log).not.toContain('generate')
@@ -1483,8 +1288,11 @@ describe('independent scheduled memory', () => {
         expect.objectContaining({ outcome: 'budget', usedLlm: false }),
         expect.objectContaining({ outcome: 'budget', usedLlm: false }),
       ]))
-    expect(wire(result).tool_calls).toEqual([])
-    expect(decision(h)).toMatchObject({ outcome: 'no_actions', usedLlm: false })
+    expect(wire(result).tool_calls).toMatchObject([
+      { name: 'act', args: { action_id: NAP.id } },
+    ])
+    expect(h.parked()?.pendingToolCalls[0]).toMatchObject({ args: { action_id: NAP.id } })
+    expect(decision(h)).toMatchObject({ outcome: 'budget', actionId: NAP.id, usedLlm: false })
   })
 
   it.each(['provider error', 'blank output', 'rate denial'] as const)(
@@ -1496,30 +1304,19 @@ describe('independent scheduled memory', () => {
       const h = harness({
         releaseScheduledWork: async (reservation) => { released.push(reservation.workId) },
         commitMemoryWork: async () => { commits += 1; return true },
-        tryBeginLlmAttempt: async () => failure === 'rate denial' ? null : '1',
-        generate: async (_provider, options) => {
-          const attemptId = await options.beginAttempt({
-            provider: 'openrouter', model: 'model-a', providerConfigDigest: 'p'.repeat(64),
-            runConfigDigest: options.runConfigDigest, retryOrdinal: 1,
-          })
-          if (attemptId === null) {
-            throw new LlmCapacityExhaustedError(0)
-          }
+        generate: async (options) => {
+          if (failure === 'rate denial') throw new LlmCapacityExhaustedError(0)
           if ((options.messages[0]?.content ?? '').includes('days of your life')) {
             scheduledGenerations += 1
             if (failure === 'provider error') throw new Error('provider down')
-            if (failure === 'blank output') {
-              await options.finishAttempt(attemptId, 'ok', null)
-              return reply({ text: '   ' })
-            }
+            if (failure === 'blank output') return reply({ text: '   ' })
           }
-          await options.finishAttempt(attemptId, 'ok', null)
           return reply()
         },
       }, simConfig({ soulReflectionAtTicks: 8 * DAY }))
 
       await decideEvent(event({
-        game_time: { sim_day: 1, sim_hour: 0, abs_ticks: 8 * DAY },
+        sim_context: { world: { day: 1, sim_time: '00:00', abs_ticks: 8 * DAY } },
       }), h.deps)
 
       expect(released).toEqual(['01900000-0000-7000-8000-000000000100'])
@@ -1532,7 +1329,7 @@ describe('independent scheduled memory', () => {
     const reads: { sinceAbsTicks?: number | null; upToAbsTicks: number | null }[] = []
     const h = harness({ recentLife: async (_scope, options) => { reads.push(options); return [] } })
     await decideEvent(event({
-      game_time: { sim_day: 2, sim_hour: 0, abs_ticks: 3 * DAY },
+      sim_context: { world: { day: 2, sim_time: '00:00', abs_ticks: 3 * DAY } },
     }), h.deps)
     expect(reads[0]).toEqual({
       upToAbsTicks: 3 * DAY,
@@ -1546,11 +1343,11 @@ describe('independent scheduled memory', () => {
     const writes: unknown[] = []
     let stagePrompts = 0
     const h = harness({
-      commitStageWork: async (_scope, _reservation, summary) => {
+      commitStageWork: async (_reservation, summary) => {
         if (summary !== null) writes.push({ kind: 'stage', ...summary })
         return true
       },
-      generate: async (_provider, options) => {
+      generate: async (options) => {
         if ((options.messages[0]?.content ?? '').includes('part of your life is over')) stagePrompts += 1
         return reply({ text: 'I let this moment pass.' })
       },
@@ -1582,11 +1379,11 @@ describe('independent scheduled memory', () => {
         simDay: 1,
         simHour: 1,
       }],
-      commitStageWork: async (_scope, _reservation, summary) => {
+      commitStageWork: async (_reservation, summary) => {
         if (summary !== null) writes.push({ kind: 'stage', ...summary })
         return true
       },
-      generate: async (_provider, options) => (options.messages[0]?.content ?? '')
+      generate: async (options) => (options.messages[0]?.content ?? '')
         .includes('part of your life is over')
         ? reply({ text: 'I learned to enjoy quiet competitions.' })
         : reply(),
@@ -1607,20 +1404,23 @@ describe('independent scheduled memory', () => {
     let calls = 0
     const now = 8 * DAY
     const h = harness({
-      commitStageFinalPeriod: async (_scope, reservation, memory) => {
+      commitStageFinalPeriod: async (reservation, memory) => {
         writes.push({ kind: 'period', ...memory })
         return { ...reservation, phase: 'stage_summary' }
       },
-      commitStageWork: async (_scope, _reservation, summary) => {
+      commitStageWork: async (_reservation, summary) => {
         if (summary !== null) writes.push({ kind: 'stage', ...summary })
         return true
       },
-      lifetimeSpend: async () => '0.99998',
-      generate: async (_provider, options) => {
+      lifetimeSpend: async (_scope, costs) =>
+        Object.keys(costs).length === 0 ? '0.99998' : '1.00000',
+      generate: async (options) => {
         calls += 1
         const prompt = options.messages[0]?.content ?? ''
-        if (prompt.includes('days of your life')) return reply({ text: 'I made a close friend.' })
-        return reply()
+        const result = prompt.includes('days of your life')
+          ? reply({ text: 'I made a close friend.' })
+          : reply()
+        return result
       },
     }, simConfig({
       memoryStage: 2,
@@ -1638,7 +1438,7 @@ describe('independent scheduled memory', () => {
 
   it('offers aspiration only during teen reflection and never latches before game success', async () => {
     const now = 8 * DAY
-    const generate: DecidePorts['generate'] = async (_provider, options) =>
+    const generate: DecidePorts['generate'] = async (options) =>
       options.tools === undefined ? reply() : aspirationReply()
     const blocked = harness({ commitStageWork: async () => false, generate }, simConfig({
       memoryStage: 2, stageStartTicks: now,
@@ -1652,7 +1452,6 @@ describe('independent scheduled memory', () => {
     const result = await decideEvent(teenEvent(now), h.deps)
     expect(wire(result).tool_calls.some((call) => call.name === 'set_aspiration')).toBe(true)
     expect(wire(result).tool_calls.some((call) => call.name === 'act')).toBe(false)
-    expect(h.parked()?.resumeAfterResult).toBe(false)
     expect(h.parked()?.pendingToolCalls[0]).toMatchObject({
       name: 'set_aspiration',
       workId: '01900000-0000-7000-8000-000000000200',
@@ -1666,7 +1465,7 @@ describe('independent scheduled memory', () => {
   it('keeps a scheduled aspiration dispatch when the ordinary drive layer has no action', async () => {
     const now = 8 * DAY
     const h = harness({
-      generate: async (_provider, options) => {
+      generate: async (options) => {
         if (options.tools !== undefined) {
           return aspirationReply()
         }
@@ -1674,12 +1473,14 @@ describe('independent scheduled memory', () => {
       },
     }, teenConfig(now))
 
-    const result = await decideEvent(teenEvent(now, { available_actions: [] }), h.deps)
+    const result = await decideEvent(
+      teenEvent(now, { available_actions: availableActions([]) }),
+      h.deps,
+    )
 
     expect(wire(result).tool_calls).toMatchObject([{
       id: expect.stringMatching(/^[0-9a-f-]{36}$/), name: 'set_aspiration',
     }])
-    expect(h.parked()?.resumeAfterResult).toBe(false)
   })
 
   it('uses the staged reflected soul in the ordinary prompt and pending transaction', async () => {
@@ -1690,7 +1491,7 @@ describe('independent scheduled memory', () => {
         parkedSoul = soulWork
         return true
       },
-      generate: async (_provider, options) => Array.isArray(options.tools)
+      generate: async (options) => Array.isArray(options.tools)
         && options.tools[0]?.name === 'set_aspiration'
         ? aspirationReply(
           'provider-reflection', 'I discover that making beautiful things matters to me.',
@@ -1705,17 +1506,81 @@ describe('independent scheduled memory', () => {
     expect(h.log).not.toContain('commitSoulWork')
   })
 
+  it.each([false, true])(
+    'preserves a staged aspiration when later stage work fails (cleanup fails: %s)',
+    async (cleanupFails) => {
+      const now = 8 * DAY
+      const stage = scheduleReservation({
+        workId: '01900000-0000-7000-8000-000000000300',
+        claimToken: '01900000-0000-7000-8000-000000000301',
+        lane: 'stage',
+        kind: 'stage_transition',
+        phase: 'stage_summary',
+        fromStage: 2,
+        toStage: 3,
+        stageStartedTicks: 0,
+        transitionTicks: now,
+      })
+      const soul = scheduleReservation({
+        workId: '01900000-0000-7000-8000-000000000200',
+        claimToken: '01900000-0000-7000-8000-000000000201',
+        lane: 'soul',
+        kind: 'soul_reflection',
+        dependsOnWorkId: stage.workId,
+      })
+      const released: string[] = []
+      let parkedSoul: SoulWorkCommit | undefined
+      let parkedState: NewAgentState | undefined
+      const h = harness({
+        reserveScheduledWork: async () => ({ memory: null, stage, soul }),
+        releaseScheduledWork: async (reservation) => {
+          released.push(reservation.workId)
+          if (cleanupFails && reservation.lane === 'stage') {
+            throw new Error('stage cleanup failed')
+          }
+        },
+        commitStageWork: async () => { throw new Error('stage commit failed') },
+        parkTurn: async (state, _decisions, _ingress, soulWork) => {
+          parkedState = state
+          parkedSoul = soulWork
+          return true
+        },
+        generate: async (options) => Array.isArray(options.tools)
+          && options.tools[0]?.name === 'set_aspiration'
+          ? aspirationReply()
+          : reply({ text: 'I keep making things.', toolCalls: [] }),
+      }, simConfig({
+        memoryStage: 2,
+        stageStartTicks: 0,
+        memoryWindowStartTicks: now,
+        soulReflectionAtTicks: 0,
+      }))
+
+      const result = await decideEvent(teenEvent(now), h.deps)
+
+      expect(result.status).toBe(200)
+      expect(wire(result).tool_calls).toMatchObject([{ name: 'set_aspiration' }])
+      expect(parkedState?.pendingToolCalls).toMatchObject([{ name: 'set_aspiration' }])
+      expect(parkedSoul).toMatchObject({
+        reservation: { workId: soul.workId },
+        soul: 'I want to make things.',
+      })
+      expect(released).toContain(stage.workId)
+      expect(released).not.toContain(soul.workId)
+    },
+  )
+
   it('replaces colliding provider ids with distinct server UUIDs across soul and ordinary lanes', async () => {
     const now = 8 * DAY
     const h = harness({
-      generate: async (_provider, options) => Array.isArray(options.tools)
+      generate: async (options) => Array.isArray(options.tools)
         && options.tools[0]?.name === 'set_aspiration'
         ? aspirationReply('call_0')
         : reply({
           text: 'I eat because I am hungry.',
           toolCalls: [{
             id: 'call_0', name: 'act',
-            args: { action_id: 'eat', reason: 'I eat because I am hungry.' },
+            args: { action_id: EAT.id, reason: 'I eat because I am hungry.' },
           }],
         }),
     }, teenConfig(now))
@@ -1734,12 +1599,16 @@ describe('independent scheduled memory', () => {
 
   it('does not journal a scheduled game write when parking and cleanup fail', async () => {
     const triggers: (string | null | undefined)[] = []
+    const dispatchedAt: number[] = []
     const now = 8 * DAY
     const h = harness({
-      parkTurn: async () => false,
+      parkTurn: async (state) => {
+        dispatchedAt.push(state.dispatchedAtMs)
+        return false
+      },
       releaseScheduledWork: async () => { throw new Error('scheduled cleanup failed') },
       noteDecision: async (_scope, options) => { triggers.push(options.trigger) },
-      generate: async (_provider, options) => options.tools === undefined
+      generate: async (options) => options.tools === undefined
         ? reply()
         : aspirationReply(),
     }, teenConfig(now))
@@ -1751,6 +1620,7 @@ describe('independent scheduled memory', () => {
     })
     expect(triggers).not.toContain('reflect')
     expect(h.log.filter((name) => name === 'parkTurn')).toHaveLength(2)
+    expect(new Set(dispatchedAt).size).toBe(1)
     expect(h.log).toContain('releaseScheduledWork')
     expect(h.log).not.toContain('commitSoulWork')
     expect(h.recorder.records.some((record) =>

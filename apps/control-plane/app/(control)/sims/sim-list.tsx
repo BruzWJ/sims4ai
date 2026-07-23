@@ -50,30 +50,29 @@ import {
 } from '../../../components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../../components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../../components/ui/tooltip'
-import type { SimStatus } from '../../../lib/control'
+import type { SimConfig, SimStatus } from '../../../lib/control'
 
 /**
  * A row as the server hands it over. Deliberately narrower than `SimConfig`: `userId` is a
  * tenancy fact the browser has no use for, and `params` is arbitrary jsonb. `lastSeenIso` is the
  * page's own augmentation — see the comment on it in page.tsx.
  */
-export interface SimRow {
-  playerId: string
-  simId: string
-  simName: string | null
-  householdId: string | null
-  householdName: string | null
-  status: SimStatus
-  provider: string | null
-  model: string | null
-  /** Decimal STRING — ARCHITECTURE.md §7. Never parse this into a number to display it. */
-  budgetUsd: string | null
-  maxLlmCallsPerHour: number | null
-  minResponseIntervalS: number | null
-  memoryFlushIntervalDays: number
-  soulReflectionIntervalDays: number
-  /** The agent-written soul. NULL means the Sim has not written about itself yet. */
-  soul: string | null
+export interface SimRow extends Pick<
+  SimConfig,
+  | 'playerId'
+  | 'simId'
+  | 'simName'
+  | 'householdId'
+  | 'householdName'
+  | 'status'
+  | 'provider'
+  | 'model'
+  | 'budgetUsd'
+  | 'minResponseIntervalS'
+  | 'memoryFlushIntervalDays'
+  | 'soulReflectionIntervalDays'
+  | 'soul'
+> {
   lastSeenIso: string | null
   modHealth: { healthy: boolean; updatedAtIso: string; detail: string | null } | null
 }
@@ -383,12 +382,7 @@ const draftOf = (sim: SimRow): Draft => ({
   soulDays: String(sim.soulReflectionIntervalDays),
 })
 
-/**
- * A textarea cannot hold NULL, so every cleared field arrives here as `''` — and `''` must not be
- * what gets stored. lib/prompts.ts emits each layer only when its text is non-empty, so an empty
- * string and a NULL produce the same prompt, but only NULL reads back as "unset". Store one of
- * them, and it has to be the one that means absent.
- */
+/** Empty optional settings are stored as NULL so they read back as unset. */
 const orNull = (text: string): string | null => text.trim() || null
 
 function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
@@ -419,10 +413,8 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
     && Number(value) >= 1 && Number(value) <= 10_000
   const memoryDaysValid = intervalValid(memoryDays)
   const soulDaysValid = intervalValid(soulDays)
-  // No model is a legitimate thing to save. Meeting a Sim and writing down who it is, before
-  // deciding what it costs to run it, is the normal order — and the row is already `unconfigured`,
-  // so nothing is lost. Removing a model from a RUNNING Sim is the dangerous case, and the server
-  // refuses that with a 409 the catch below puts on screen.
+  // No model is a legitimate thing to save: cadence and budget can be configured first while an
+  // unconfigured Sim remains inert. The server refuses removing a running Sim's model with a 409.
   const canSave = dirty && budgetValid && paceValid
     && memoryDaysValid && soulDaysValid && !saving
 
@@ -451,9 +443,7 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
       router.refresh()
       onClose()
     } catch (e) {
-      // Inline AND a toast. A toast is the wrong place to lose the news that several paragraphs of
-      // writing did not save: it fades while the person is still reading, leaving a dialog that
-      // looks exactly like a successful one.
+      // Keep the error in the dialog after the toast fades.
       const message = e instanceof Error ? e.message : 'could not save'
       setError(message)
       toast.error(message)
@@ -519,8 +509,8 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
                     />
                     {draft.model.trim() === '' ? (
                       <p className="text-xs text-muted-foreground">
-                        No model, so this Sim will not act. You can still write its Soul now and
-                        pick one later.
+                        No model, so this Sim will not act. You can save its other settings now and
+                        choose a model later.
                       </p>
                     ) : (
                       <p className="text-xs text-muted-foreground">
@@ -624,16 +614,15 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
               className="flex max-h-[60vh] flex-col gap-5 overflow-y-auto py-3"
             >
               <p className="rounded-lg bg-muted/50 p-3 text-xs text-muted-foreground">
-                Who this Sim <span className="font-medium text-foreground">is</span>. Every word
-                below is written by the Sim itself, not by you. You are reading who it has decided
-                it is and what it has decided it wants — a soul a researcher wrote would not be
-                evidence of anything the model did.
+                Who this Sim <span className="font-medium text-foreground">understands itself to be</span>.
+                The agent authors and amends every word on its configured reflection cadence; this
+                read-only view never makes the researcher a co-author.
               </p>
 
               <SoulField
                 id="soul-self"
                 title="Soul — who it has decided it is"
-                hint="The Sim rewrites this about once a week of its own life. It never restates the traits, likes or career the game supplies — those render live in the character sheet. This is what it has concluded about itself."
+                hint="The Sim amends this on its configured reflection cadence. It never restates the traits, likes, aspiration, or career the game supplies — those render live in the character sheet."
                 value={sim.soul ?? ''}
               />
 
@@ -836,7 +825,7 @@ function OpenRouterModelField({
             align="start"
             className="isolate z-50"
           >
-            <ComboboxPrimitive.Popup className="max-h-(--available-height) w-(--anchor-width) max-w-(--available-width) origin-(--transform-origin) overflow-y-auto rounded-lg bg-popover text-popover-foreground shadow-md ring-1 ring-foreground/10 duration-100 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95">
+            <ComboboxPrimitive.Popup className="max-h-(--available-height) w-(--anchor-width) max-w-(--available-width) origin-(--transform-origin) overflow-y-auto rounded-lg bg-popover text-popover-foreground shadow-md ring-1 ring-foreground/10 duration-100 data-[open]:animate-in data-[open]:fade-in-0 data-[open]:zoom-in-95 data-[closed]:animate-out data-[closed]:fade-out-0 data-[closed]:zoom-out-95">
               {catalogState === 'loading' && (
                 <p role="status" className="border-b px-3 py-2 text-xs text-muted-foreground">
                   Loading OpenRouter models…
@@ -982,18 +971,7 @@ const DirtyDot = () => (
   <span className="size-1.5 shrink-0 rounded-full bg-primary" aria-label="unsaved changes" />
 )
 
-/** One of the three soul fields. Prose, so the box is sized for paragraphs and grows with them. */
-/**
- * READ-ONLY. The soul belongs to the Sim.
- *
- * These were editable textareas, which made the researcher a co-author of the personality the
- * experiment exists to observe — and a soul a human wrote is not evidence of anything a model did.
- * The Sim writes its own; this window shows what it currently believes about itself.
- *
- * Empty is the honest state for a new Sim: it has not lived long enough to have concluded
- * anything. The facts the GAME authored — traits, aspiration, likes, career — are never copied in
- * here; they render live in the character sheet, so this cannot drift out of step with them.
- */
+/** Read-only agent-authored Soul; empty is the honest state before the first reflection. */
 function SoulField({
   id,
   title,

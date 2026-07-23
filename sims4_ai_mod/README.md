@@ -41,12 +41,13 @@ The game loads Python 3.7 bytecode, so the archive must be built with an exact P
 interpreter:
 
 ```bash
-PYTHON37=/absolute/path/to/python3.7 python3 build.py
+PYTHON37=/absolute/path/to/python3.7 bun run mod:build
 ```
 
-This creates `Sims4AI.ts4script`. `bun run mod:build` also refreshes the fixed server release asset;
-the control plane only copies that packaged asset at runtime. Manual copy locations and
-platform-specific details are in [`docs/SETUP.md`](../docs/SETUP.md).
+This creates `Sims4AI.ts4script`. The canonical root `bun run build` rebuilds it and explicitly
+supplies that exact artifact to the production control-plane build. A control-plane production
+build without an explicit artifact is rejected. Manual copy locations and platform-specific
+details are in [`docs/SETUP.md`](../docs/SETUP.md).
 
 After replacing the archive, fully quit and restart The Sims 4. Script mods attach only at game
 launch.

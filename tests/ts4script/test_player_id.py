@@ -3,13 +3,8 @@ from __future__ import annotations
 
 import re
 import stat
-import sys
-from pathlib import Path
 
 import pytest
-
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "sims4_ai_mod"))
 
 UUID_PATTERN = re.compile(r"^player-[0-9a-f]{32}$")
 

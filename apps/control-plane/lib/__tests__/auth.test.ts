@@ -1,8 +1,6 @@
 /**
- * Wiring tests for the control plane's auth. Both halves are now better-auth: humans hold a
- * session cookie, the mod holds an API key issued by the `@better-auth/api-key` plugin. Unkey is
- * gone, and with it the `identity.externalId` join that could resolve a key to the wrong tenant
- * without erroring.
+ * Wiring tests for the control plane's auth. Humans hold a session cookie and the mod holds an
+ * API key issued by the `@better-auth/api-key` plugin.
  *
  * These are deliberately shallow: they assert the things that break silently at boot — a missing
  * schema key, a route that forgets a verb, a session lookup that throws instead of denying.
@@ -121,10 +119,8 @@ describe('the mod credential', () => {
     expect(Object.keys(authTables)).toContain('apikey')
   })
 
-  it('keys carry their owner on the row, which is the whole reason Unkey went', () => {
-    // `referenceId` is `auth.user.id`. Under Unkey the tenant lived on a third system as
-    // `identity.externalId`, set by hand at provisioning: a key minted without it verified fine
-    // and resolved to nobody, one minted wrong resolved to somebody else, and neither errored.
+  it('keys carry their owner on the row', () => {
+    // `referenceId` is the database-owned `auth.user.id`.
     expect(authTables.apikey).toHaveProperty('referenceId')
   })
 })

@@ -16,9 +16,8 @@
 # drains during a pause. Do NOT call add_alarm* from a background thread.
 
 import logging
-import threading
-
 import queue
+import threading
 
 _log = logging.getLogger("sims4ai.game_thread")
 
@@ -35,7 +34,7 @@ _ACTIVE = False
 _AFTER_DRAIN = None
 
 
-class _Owner(object):
+class _Owner:
     """A strong, weakref-able owner so the alarm is not garbage-collected."""
 
 

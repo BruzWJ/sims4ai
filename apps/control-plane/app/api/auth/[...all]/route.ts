@@ -10,9 +10,8 @@
  * synthesises a 405 with a correct `Allow` header for anything else. Re-exporting PATCH/PUT/
  * DELETE as well would advertise methods that every endpoint below rejects anyway.
  *
- * NOTE — this authenticates HUMANS ONLY. The in-game mod never calls these paths; it presents an
- * API key that `resolveTenant()` (lib/auth.ts) verifies through Unkey. See lib/better-auth.ts for
- * why both paths must resolve to the same user id.
+ * NOTE — this authenticates HUMANS ONLY. The in-game mod presents a better-auth API key directly
+ * to `resolveTenant()`; both paths resolve to the same database-owned user id.
  */
 import { toNextJsHandler } from 'better-auth/next-js'
 

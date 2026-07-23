@@ -4,6 +4,15 @@ CREATE SCHEMA "research";
 --> statement-breakpoint
 CREATE SCHEMA "sim";
 --> statement-breakpoint
+CREATE TABLE "sim"."capture_session" (
+	"session_id" uuid PRIMARY KEY NOT NULL,
+	"ordinal" bigint GENERATED ALWAYS AS IDENTITY (sequence name "sim"."capture_session_ordinal_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 1 CACHE 1),
+	"user_id" text NOT NULL,
+	"player_id" text NOT NULL,
+	"active" boolean DEFAULT false NOT NULL,
+	"registered_at" timestamp with time zone DEFAULT now() NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE "research"."decision" (
 	"decision_uid" uuid PRIMARY KEY NOT NULL,
 	"ts" timestamp with time zone NOT NULL,
@@ -40,7 +49,7 @@ CREATE TABLE "sim"."decision_log" (
 	"source" text,
 	"idempotency_key" text,
 	"trigger" text,
-	"action_hash" text,
+	"action_id" text,
 	"action_label" text,
 	"description" text,
 	"used_llm" boolean,
@@ -58,8 +67,10 @@ CREATE TABLE "sim"."dedupe" (
 	"scope" text NOT NULL,
 	"dedupe_key" text NOT NULL,
 	"event_id" text,
+	"control_epoch" bigint NOT NULL,
 	"claimed_at" double precision NOT NULL,
-	CONSTRAINT "dedupe_scope_dedupe_key_pk" PRIMARY KEY("scope","dedupe_key")
+	CONSTRAINT "dedupe_scope_dedupe_key_pk" PRIMARY KEY("scope","dedupe_key"),
+	CONSTRAINT "dedupe_control_epoch_check" CHECK ("sim"."dedupe"."control_epoch" >= 0)
 );
 --> statement-breakpoint
 CREATE TABLE "research"."game_event" (
@@ -91,24 +102,26 @@ CREATE TABLE "sim"."ingress_receipt" (
 	"user_id" text NOT NULL,
 	"player_id" text NOT NULL,
 	"sim_id" text NOT NULL,
-	"request_id" text NOT NULL,
+	"request_id" text PRIMARY KEY NOT NULL,
 	"request_hash" text NOT NULL,
+	"capture_session_id" uuid NOT NULL,
+	"capture_sequence" bigint NOT NULL,
+	"control_epoch" bigint NOT NULL,
 	"claim_token" uuid,
-	"claimed_at" double precision NOT NULL,
 	"response_json" text,
 	"http_status" integer,
 	"provider" text,
-	"completed_at" double precision,
-	CONSTRAINT "ingress_receipt_kind_user_id_player_id_sim_id_request_id_pk" PRIMARY KEY("kind","user_id","player_id","sim_id","request_id"),
+	CONSTRAINT "ingress_receipt_capture_sequence_check" CHECK ("sim"."ingress_receipt"."capture_sequence" > 0),
 	CONSTRAINT "ingress_receipt_response_shape_check" CHECK (
-    ("sim"."ingress_receipt"."response_json" IS NULL AND "sim"."ingress_receipt"."http_status" IS NULL AND "sim"."ingress_receipt"."completed_at" IS NULL)
+    ("sim"."ingress_receipt"."response_json" IS NULL AND "sim"."ingress_receipt"."http_status" IS NULL)
     OR ("sim"."ingress_receipt"."response_json" IS NOT NULL AND "sim"."ingress_receipt"."http_status" IS NOT NULL
-        AND "sim"."ingress_receipt"."completed_at" IS NOT NULL AND "sim"."ingress_receipt"."claim_token" IS NULL))
+        AND "sim"."ingress_receipt"."claim_token" IS NULL))
 );
 --> statement-breakpoint
 CREATE TABLE "sim"."lease" (
 	"scope" text PRIMARY KEY NOT NULL,
 	"request_id" text NOT NULL,
+	"control_epoch" bigint NOT NULL,
 	"expires_at" double precision NOT NULL
 );
 --> statement-breakpoint
@@ -148,12 +161,6 @@ CREATE TABLE "research"."llm_call" (
     AND ("research"."llm_call"."abs_ticks" IS NULL OR "research"."llm_call"."abs_ticks" >= 0))
 );
 --> statement-breakpoint
-CREATE TABLE "sim"."llm_call" (
-	"id" bigint PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "sim"."llm_call_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 1 CACHE 1),
-	"scope" text NOT NULL,
-	"ts" double precision NOT NULL
-);
---> statement-breakpoint
 CREATE TABLE "sim"."mod_health" (
 	"scope" text PRIMARY KEY NOT NULL,
 	"player_id" text NOT NULL,
@@ -163,7 +170,6 @@ CREATE TABLE "sim"."mod_health" (
 	"healthy" boolean NOT NULL,
 	"snapshot" jsonb NOT NULL,
 	"abs_ticks" bigint,
-	"captured_at" double precision NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
@@ -193,16 +199,30 @@ CREATE TABLE "research"."observation" (
     AND ("research"."observation"."abs_ticks" IS NULL OR "research"."observation"."abs_ticks" >= 0))
 );
 --> statement-breakpoint
+CREATE TABLE "sim"."llm_call" (
+	"id" bigint PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "sim"."llm_call_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 1 CACHE 1),
+	"scope" text NOT NULL,
+	"ts" double precision NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE "sim"."pending" (
 	"request_id" text PRIMARY KEY NOT NULL,
 	"user_id" text NOT NULL,
 	"player_id" text NOT NULL,
 	"sim_id" text NOT NULL,
+	"control_epoch" bigint NOT NULL,
+	"capture_session_id" uuid NOT NULL,
+	"capture_sequence" bigint NOT NULL,
 	"state_json" text,
 	"receipts_json" text DEFAULT '{}' NOT NULL,
 	"version" integer DEFAULT 0 NOT NULL,
 	"claim_token" uuid,
-	"claimed_at" double precision
+	"claimed_at" double precision,
+	CONSTRAINT "pending_control_epoch_check" CHECK ("sim"."pending"."control_epoch" >= 0),
+	CONSTRAINT "pending_capture_sequence_check" CHECK ("sim"."pending"."capture_sequence" > 0),
+	CONSTRAINT "pending_shape_check" CHECK (
+    "sim"."pending"."state_json" IS NOT NULL
+    OR ("sim"."pending"."claim_token" IS NULL AND "sim"."pending"."claimed_at" IS NULL))
 );
 --> statement-breakpoint
 CREATE TABLE "sim"."player_owner" (
@@ -215,16 +235,13 @@ CREATE TABLE "sim"."provider_attempt" (
 	"scope" text PRIMARY KEY NOT NULL,
 	"attempt_id" bigint NOT NULL,
 	"provider" text NOT NULL,
-	"model" text NOT NULL,
+	"requested_model" text NOT NULL,
 	"provider_config_digest" text NOT NULL,
 	"run_config_digest" text NOT NULL,
-	"retry_ordinal" integer NOT NULL,
-	"outcome" text NOT NULL,
+	"outcome" text DEFAULT 'pending' NOT NULL,
 	"error" text,
-	"started_at" double precision NOT NULL,
+	"ts" double precision NOT NULL,
 	"completed_at" double precision,
-	"updated_at" double precision NOT NULL,
-	CONSTRAINT "provider_attempt_retry_check" CHECK ("sim"."provider_attempt"."retry_ordinal" >= 1),
 	CONSTRAINT "provider_attempt_digest_check" CHECK (
     "sim"."provider_attempt"."provider_config_digest" ~ '^[0-9a-f]{64}$'
     AND "sim"."provider_attempt"."run_config_digest" ~ '^[0-9a-f]{64}$'),
@@ -310,11 +327,22 @@ CREATE TABLE "sim"."scheduled_work" (
 	"reflected_soul" text,
 	"claim_token" uuid,
 	"claim_owner" text,
+	"claim_control_epoch" bigint,
+	"claim_capture_session_id" uuid,
+	"claim_capture_sequence" bigint,
 	"claim_expires_at" double precision,
 	"attempt_count" integer DEFAULT 0 NOT NULL,
 	"last_attempt_at" double precision,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "scheduled_work_claim_shape_check" CHECK (
+    ("sim"."scheduled_work"."claim_token" IS NULL AND "sim"."scheduled_work"."claim_owner" IS NULL
+        AND "sim"."scheduled_work"."claim_control_epoch" IS NULL AND "sim"."scheduled_work"."claim_capture_session_id" IS NULL
+        AND "sim"."scheduled_work"."claim_capture_sequence" IS NULL AND "sim"."scheduled_work"."claim_expires_at" IS NULL)
+    OR ("sim"."scheduled_work"."state" = 'pending' AND "sim"."scheduled_work"."claim_token" IS NOT NULL AND "sim"."scheduled_work"."claim_owner" IS NOT NULL
+        AND "sim"."scheduled_work"."claim_control_epoch" IS NOT NULL AND "sim"."scheduled_work"."claim_control_epoch" >= 0
+        AND "sim"."scheduled_work"."claim_capture_session_id" IS NOT NULL AND "sim"."scheduled_work"."claim_capture_sequence" > 0
+        AND "sim"."scheduled_work"."claim_expires_at" IS NOT NULL)),
 	CONSTRAINT "scheduled_work_aspiration_applied_shape_check" CHECK (
     NOT "sim"."scheduled_work"."aspiration_applied"
     OR ("sim"."scheduled_work"."lane" = 'soul' AND "sim"."scheduled_work"."kind" = 'soul_reflection'
@@ -344,6 +372,10 @@ CREATE TABLE "sim"."config" (
 	"household_id" text,
 	"household_name" text,
 	"status" text DEFAULT 'unconfigured' NOT NULL,
+	"control_epoch" bigint DEFAULT 0 NOT NULL,
+	"admitted_capture_session_id" uuid,
+	"admitted_capture_sequence" bigint,
+	"admitted_request_id" text,
 	"provider" text,
 	"model" text,
 	"max_llm_calls_per_hour" integer,
@@ -359,7 +391,6 @@ CREATE TABLE "sim"."config" (
 	"memory_cursor_id" bigint DEFAULT 0 NOT NULL,
 	"soul_reflection_at_ticks" bigint,
 	"schedule_observed_at_ticks" bigint,
-	"schedule_captured_at" double precision,
 	"memory_stage" integer,
 	"stage_start_ticks" bigint,
 	"first_seen" timestamp with time zone DEFAULT now() NOT NULL,
@@ -368,6 +399,12 @@ CREATE TABLE "sim"."config" (
 	CONSTRAINT "config_player_id_sim_id_pk" PRIMARY KEY("player_id","sim_id"),
 	CONSTRAINT "config_status_check" CHECK (
     "sim"."config"."status" IN ('unconfigured', 'paused', 'enabled')),
+	CONSTRAINT "config_control_epoch_check" CHECK ("sim"."config"."control_epoch" >= 0),
+	CONSTRAINT "config_admission_shape_check" CHECK (
+    ("sim"."config"."admitted_capture_session_id" IS NULL
+      AND "sim"."config"."admitted_capture_sequence" IS NULL AND "sim"."config"."admitted_request_id" IS NULL)
+    OR ("sim"."config"."admitted_capture_session_id" IS NOT NULL
+      AND "sim"."config"."admitted_capture_sequence" > 0 AND "sim"."config"."admitted_request_id" IS NOT NULL)),
 	CONSTRAINT "config_enabled_model_check" CHECK (
     "sim"."config"."status" <> 'enabled' OR "sim"."config"."model" IS NOT NULL),
 	CONSTRAINT "config_memory_stage_shape_check" CHECK (
@@ -512,6 +549,7 @@ CREATE TABLE "auth"."verification" (
 );
 --> statement-breakpoint
 ALTER TABLE "research"."game_event" ADD CONSTRAINT "game_event_actions_text_blob_digest_fk" FOREIGN KEY ("actions") REFERENCES "research"."text_blob"("digest") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "sim"."ingress_receipt" ADD CONSTRAINT "ingress_receipt_capture_session_id_capture_session_session_id_fk" FOREIGN KEY ("capture_session_id") REFERENCES "sim"."capture_session"("session_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "research"."llm_call" ADD CONSTRAINT "llm_call_prompt_layers_text_blob_digest_fk" FOREIGN KEY ("prompt_layers") REFERENCES "research"."text_blob"("digest") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "research"."llm_call" ADD CONSTRAINT "llm_call_messages_text_blob_digest_fk" FOREIGN KEY ("messages") REFERENCES "research"."text_blob"("digest") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "research"."llm_call" ADD CONSTRAINT "llm_call_raw_response_text_blob_digest_fk" FOREIGN KEY ("raw_response") REFERENCES "research"."text_blob"("digest") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
@@ -519,9 +557,15 @@ ALTER TABLE "research"."llm_call" ADD CONSTRAINT "llm_call_response_text_text_bl
 ALTER TABLE "research"."llm_call" ADD CONSTRAINT "llm_call_reasoning_text_text_blob_digest_fk" FOREIGN KEY ("reasoning_text") REFERENCES "research"."text_blob"("digest") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "research"."observation" ADD CONSTRAINT "observation_sheet_text_blob_digest_fk" FOREIGN KEY ("sheet") REFERENCES "research"."text_blob"("digest") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "research"."observation" ADD CONSTRAINT "observation_context_text_blob_digest_fk" FOREIGN KEY ("context") REFERENCES "research"."text_blob"("digest") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "sim"."pending" ADD CONSTRAINT "pending_capture_session_id_capture_session_session_id_fk" FOREIGN KEY ("capture_session_id") REFERENCES "sim"."capture_session"("session_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "sim"."provider_attempt" ADD CONSTRAINT "provider_attempt_attempt_id_llm_call_id_fk" FOREIGN KEY ("attempt_id") REFERENCES "sim"."llm_call"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "research"."run" ADD CONSTRAINT "run_sim_uid_sim_sim_uid_fk" FOREIGN KEY ("sim_uid") REFERENCES "research"."sim"("sim_uid") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "sim"."scheduled_work" ADD CONSTRAINT "scheduled_work_claim_capture_session_id_capture_session_session_id_fk" FOREIGN KEY ("claim_capture_session_id") REFERENCES "sim"."capture_session"("session_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "sim"."config" ADD CONSTRAINT "config_admitted_capture_session_id_capture_session_session_id_fk" FOREIGN KEY ("admitted_capture_session_id") REFERENCES "sim"."capture_session"("session_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "auth"."account" ADD CONSTRAINT "account_user_id_user_id_fk" FOREIGN KEY ("user_id") REFERENCES "auth"."user"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "auth"."session" ADD CONSTRAINT "session_user_id_user_id_fk" FOREIGN KEY ("user_id") REFERENCES "auth"."user"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+CREATE UNIQUE INDEX "capture_session_ordinal_uq" ON "sim"."capture_session" USING btree ("ordinal");--> statement-breakpoint
+CREATE UNIQUE INDEX "capture_session_active_player_uq" ON "sim"."capture_session" USING btree ("player_id") WHERE "sim"."capture_session"."active";--> statement-breakpoint
 CREATE INDEX "decision_sim_ts_idx" ON "research"."decision" USING btree ("sim_uid","ts" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "decision_run_idx" ON "research"."decision" USING btree ("run_id","ts" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "decision_outcome_idx" ON "research"."decision" USING btree ("outcome","ts" DESC NULLS LAST);--> statement-breakpoint
@@ -533,14 +577,14 @@ CREATE UNIQUE INDEX "decision_log_idempotency_uq" ON "sim"."decision_log" USING 
 CREATE INDEX "game_event_sim_ts_idx" ON "research"."game_event" USING btree ("sim_uid","ts" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "game_event_run_idx" ON "research"."game_event" USING btree ("run_id","ts" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "game_event_type_idx" ON "research"."game_event" USING btree ("type","ts" DESC NULLS LAST);--> statement-breakpoint
-CREATE INDEX "ingress_receipt_completed_idx" ON "sim"."ingress_receipt" USING btree ("completed_at") WHERE "sim"."ingress_receipt"."completed_at" IS NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX "ingress_receipt_capture_uq" ON "sim"."ingress_receipt" USING btree ("capture_session_id","capture_sequence");--> statement-breakpoint
 CREATE INDEX "llm_call_sim_ts_idx" ON "research"."llm_call" USING btree ("sim_uid","ts" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "llm_call_run_idx" ON "research"."llm_call" USING btree ("run_id","ts" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "llm_call_model_idx" ON "research"."llm_call" USING btree ("model","ts" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "llm_call_decision_idx" ON "research"."llm_call" USING btree ("decision_uid");--> statement-breakpoint
-CREATE INDEX "llm_call_scope_ts_idx" ON "sim"."llm_call" USING btree ("scope","ts");--> statement-breakpoint
 CREATE UNIQUE INDEX "mod_health_player_sim_uq" ON "sim"."mod_health" USING btree ("player_id","sim_id");--> statement-breakpoint
 CREATE INDEX "observation_sim_ts_idx" ON "research"."observation" USING btree ("sim_uid","ts" DESC NULLS LAST);--> statement-breakpoint
+CREATE INDEX "llm_call_scope_ts_idx" ON "sim"."llm_call" USING btree ("scope","ts");--> statement-breakpoint
 CREATE UNIQUE INDEX "provider_attempt_attempt_uq" ON "sim"."provider_attempt" USING btree ("attempt_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "sim_player_sim_uq" ON "research"."sim" USING btree ("player_id","sim_id");--> statement-breakpoint
 CREATE INDEX "run_sim_idx" ON "research"."run" USING btree ("sim_uid","started_at" DESC NULLS LAST);--> statement-breakpoint

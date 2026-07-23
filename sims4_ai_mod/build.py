@@ -6,14 +6,14 @@ Sims 4 ships its own Python 3.7 interpreter and its script-mod loader expects
 auto-compiles .py source at startup — shipping raw source results in a silent
 load skip. So this script:
 
-  1. Locates a Python 3.7 interpreter (Windows-side install, WSL-side, etc.).
+  1. Locates the configured Python 3.7 interpreter.
   2. Compiles each .py module under sims4_ai_mod/ai_sim_mod/ to a Python-3.7
      .pyc using py_compile.
   3. Packages those .pyc files into Sims4AI.ts4script with the flat loader layout
      (module.pyc next to where module.py would have been, NOT in __pycache__).
 
-Run from WSL or Windows:
-    python build.py
+Run from the repository root:
+    bun run mod:build
 """
 
 from __future__ import annotations
@@ -30,19 +30,6 @@ MOD_NAME = "Sims4AI"
 SOURCE_DIR = Path(__file__).parent / "ai_sim_mod"
 OUTPUT_FILE = Path(__file__).parent / f"{MOD_NAME}.ts4script"
 
-# Standard Windows Python 3.7 install locations (visible from WSL via /mnt/c).
-PY37_CANDIDATES_WIN = [
-    "/mnt/c/Python37/python.exe",
-    "/mnt/c/Program Files/Python37/python.exe",
-    "/mnt/c/Program Files (x86)/Python37/python.exe",
-]
-# Per-user Windows install (LOCALAPPDATA pattern).
-PY37_CANDIDATES_WIN_USER = [
-    "/mnt/c/Users/{user}/AppData/Local/Programs/Python/Python37/python.exe",
-    "/mnt/c/Users/{user}/AppData/Local/Programs/Python/Python37-32/python.exe",
-]
-
-
 def find_python37() -> str:
     """Return path to a Python 3.7 interpreter, or raise."""
     # 1. Explicit override via env var
@@ -50,10 +37,7 @@ def find_python37() -> str:
     if env and Path(env).exists():
         return env
 
-    # 2. Native Linux python3.7 — on PATH, or the local build `make python37` produces.
-    #    Distro packages for 3.7 are gone from current Debian/Ubuntu and uv's python-build-standalone
-    #    starts at 3.8, so on a modern WSL box building from source is the only way to get the exact
-    #    interpreter version the game's loader requires.
+    # 2. PATH, or the exact local interpreter produced by `make python37`.
     for cand in ("python3.7", "python37"):
         path = shutil.which(cand)
         if path:
@@ -62,41 +46,24 @@ def find_python37() -> str:
     if local.exists():
         return str(local)
 
-    # 3. Windows install paths visible from WSL
-    candidates = list(PY37_CANDIDATES_WIN)
-    try:
-        if Path("/mnt/c/Users").is_dir():
-            for user_dir in Path("/mnt/c/Users").iterdir():
-                if user_dir.name in {"Default", "Default User", "Public", "All Users", "WsiAccount"}:
-                    continue
-                for tmpl in PY37_CANDIDATES_WIN_USER:
-                    candidates.append(tmpl.format(user=user_dir.name))
-    except OSError:
-        # Under WSL, /mnt/c/Users holds other Windows accounts we cannot read. Scanning them is a
-        # best-effort convenience, so a permission error here must not replace the helpful
-        # "Python 3.7 not found" message below with a raw traceback.
-        pass
-    for cand in candidates:
-        try:
-            if Path(cand).exists():
-                return cand
-        except OSError:
-            continue
-
     raise RuntimeError(
         "Python 3.7 not found. Sims 4 uses Python 3.7 bytecode and the build script\n"
         "needs that exact version to produce loadable .pyc files.\n"
         "Run `make python37` to build it from source into ~/.local/python37 (a few minutes),\n"
-        "or install from https://www.python.org/downloads/release/python-3717/\n"
-        "(check 'Add Python 3.7 to PATH'), or set PYTHON37=<absolute-path-to-python>."
+        "or set PYTHON37=<absolute-path-to-python>."
     )
 
 
 def verify_py37(python_path: str) -> None:
-    out = subprocess.run([python_path, "--version"], capture_output=True, text=True, check=True)
-    version = (out.stdout or out.stderr).strip()
-    if "3.7" not in version:
-        raise RuntimeError(f"{python_path} reports {version!r}; expected Python 3.7")
+    out = subprocess.run(
+        [python_path, "-c", "import sys; print('.'.join(map(str, sys.version_info[:3])))"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    version = out.stdout.strip()
+    if version != "3.7.17":
+        raise RuntimeError(f"{python_path} reports Python {version}; expected Python 3.7.17")
     print(f"  using: {python_path}  ({version})")
 
 
@@ -121,34 +88,29 @@ def compile_to_pyc(python_path: str, source_dir: Path, work_dir: Path) -> list[t
             "-c",
             (
                 "import py_compile, sys; "
-                "py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)"
+                "py_compile.compile(sys.argv[1], cfile=sys.argv[2], dfile=sys.argv[3], "
+                "doraise=True, optimize=0, "
+                "invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)"
             ),
-            str(_winpath(py)),
-            str(_winpath(out_pyc)),
+            str(py),
+            str(out_pyc),
+            rel.as_posix(),
         ]
-        subprocess.run(cmd, check=True)
+        compiler_env = os.environ.copy()
+        compiler_env["PYTHONHASHSEED"] = "0"
+        subprocess.run(cmd, check=True, env=compiler_env)
         pairs.append((out_pyc, rel.with_suffix(".pyc").as_posix()))
         print(f"  compiled: {rel.as_posix()}")
     return pairs
 
-
-def _winpath(p: Path) -> Path:
-    """If running on WSL but invoking a Windows-side Python, rewrite /mnt/<drive>/...
-    to <DRIVE>:\\... so the Windows binary can find the file."""
-    s = str(p)
-    if s.startswith("/mnt/") and len(s) > 6 and s[6] == "/":
-        drive = s[5].upper()
-        return Path(f"{drive}:\\" + s[7:].replace("/", "\\"))
-    return p
-
-
 def package(pyc_pairs: list[tuple[Path, str]]) -> None:
-    if OUTPUT_FILE.exists():
-        OUTPUT_FILE.unlink()
-        print(f"  removed old {OUTPUT_FILE.name}")
-    with zipfile.ZipFile(OUTPUT_FILE, "w", zipfile.ZIP_DEFLATED) as zf:
-        for fs_path, arc_path in pyc_pairs:
-            zf.write(fs_path, arc_path)
+    with zipfile.ZipFile(OUTPUT_FILE, "w", compression=zipfile.ZIP_STORED) as zf:
+        for fs_path, arc_path in sorted(pyc_pairs, key=lambda pair: pair[1]):
+            info = zipfile.ZipInfo(arc_path, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_STORED
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            zf.writestr(info, fs_path.read_bytes())
     print(f"\n[ok] Built {OUTPUT_FILE.name} ({len(pyc_pairs)} compiled files)")
 
 

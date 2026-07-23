@@ -13,6 +13,8 @@ import { sql } from 'drizzle-orm'
 import { db } from '../../../packages/db/index'
 import { resolveTenant } from '../lib/auth'
 import { configureSim, getSim, setSimStatus } from '../lib/control'
+import { gameEventSchema } from '../lib/decide'
+import { wireResponseSchema } from '../lib/dispatch'
 
 const base = process.env.SIMS4AI_SMOKE_BASE ?? 'http://127.0.0.1:8765'
 const apiKey = process.env.SIMS4AI_API_KEY ?? ''
@@ -25,6 +27,9 @@ const simId = String(Number.parseInt(smokeId.slice(0, 12), 16) + 1)
 const householdId = String(Number.parseInt(smokeId.slice(12, 24), 16) + 1)
 const headers = { 'content-type': 'application/json', 'X-API-Key': apiKey }
 let failures = 0
+
+const isControlEpoch = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0
 
 function check(label: string, ok: boolean, detail = ''): void {
   console.log(`${ok ? '  PASS' : '  FAIL'}  ${label}${detail === '' ? '' : ` — ${detail}`}`)
@@ -43,25 +48,50 @@ async function post(path: string, body: unknown) {
   return { status: response.status, json, text }
 }
 
-const actions = [
-  {
-    id: 'smoke-eat', label: 'Eat a Fresh Meal', target: 'Kitchen', category: 'object',
-    commodities: ['hunger'], social: false,
+const availableActions = {
+  dynamic: {
+    entries: [{
+      id: `${smokeId}${smokeId}`,
+      label: 'Eat a Fresh Meal',
+      target: 'Kitchen',
+      category: 'object',
+      commodities: ['hunger'],
+    }],
+    health: { status: 'ready', reasons: [] },
   },
-]
-
+  life: {
+    entries: [],
+    health: { status: 'ready', reasons: [] },
+  },
+}
 const context = (ticks: number) => ({
   sim_name: 'Smoke Test',
+  sim_id: simId,
   age: 'Age.ADULT',
   mood: { name: 'Hungry', intensity: 2 },
   needs: { hunger: 8, energy: 75 },
   traits: ['Thoughtful'],
+  aspiration: null,
+  aspiration_reward_points: 0,
+  aspiration_options: [],
+  preferences: { likes: [], dislikes: [] },
+  skills: {},
+  relationships: [],
+  career: null,
+  inventory: [],
+  location: { current: 'Kitchen', map: [] },
+  calendar: [],
+  weather: null,
+  clubs: [],
   current_action: 'Idle',
   queued_actions: [],
   is_idle: true,
   on_lot: true,
+  at_work: false,
+  serviced_commodities: [],
   world: {
-    day: 3, sim_time: '14:00', game_speed: 1, abs_ticks: ticks, household_funds: 1200,
+    day: 3, sim_time: '14:00', game_speed: 1, abs_ticks: ticks,
+    build_mode: false, household_funds: 1200,
   },
 })
 
@@ -95,25 +125,23 @@ const modHealth = {
 function event(
   type: string,
   ticks: number,
+  controlEpoch: number,
   urgent = false,
   payload: Record<string, unknown> = {},
 ) {
-  return {
+  return gameEventSchema.parse({
     event_id: randomUUID(),
     type,
     dedupe_key: `smoke:${randomUUID()}`,
     scope: { player_id: playerId, sim_id: simId },
+    control_epoch: controlEpoch,
     ts: Date.now() / 1000,
-    game_time: { sim_day: 3, sim_hour: 14, abs_ticks: ticks },
-    on_lot: true,
-    game_speed: 1,
     urgent,
     payload,
     sim_context: context(ticks),
-    available_actions: actions,
-    available_actions_health: { status: 'ready', reasons: [] },
+    available_actions: availableActions,
     mod_health: modHealth,
-  }
+  })
 }
 
 async function researchCounts() {
@@ -152,8 +180,6 @@ async function successfulAccounting(): Promise<AccountingRow[]> {
 }
 
 const decimalCost = /^(?:0|[1-9]\d*)(?:\.\d+)?$/
-const canonicalUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
-
 function hasProviderCost(row: AccountingRow): boolean {
   const usage = row.raw_usage
   return usage !== null
@@ -172,9 +198,14 @@ async function poll<T>(read: () => Promise<T>, ready: (value: T) => boolean, tim
   return value
 }
 
-type ToolCall = { id: string; name: string; args: Record<string, unknown> }
-const callsOf = (body: Record<string, unknown>): ToolCall[] =>
-  Array.isArray(body['tool_calls']) ? body['tool_calls'] as ToolCall[] : []
+type Posted = Awaited<ReturnType<typeof post>>
+
+function parseSuccess(label: string, response: Posted, requestId: string) {
+  const parsed = wireResponseSchema.safeParse(response.json)
+  const ok = response.status === 200 && parsed.success && parsed.data.request_id === requestId
+  check(label, ok, ok ? '' : response.text)
+  return ok ? parsed.data : null
+}
 
 async function main(): Promise<void> {
   console.log(`\nSims4AI server acceptance — ${base}\n`)
@@ -195,13 +226,28 @@ async function main(): Promise<void> {
     sims: [{ sim_id: simId, sim_name: 'Smoke Test' }],
   })
   check('authenticated household sync succeeds', household.status === 200, household.text)
+  const rosterSim = (household.json['sims'] as {
+    status?: unknown
+    control_epoch?: unknown
+  }[] | undefined)?.[0]
   check(
     'roster starts unconfigured',
-    (household.json['sims'] as { status?: string }[] | undefined)?.[0]?.status === 'unconfigured',
+    rosterSim?.status === 'unconfigured',
   )
+  check(
+    'roster returns the current control epoch',
+    isControlEpoch(rosterSim?.control_epoch),
+  )
+  if (!isControlEpoch(rosterSim?.control_epoch)) return finish()
 
-  const unconfigured = await post('/v1/events', event('heartbeat', 1_000))
-  check('unconfigured event has no action', callsOf(unconfigured.json).length === 0)
+  const unconfiguredEvent = event('heartbeat', 1_000, rosterSim.control_epoch)
+  const unconfigured = await post('/v1/events', unconfiguredEvent)
+  const unconfiguredBody = parseSuccess(
+    'unconfigured event returns the canonical response',
+    unconfigured,
+    unconfiguredEvent.event_id,
+  )
+  check('unconfigured event has no action', unconfiguredBody?.tool_calls.length === 0)
   await new Promise((resolve) => setTimeout(resolve, 500))
   check(
     'unconfigured event writes no research rows',
@@ -222,9 +268,16 @@ async function main(): Promise<void> {
     maxLlmCallsPerHour: 40,
   })
   check('configuration transitions unconfigured → paused', configured?.status === 'paused')
+  if (configured === null) return finish()
 
-  const paused = await post('/v1/events', event('MoodChange', 2_000))
-  check('paused event has no action', callsOf(paused.json).length === 0)
+  const pausedEvent = event('MoodChange', 2_000, configured.controlEpoch)
+  const paused = await post('/v1/events', pausedEvent)
+  const pausedBody = parseSuccess(
+    'paused event returns the canonical response',
+    paused,
+    pausedEvent.event_id,
+  )
+  check('paused event has no action', pausedBody?.tool_calls.length === 0)
   await new Promise((resolve) => setTimeout(resolve, 500))
   check(
     'paused event writes no research rows',
@@ -233,61 +286,82 @@ async function main(): Promise<void> {
 
   const enabled = await setSimStatus(db, tenant.userId, { playerId, simId }, 'enabled')
   check('owner-scoped control transitions paused → enabled', enabled?.status === 'enabled')
+  if (enabled === null) return finish()
 
   const beforeAttempts = await llmAttempts()
-  const first = await post('/v1/events', event('SituationStarted', 3_000, true))
-  const firstCalls = callsOf(first.json)
-  check('canonical health/urgency event is admitted', first.status === 200, first.text)
+  const firstEvent = event('SituationStarted', 3_000, enabled.controlEpoch, true)
+  const first = await post('/v1/events', firstEvent)
+  const firstBody = parseSuccess(
+    'canonical health/urgency event is admitted',
+    first,
+    firstEvent.event_id,
+  )
+  if (firstBody === null) return finish()
+  const firstCalls = firstBody.tool_calls
   check('a real model attempt occurs before any fallback', await llmAttempts() > beforeAttempts)
   check('one safe act is dispatched', firstCalls.length === 1 && firstCalls[0]?.name === 'act')
-  if (firstCalls.length !== 1) return finish()
+  if (firstCalls.length !== 1 || firstCalls[0]?.name !== 'act') return finish()
 
-  const requestId = first.json['request_id']
-  check(
-    'event response carries the exact UUID request identity',
-    typeof requestId === 'string' && canonicalUuid.test(requestId),
-  )
-  if (typeof requestId !== 'string' || !canonicalUuid.test(requestId)) return finish()
+  const requestId = firstBody.request_id
   const busyCall = firstCalls[0]!
   const beforeBusy = await llmAttempts()
-  const busy = await post('/v1/tools/result', {
-    request_id: requestId,
-    results: { [busyCall.id]: { status: 'acted', action_id: busyCall.args['action_id'] } },
-  })
-  check('busy result is acknowledged', busy.status === 200)
-  check('busy result returns no menu/tool dispatch', callsOf(busy.json).length === 0)
+  const busyEnvelope = {
+    control_epoch: enabled.controlEpoch,
+    results: {
+      [busyCall.id]: {
+        status: 'acted',
+      },
+    },
+    idle_state: null,
+  }
+  const busy = await post('/v1/tools/result', { request_id: requestId, ...busyEnvelope })
+  const busyBody = parseSuccess(
+    'busy result is durably acknowledged',
+    busy,
+    requestId,
+  )
+  check('busy result returns no menu/tool dispatch', busyBody?.tool_calls.length === 0)
   check('busy result does not resume generation', await llmAttempts() === beforeBusy)
 
-  const idleWake = await post('/v1/events', event('queue_idle', 4_000, false, {
+  const idleWakeEvent = event('queue_idle', 4_000, enabled.controlEpoch, false, {
     caused_by: busyCall.id,
     caused_by_label: 'Eat a Fresh Meal',
-  }))
-  const idleWakeCalls = callsOf(idleWake.json)
-  check('idle wake makes another model decision', idleWakeCalls.length === 1)
-  if (idleWakeCalls.length !== 1) return finish()
+  })
+  const idleWake = await post('/v1/events', idleWakeEvent)
+  const idleWakeBody = parseSuccess(
+    'idle wake returns the canonical response',
+    idleWake,
+    idleWakeEvent.event_id,
+  )
+  if (idleWakeBody === null) return finish()
+  const idleWakeCalls = idleWakeBody.tool_calls
+  check(
+    'idle wake makes another action decision',
+    idleWakeCalls.length === 1 && idleWakeCalls[0]?.name === 'act',
+  )
+  if (idleWakeCalls.length !== 1 || idleWakeCalls[0]?.name !== 'act') return finish()
 
   const idleCall = idleWakeCalls[0]!
-  const idleRequestId = idleWake.json['request_id']
-  check(
-    'idle response carries the exact UUID request identity',
-    typeof idleRequestId === 'string' && canonicalUuid.test(idleRequestId),
-  )
-  if (typeof idleRequestId !== 'string' || !canonicalUuid.test(idleRequestId)) return finish()
+  const idleRequestId = idleWakeBody.request_id
   const beforeIdleResult = await llmAttempts()
-  const idle = await post('/v1/tools/result', {
-    request_id: idleRequestId,
+  const idleEnvelope = {
+    control_epoch: enabled.controlEpoch,
     results: {
       [idleCall.id]: {
         status: 'acted',
-        action_id: idleCall.args['action_id'],
-        label: 'Eat a Fresh Meal',
-        available_actions: actions,
-        available_actions_health: { status: 'ready', reasons: [] },
-        sim_context: context(5_000),
       },
     },
-  })
-  check('idle result with a fresh menu is acknowledged', idle.status === 200, idle.text)
+    idle_state: {
+      sim_context: context(5_000),
+      available_actions: availableActions,
+    },
+  }
+  const idle = await post('/v1/tools/result', { request_id: idleRequestId, ...idleEnvelope })
+  parseSuccess(
+    'idle result with fresh owner snapshots is durably acknowledged',
+    idle,
+    idleRequestId,
+  )
   check('idle result performs the resumed model call', await llmAttempts() > beforeIdleResult)
 
   const recorded = await poll(researchCounts, (counts) => counts.events >= 3
@@ -334,9 +408,17 @@ async function main(): Promise<void> {
     Number.isInteger(Number(row.revision))
       && ['dispatched', 'acted', 'failed', 'gone', 'unavailable'].includes(row.status)))
 
-  await setSimStatus(db, tenant.userId, { playerId, simId }, 'paused')
+  const stopped = await setSimStatus(db, tenant.userId, { playerId, simId }, 'paused')
+  check('owner-scoped control transitions enabled → paused', stopped?.status === 'paused')
+  if (stopped === null) return finish()
   const beforePausedAgain = await researchCounts()
-  await post('/v1/events', event('heartbeat', 6_000))
+  const finalPausedEvent = event('heartbeat', 6_000, stopped.controlEpoch)
+  const finalPaused = await post('/v1/events', finalPausedEvent)
+  parseSuccess(
+    'post-run paused event returns the canonical response',
+    finalPaused,
+    finalPausedEvent.event_id,
+  )
   await new Promise((resolve) => setTimeout(resolve, 500))
   check('post-run paused event still writes no row',
     JSON.stringify(await researchCounts()) === JSON.stringify(beforePausedAgain))

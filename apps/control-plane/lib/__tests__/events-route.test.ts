@@ -1,15 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { GAME_EVENT } from './game-event.fixture'
+import { GAME_EVENT, availableActions, gameEvent } from './game-event.fixture'
 
 const mocks = vi.hoisted(() => ({
   resolveTenant: vi.fn(),
   defaultPorts: vi.fn(),
-  claimIngressRequest: vi.fn(),
-  finishIngress: vi.fn(),
-  failIngress: vi.fn(),
-  ingressClaimError: vi.fn(),
-  responseFromIngress: vi.fn(),
+  handleIngressRequest: vi.fn(),
 }))
 
 vi.mock('../auth', () => ({ resolveTenant: mocks.resolveTenant }))
@@ -17,49 +13,49 @@ vi.mock('../decide', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../decide')>()
   return { ...actual, defaultPorts: mocks.defaultPorts }
 })
-vi.mock('../runtime', () => ({ getRecorder: () => ({ enabled: false }) }))
 vi.mock('../ingress', () => ({
-  claimIngressRequest: mocks.claimIngressRequest,
-  finishIngress: mocks.finishIngress,
-  failIngress: mocks.failIngress,
-  ingressClaimError: mocks.ingressClaimError,
-  responseFromIngress: mocks.responseFromIngress,
+  handleIngressRequest: mocks.handleIngressRequest,
 }))
 
 import { POST } from '../../app/api/v1/events/route'
+import { BufferedRecorder } from '../recording/buffered'
+import { NullRecorder } from '../recording/writer'
 
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.resolveTenant.mockResolvedValue({ userId: 'user-1' })
   mocks.defaultPorts.mockReturnValue({
-    verifyOwnership: async () => ({ ok: true }),
     getSim: async () => null,
   })
-  mocks.claimIngressRequest.mockResolvedValue({
-    kind: 'claimed',
-    claim: {
-      kind: 'event', userId: 'user-1', playerId: 'player-00000000000000000000000000000001', simId: '1',
-      requestId: '00000000-0000-4000-8000-000000000401', requestHash: 'hash', token: 'token',
-    },
+  mocks.handleIngressRequest.mockImplementation(async (_db, _request, handle) => {
+    const result = await handle(
+      {
+        kind: 'event',
+        userId: 'user-1',
+        playerId: 'player-00000000000000000000000000000001',
+        simId: '1',
+        requestId: '00000000-0000-4000-8000-000000000401',
+        requestHash: 'hash',
+        captureSessionId: GAME_EVENT.capture_session_id,
+        captureSequence: GAME_EVENT.capture_sequence,
+        controlEpoch: GAME_EVENT.control_epoch,
+        token: 'token',
+      },
+      new BufferedRecorder(new NullRecorder()),
+    )
+    return Response.json(result.body, { status: result.status })
   })
-  mocks.finishIngress.mockImplementation(async (_db, _claim, result) =>
-    Response.json(result.body, { status: result.status }))
-  mocks.responseFromIngress.mockImplementation((response) => new Response(response.responseText, {
-    status: response.status,
-    headers: {
-      'content-type': 'application/json',
-      ...(response.provider === null ? {} : { 'X-Sims4AI-Provider': response.provider }),
-    },
-  }))
 })
 
 describe('POST /v1/events current mod contract', () => {
   it('accepts the exact current payload', async () => {
-    const response = await POST(new Request('http://localhost/api/v1/events', {
-      method: 'POST',
-      headers: { 'x-api-key': 'valid', 'content-type': 'application/json' },
-      body: JSON.stringify(GAME_EVENT),
-    }))
+    const response = await POST(
+      new Request('http://localhost/v1/events', {
+        method: 'POST',
+        headers: { 'x-api-key': 'valid', 'content-type': 'application/json' },
+        body: JSON.stringify(GAME_EVENT),
+      }),
+    )
 
     expect(response.status).toBe(200)
     expect(await response.json()).toMatchObject({
@@ -67,40 +63,74 @@ describe('POST /v1/events current mod contract', () => {
       decision: 'noop',
       tool_calls: [],
     })
+    expect(mocks.handleIngressRequest).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        kind: 'event',
+        tenant: { userId: 'user-1' },
+        requestId: GAME_EVENT.event_id,
+        playerId: GAME_EVENT.scope.player_id,
+        simId: GAME_EVENT.scope.sim_id,
+        controlEpoch: GAME_EVENT.control_epoch,
+        captureSessionId: GAME_EVENT.capture_session_id,
+        captureSequence: GAME_EVENT.capture_sequence,
+      }),
+      expect.any(Function),
+    )
   })
 
-  it('returns the exact committed response on retry without entering decision finalization', async () => {
-    const responseText = '{"request_id":"00000000-0000-4000-8000-000000000401", "decision":"act", "tool_calls":[]}'
-    mocks.claimIngressRequest.mockResolvedValue({
-      kind: 'replay', response: { responseText, status: 200, provider: 'openrouter' },
+  it('terminates the paired no-Sim sentinel without creating Sim-scoped ingress state', async () => {
+    const response = await POST(
+      new Request('http://localhost/v1/events', {
+        method: 'POST',
+        headers: { 'x-api-key': 'valid', 'content-type': 'application/json' },
+        body: JSON.stringify(gameEvent({
+          scope: { ...GAME_EVENT.scope, sim_id: '0' },
+          sim_context: { ...GAME_EVENT.sim_context, sim_id: '0' },
+          available_actions: availableActions([]),
+        })),
+      }),
+    )
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({
+      request_id: GAME_EVENT.event_id,
+      decision: 'no_sim',
+      tool_calls: [],
     })
-
-    const response = await POST(new Request('http://localhost/api/v1/events', {
-      method: 'POST',
-      headers: { 'x-api-key': 'valid', 'content-type': 'application/json' },
-      body: JSON.stringify(GAME_EVENT),
-    }))
-
-    expect(await response.text()).toBe(responseText)
-    expect(response.headers.get('X-Sims4AI-Provider')).toBe('openrouter')
-    expect(mocks.finishIngress).not.toHaveBeenCalled()
+    expect(mocks.defaultPorts).not.toHaveBeenCalled()
+    expect(mocks.handleIngressRequest).not.toHaveBeenCalled()
   })
 
-  it.each([
-    { player_id: ' player-00000000000000000000000000000001', sim_id: '1' },
-    { player_id: 'player-00000000000000000000000000000001', sim_id: '1 ' },
-    { player_id: '0', sim_id: '1' },
-    { player_id: 'player-00000000000000000000000000000001', sim_id: '0' },
-    { player_id: 1, sim_id: '1' },
-  ])('rejects a noncanonical identity before claiming ingress: %o', async (scope) => {
-    const response = await POST(new Request('http://localhost/api/v1/events', {
-      method: 'POST',
-      headers: { 'x-api-key': 'valid', 'content-type': 'application/json' },
-      body: JSON.stringify({ ...GAME_EVENT, scope }),
-    }))
+  it('rejects a malformed event before claiming ingress', async () => {
+    const response = await POST(
+      new Request('http://localhost/v1/events', {
+        method: 'POST',
+        headers: { 'x-api-key': 'valid', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ...GAME_EVENT,
+          scope: { ...GAME_EVENT.scope, player_id: '0' },
+        }),
+      }),
+    )
 
     expect(response.status).toBe(400)
-    expect(await response.json()).toMatchObject({ error: { code: 'INVALID_EVENT' } })
-    expect(mocks.claimIngressRequest).not.toHaveBeenCalled()
+    expect(await response.json()).toMatchObject({
+      error: { code: 'INVALID_EVENT' },
+    })
+    expect(mocks.handleIngressRequest).not.toHaveBeenCalled()
+  })
+
+  it('rejects a capture sequence outside signed 64-bit storage before ingress', async () => {
+    const response = await POST(
+      new Request('http://localhost/v1/events', {
+        method: 'POST',
+        headers: { 'x-api-key': 'valid', 'content-type': 'application/json' },
+        body: JSON.stringify(gameEvent({ capture_sequence: '9223372036854775808' })),
+      }),
+    )
+
+    expect(response.status).toBe(400)
+    expect(mocks.handleIngressRequest).not.toHaveBeenCalled()
   })
 })

@@ -9,7 +9,7 @@
   ],
   "scripts": {
     "dev": "bun run --cwd apps/control-plane dev",
-    "build": "bun run --cwd apps/control-plane build",
+    "build": "bun run mod:build && SIMS4AI_MOD_ARTIFACT=sims4_ai_mod/Sims4AI.ts4script bun run --cwd apps/control-plane build",
     "start": "bun run --cwd apps/control-plane start",
     "db:up": "docker compose up -d --wait",
     "db:stop": "docker compose stop",
@@ -22,8 +22,9 @@
     "smoke": "bun run --cwd apps/control-plane smoke",
     "test": "bun run --cwd apps/control-plane test",
     "typecheck": "bun run --cwd apps/control-plane typecheck",
-    "mod:build": "cd sims4_ai_mod && python3 build.py && cd .. && SIMS4AI_MOD_ARTIFACT=sims4_ai_mod/Sims4AI.ts4script bun run apps/control-plane/scripts/prepare-server-assets.mts",
-    "mod:test": "uv run pytest tests/ts4script -q",
+    "mod:build": "uv run python sims4_ai_mod/build.py",
+    "mod:lint": "uv run ruff check --ignore-noqa sims4_ai_mod tests/ts4script",
+    "mod:test": "bun run mod:lint && bun run mod:build && uv run pytest tests/ts4script -q",
     "db:test:reset": "bun run packages/db/reset-test-database.ts"
   }
 }

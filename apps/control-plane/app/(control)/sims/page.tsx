@@ -48,7 +48,6 @@ export default async function SimsPage() {
     // Stays a decimal string end to end — ARCHITECTURE.md §7. Nothing on the way to the browser is
     // allowed to make this a number.
     budgetUsd: s.budgetUsd,
-    maxLlmCallsPerHour: s.maxLlmCallsPerHour,
     minResponseIntervalS: s.minResponseIntervalS,
     memoryFlushIntervalDays: s.memoryFlushIntervalDays,
     soulReflectionIntervalDays: s.soulReflectionIntervalDays,

@@ -21,12 +21,6 @@
  * All three columns live in one database, and the middle one is written by the same call that
  * creates the key. There is nothing to keep in step by hand.
  *
- * This replaced Unkey, where the middle link was `identity.externalId` on a THIRD system and had
- * to be set correctly at provisioning. Getting it wrong errored nowhere: the UI wrote `sim.config`
- * under the better-auth id, the mod authenticated fine and resolved to some other id, and
- * `claimOwnership()` either refused the Sim as another tenant's or registered a second copy of it.
- * The human's model choice, budget and start button then applied to a Sim that was not running.
- *
  * There is deliberately no FK from `sim.config.user_id` to `auth.user.id`: API-key ownership is
  * established before roster registration, and auth-account retirement is a separate policy.
  */
@@ -35,10 +29,7 @@ import { betterAuth } from 'better-auth'
 import { drizzleAdapter } from 'better-auth/adapters/drizzle'
 import { nextCookies } from 'better-auth/next-js'
 
-// Relative, not the `@/` alias: these resolve identically under next, tsc AND vitest, whereas the
-// alias needs bundler/tsconfig-paths support that the test runner has no config for.
-import { authSchema } from '../../../packages/db/index'
-import { db } from '../../../packages/db/index'
+import { authSchema, db } from '../../../packages/db/index'
 
 /**
  * REQUIRED, like DATABASE_URL. better-auth falls back to a well-known development default
@@ -86,16 +77,7 @@ export const auth = betterAuth({
   },
 
   plugins: [
-    /**
-     * The mod's credential. Replaced Unkey, and the whole reason is that the key row carries its
-     * owner in THIS database: `apikey.referenceId` is `auth.user.id`.
-     *
-     * Under Unkey the tenant came from `identity.externalId` on a third system, set by hand at
-     * provisioning. A key minted without it verified perfectly and resolved to nobody; a key
-     * minted with the wrong value resolved to the wrong tenant. Neither errored — the UI wrote
-     * `sim.config` under one id while the mod drove Sims under another. That class of bug is not
-     * mitigated here, it is deleted: there is no second system to disagree with.
-     */
+    /** The mod's credential; `apikey.referenceId` is the owning `auth.user.id`. */
     apiKey({
       // No `apiKeyHeaders`. This plugin's own header extraction is unused — `resolveTenant()`
       // reads the one header the mod sends (`X-API-Key`) and calls `verifyApiKey` with the
