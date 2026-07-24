@@ -84,7 +84,7 @@ def test_rejected_admission_consumes_nothing_and_does_not_supersede():
     assert _publish("1", 12, next_request)["capture_sequence"] == "2"
 
 
-def test_published_request_uuid_cannot_be_rebound_to_another_position():
+def test_capture_retains_only_current_per_sim_request_identities():
     session_id = capture.begin(14)
     capture.activate(14, session_id)
     request_id = "00000000-0000-4000-8000-000000000141"
@@ -92,6 +92,15 @@ def test_published_request_uuid_cannot_be_rebound_to_another_position():
 
     with pytest.raises(ValueError, match="reused"):
         _publish("2", 14, request_id)
+
+    for index in range(1, 1001):
+        _publish("1", 14, str(uuid.UUID(int=index)))
+
+    assert len(capture._published_by_sim) == 1
+    assert capture._reserved_requests == set()
+    rebound = _publish("2", 14, request_id)
+    assert capture.is_current_request(
+        "2", 14, session_id, rebound["capture_sequence"], request_id)
 
 
 def test_teardown_invalidates_the_session_and_published_requests():
@@ -280,8 +289,11 @@ def test_teardown_releases_an_inflight_admission_without_committing_it():
     worker.start()
     assert entered.wait(1)
 
+    with pytest.raises(ValueError, match="reused"):
+        _publish("2", 23, request_id)
     assert capture.clear(23)
     assert committed[0].is_set()
+    assert capture._reserved_requests == set()
     release.set()
     worker.join(1)
 

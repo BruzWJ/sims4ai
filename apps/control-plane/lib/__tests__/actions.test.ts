@@ -7,23 +7,24 @@ import {
   availableActionsSchema,
   combinedActionHealth,
   formatActionMenu,
+  isBlocked,
   prepareAvailableActions,
 } from '../actions'
 import {
   bestAction,
   dynamicActionSchema,
-  isBlocked,
   prepareDynamicActions,
 } from '../dynamic-actions'
+import type { DynamicAction } from '../dynamic-actions'
 import { lifeActionSchema, prepareLifeActions } from '../life-actions'
 import { CLAIM_REWARD, EAT, SELL_APPLE } from './game-event.fixture'
 
-const act = (o: Partial<Parameters<typeof isBlocked>[0]> & { id: string }) => ({
+const act = (o: Partial<DynamicAction> & { id: string }): DynamicAction => ({
   label: '', target: '', category: '', commodities: [], ...o,
 })
 const READY = { status: 'ready' as const, reasons: [] }
 
-describe('safety denylist', () => {
+describe('safety denylist — the ONE choke point, in actions.ts', () => {
   it.each([
     ['Die by Fire', ''], ['Reset Sim', ''], ['Delete Object', ''],
     ['motherlode', ''], ['Age Up', ''], ['Resurrect', ''],
@@ -53,13 +54,8 @@ describe('ranking and the drive layer', () => {
   ]
 
   it('a critical need hard-wins', () => {
-    const prepared = prepareDynamicActions(
-      menu,
-      { hunger: 10, fun: 90 },
-      {},
-      [],
-    )
-    expect(prepared.actions[0]?.id).toBe('eat')
+    const prepared = prepareDynamicActions(menu, { hunger: 10, fun: 90 }, {})
+    expect(prepared[0]?.id).toBe('eat')
   })
 
   it('matches a critical multiword pack motive to its exact commodity key', () => {
@@ -110,13 +106,8 @@ describe('ranking and the drive layer', () => {
 
   it('damps novelty so the Sim does not loop', () => {
     const needs = { hunger: 30, fun: 30 }
-    const first = prepareDynamicActions(menu, needs, {}, []).actions
-    const next = prepareDynamicActions(
-      menu,
-      needs,
-      { recentIds: [first[0]!.id] },
-      [],
-    ).actions
+    const first = prepareDynamicActions(menu, needs, {})
+    const next = prepareDynamicActions(menu, needs, { recentIds: [first[0]!.id] })
     expect(next[0]?.id).not.toBe(first[0]?.id)
   })
 
@@ -124,7 +115,7 @@ describe('ranking and the drive layer', () => {
     const dynamic = prepareDynamicActions([
       act({ id: 'tv', label: 'Watch TV', commodities: ['fun'] }),
       act({ id: 'eat', label: 'Eat', commodities: ['hunger'] }),
-    ], { hunger: 5, fun: 90 }, {}, []).actions
+    ], { hunger: 5, fun: 90 }, {})
     const life = prepareLifeActions([SELL_APPLE, CLAIM_REWARD])
 
     expect(dynamic.map((action) => action.id)).toEqual(['eat', 'tv'])

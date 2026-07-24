@@ -1,14 +1,13 @@
 import {
+  beginLlmCall,
   exceedsBudget,
-  finishLlmAttempt as finishLlmAttemptDb,
+  finishLlmCall,
   InvalidBudgetDecimalError,
   lifetimeSpend,
   renewLease,
-  tryBeginLlmAttempt,
   type Db,
   type ExecutionFence,
   type Scope,
-  type UnflushedLlmCosts,
 } from '../../../packages/db/index'
 
 import {
@@ -17,9 +16,6 @@ import {
   type GenerateResult,
   type ProviderConfig,
 } from './llm'
-import type { GenerationSpec } from './prompts'
-import { stableStringify } from './recording/models'
-import type { DecisionTrace } from './recording/trace'
 import { generationTimeoutMs, type RequestDeadline } from './request-deadline'
 
 export type GenerationAdmission =
@@ -33,8 +29,7 @@ export interface GenerationAdmissionInput {
   budgetUsd: string | null
   deadline: RequestDeadline
   leaseTtlSeconds: number
-  unflushedCosts: UnflushedLlmCosts
-  lifetimeSpend(scope: Scope, unflushed: UnflushedLlmCosts): Promise<string>
+  lifetimeSpend(scope: Scope): Promise<string>
   renewLease(fence: ExecutionFence, ttlSeconds: number): Promise<boolean>
 }
 
@@ -42,6 +37,15 @@ export type OperationalGenerationInput = Omit<GenerateOptions, 'beginAttempt' | 
   fence: ExecutionFence
   maxLlmCallsPerHour: number
   provider: ProviderConfig
+  /** The immutable run this physical call is evidence for. */
+  runId: string
+  /** Set instead of a decision when the call belongs to a scheduled reflection. */
+  jobId?: string | null
+  /**
+   * Every admitted attempt id, in order. The rate claim precedes the decision by the whole turn,
+   * so this is the only place the two can be joined — see `recordTurn`'s attribution UPDATE.
+   */
+  onAttempt?: ((attemptId: string) => void) | undefined
 }
 
 export interface OperationalGenerationPorts {
@@ -53,18 +57,26 @@ export interface OperationalGenerationPorts {
 /** The one production adapter for the exact operational spend, lease, and attempt ledger. */
 export function defaultOperationalGenerationPorts(db: Db): OperationalGenerationPorts {
   return {
-    lifetimeSpend: (scope, unflushed) => lifetimeSpend(db, scope, unflushed),
+    lifetimeSpend: (scope) => lifetimeSpend(db, scope),
     renewLease: (fence, ttl) => renewLease(db, fence, ttl),
-    generate: ({ fence, maxLlmCallsPerHour, provider, ...options }) => generate(provider, {
-      ...options,
-      beginAttempt: (attempt) =>
-        tryBeginLlmAttempt(db, fence, maxLlmCallsPerHour, attempt),
-      async finishAttempt(attemptId, settlement) {
-        if (!(await finishLlmAttemptDb(db, fence.scope, attemptId, settlement))) {
-          throw new Error('operational model attempt settlement was not acknowledged')
-        }
-      },
-    }),
+    generate: ({ fence, maxLlmCallsPerHour, provider, runId, jobId, onAttempt, ...options }) =>
+      generate(provider, {
+        ...options,
+        async beginAttempt(attempt) {
+          const attemptId = await beginLlmCall(db, fence, maxLlmCallsPerHour, {
+            ...attempt,
+            runId,
+            jobId: jobId ?? null,
+          })
+          if (attemptId !== null) onAttempt?.(attemptId)
+          return attemptId
+        },
+        async finishAttempt(attemptId, settlement) {
+          if (!(await finishLlmCall(db, fence.scope, attemptId, settlement))) {
+            throw new Error('operational model attempt settlement was not acknowledged')
+          }
+        },
+      }),
   }
 }
 
@@ -74,10 +86,7 @@ export async function admitGeneration(
 ): Promise<GenerationAdmission> {
   if (input.budgetUsd !== null) {
     try {
-      if (exceedsBudget(
-        await input.lifetimeSpend(input.fence.scope, input.unflushedCosts),
-        input.budgetUsd,
-      )) {
+      if (exceedsBudget(await input.lifetimeSpend(input.fence.scope), input.budgetUsd)) {
         return { kind: 'budget', error: 'cumulative USD budget reached' }
       }
     } catch (error) {
@@ -102,24 +111,4 @@ export async function admitGeneration(
   return timeoutMs === null
     ? { kind: 'deadline' }
     : { kind: 'admitted', timeoutMs }
-}
-
-/** Record the exact successful provider response through the same trace projection everywhere. */
-export function recordOperationalGeneration(
-  trace: DecisionTrace,
-  generation: GenerationSpec,
-  reply: GenerateResult,
-  unflushedCosts: Record<string, string>,
-  failure?: { outcome: string; error: string },
-): void {
-  trace.llmCall(reply.meta, {
-    ...(failure ?? {}),
-    promptLayers: generation.layers,
-    messages: generation.messages,
-    rawResponse: reply.rawResponse,
-    responseText: stableStringify({ text: reply.text, tool_calls: reply.toolCalls }),
-  })
-  if (reply.meta.costUsd !== null) {
-    unflushedCosts[trace.decisionUid] = reply.meta.costUsd
-  }
 }

@@ -24,13 +24,9 @@ export default defineConfig({
   schema: ['./schema.ts', './auth-schema.ts'],
   out: './drizzle',
   dialect: 'postgresql',
-  // Every schema we own. `auth` MUST be here: it holds the accounts and the mod's API keys, and
-  // omitting it would make the next `generate` see those tables as unmanaged.
-  //
-  // The key is `schemaFilter`, singular. It was `schemasFilter` — not an option drizzle-kit
-  // knows, so it was silently ignored and the filter never applied at all. Nothing broke, because
-  // every schema in this database happens to be ours; the guard was simply inert, which is the
-  // worst state for a guard to be in.
-  schemaFilter: ['sim', 'research', 'auth'],
+  // There is no `schemaFilter`: every table lives in `public`, so there is nothing to filter to.
+  // It used to list `sim`, `research` and `auth`, and had to be kept in step with the `schema`
+  // list above by hand — a file listed but not filtered emitted nothing while `generate` reported
+  // success.
   dbCredentials: { url },
 })

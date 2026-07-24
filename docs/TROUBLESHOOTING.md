@@ -254,7 +254,7 @@ rejected — both surface in `ai.status`.
 ## A Sim is started but nothing happens
 
 First check whether the event crossed the lived-decision boundary. These requests deliberately
-produce **no research or decision-journal row at all**:
+produce **no `decision` row at all**:
 
 | No-row gate | Why |
 |---|---|
@@ -273,7 +273,7 @@ Once admitted, world and concurrency gates are recorded with distinct outcomes:
 | `no_actions` | A legitimate fallback was needed, but the live menu contained no eligible action. |
 
 ```sql
-SELECT ts, trigger, outcome, reason FROM research.decision ORDER BY ts DESC LIMIT 20;
+SELECT ts, caused_by, outcome, description FROM decision ORDER BY id DESC LIMIT 20;
 ```
 
 Every enabled Sim in the active household is driven independently, selected or not. Selection only
@@ -288,8 +288,11 @@ loaded lot should show activity within two minutes even if nothing is happening 
 ## The model is never called
 
 There are three distinct states: no physical attempt started, an attempt started but failed or is
-still pending, or a provider response returned and reached research recording. Check them in that
-order; a failed attempt does not create a `research.llm_call` row.
+still pending, or a provider response returned. Check them in that order — they are all three the
+same `llm_call` row at different points in its life. One row is `INSERT`ed **before** the call, under
+the per-Sim rate mutex, and `UPDATE`d after it with the served model, tokens and cost, so an attempt
+that never came back still leaves the row that proves it started (`outcome = 'pending'`), and one
+that failed leaves it with `outcome = 'error'`.
 
 Provider keys are **not** in `.env`. They are per-user and stored in the database. The three
 runtime variables are `NEXT_PUBLIC_APP_URL`, `DATABASE_URL`, and `BETTER_AUTH_SECRET`; the only
@@ -297,77 +300,86 @@ additional template value is the isolated `SIMS4AI_TEST_DATABASE_URL` used by te
 of them is a provider key.
 
 **1. No attempt:** inspect the current Sim configuration and only the existence of its credential
-(never select the secret value). The same request's `research.decision.error` explains admission,
-budget, or missing-model failures that occurred before a provider attempt:
+(never select the secret value). The same request's `decision.error` explains admission, budget, or
+missing-model failures that occurred before a provider attempt:
 
 ```sql
 WITH configured AS (
-  SELECT c.*,
-    coalesce(c.params->>'credential_key',
-      upper(regexp_replace(coalesce(c.provider, 'openrouter'), '[^A-Za-z0-9]', '_', 'g'))
+  SELECT s.*,
+    coalesce(s.params->>'credential_key',
+      upper(regexp_replace(coalesce(s.provider, 'openrouter'), '[^A-Za-z0-9]', '_', 'g'))
       || '_API_KEY') AS credential_key
-  FROM sim.config AS c
-  WHERE c.player_id = 'PLAYER_ID' AND c.sim_id = 'SIM_ID'
+  FROM sim AS s
+  WHERE s.player_id = 'PLAYER_ID' AND s.sim_id = 'SIM_ID'
 )
 SELECT c.status, c.provider, c.model, c.credential_key,
   EXISTS (
-    SELECT 1 FROM sim.user_setting AS setting
+    SELECT 1 FROM user_setting AS setting
     WHERE setting.user_id = c.user_id AND setting.key = c.credential_key
       AND nullif(btrim(setting.value), '') IS NOT NULL
   ) AS credential_configured
 FROM configured AS c;
 
 SELECT decision.ts, decision.outcome, decision.error
-FROM research.decision AS decision
-JOIN research.sim AS seen ON seen.sim_uid = decision.sim_uid
-WHERE seen.player_id = 'PLAYER_ID' AND seen.sim_id = 'SIM_ID'
-ORDER BY decision.ts DESC LIMIT 20;
+FROM decision
+WHERE decision.player_id = 'PLAYER_ID' AND decision.sim_id = 'SIM_ID'
+ORDER BY decision.id DESC LIMIT 20;
 ```
 
 Sign in, put the OpenRouter key in **`/settings`**, then choose a text-and-tool-capable model under
 the Sim's **Configure** dialog.
 
-**2. Attempt started:** `sim.llm_call` is the exact append-only hourly counter. It deliberately
-contains only the scope and attempt timestamp:
+**2. Attempt started:** every physical attempt is one `llm_call` row inserted before the call, so
+`count(*)` over the last hour *is* the per-hour cap — nothing to reconcile, nothing lagging:
 
 ```sql
-SELECT to_timestamp(attempt.ts) AS started_at
-FROM sim.llm_call AS attempt
-JOIN sim.config AS config
-  ON attempt.scope = config.player_id || chr(31) || config.sim_id
-WHERE config.player_id = 'PLAYER_ID' AND config.sim_id = 'SIM_ID'
-ORDER BY attempt.id DESC LIMIT 20;
+SELECT count(*) AS calls_last_hour
+FROM llm_call
+WHERE player_id = 'PLAYER_ID' AND sim_id = 'SIM_ID'
+  AND started_at >= now() - interval '1 hour';
 ```
 
-The replace-in-place `sim.provider_attempt` row reports health for the latest requested provider
-configuration. It never duplicates the served model, tokens, or cost:
+The same rows are the provider-health chain. `outcome` is the attempt's own lifecycle — `pending`
+until the call returns, then `ok` or `error` with the reason in `error`:
 
 ```sql
-SELECT attempt.provider, attempt.requested_model, attempt.provider_config_digest,
-  attempt.run_config_digest, attempt.outcome, attempt.error,
-  to_timestamp(attempt.ts) AS started_at,
-  to_timestamp(attempt.completed_at) AS completed_at
-FROM sim.provider_attempt AS attempt
-WHERE attempt.scope = 'PLAYER_ID' || chr(31) || 'SIM_ID';
+SELECT call.started_at, call.completed_at, call.outcome, call.error,
+  call.provider, call.requested_model, call.served_model,
+  run.model AS run_model, run.config_digest
+FROM llm_call AS call
+JOIN run ON run.run_id = call.run_id
+WHERE call.player_id = 'PLAYER_ID' AND call.sim_id = 'SIM_ID'
+ORDER BY call.id DESC LIMIT 20;
 ```
 
 - **401 / 403** — key invalid, expired, or billing-blocked. Verify it at https://openrouter.ai/keys.
 - **400 `model not found`** — choose a current model from the refreshed Configure list.
 - **429** — rate-limited or out of credits. Wait, top up, or switch models.
 
-Counter timestamps are append-only; provider health is replaced by each newly admitted attempt.
-After a model or run-configuration change, `ai.status` rejects health evidence whose requested
-provider, requested model, or run digest no longer matches.
+Attempts are never replaced, so the whole chain stays readable. `ai.status` reports health from the
+newest attempt **belonging to the run the Sim is on now** — the run *is* the `(Sim, model,
+config_digest)` triple, so a model or configuration change moves to a different run and the older
+attempts stop counting as evidence for it. A configuration that has never been run has no row at
+all, and reports as unmeasured rather than unhealthy.
 
-**3. Response returned:** served-model, token, cost, and latency telemetry live in
-`research.llm_call` after the asynchronous research writer flushes:
+**3. Response returned:** the same row gains its served model, tokens, cost, and latency in the
+`UPDATE` that closes the attempt. Recording is synchronous with the turn, so there is no flush to
+wait for — if the row still says `pending`, the call itself has not come back:
 
 ```sql
-SELECT call.ts, call.model, call.finish_reason, call.latency_ms, call.total_tokens, call.cost_usd
-FROM research.llm_call AS call
-JOIN research.sim AS seen ON seen.sim_uid = call.sim_uid
-WHERE seen.player_id = 'PLAYER_ID' AND seen.sim_id = 'SIM_ID'
-ORDER BY call.ts DESC LIMIT 20;
+SELECT call.completed_at, call.served_model, call.finish_reason,
+  call.latency_ms, call.total_tokens, call.cost_usd
+FROM llm_call AS call
+WHERE call.player_id = 'PLAYER_ID' AND call.sim_id = 'SIM_ID' AND call.outcome = 'ok'
+ORDER BY call.id DESC LIMIT 20;
+```
+
+`cost_usd` is what the provider billed for that exact generation, taken verbatim, so the Sim's
+lifetime spend — the number the budget gate compares against — is just the sum:
+
+```sql
+SELECT coalesce(sum(cost_usd), 0) AS lifetime_usd
+FROM llm_call WHERE player_id = 'PLAYER_ID' AND sim_id = 'SIM_ID';
 ```
 
 ---
@@ -384,7 +396,8 @@ A slow model, cold start, or long reasoning budget can therefore yield a safe fa
 an abandoned action. Latency for provider calls that actually started is recorded:
 
 ```sql
-SELECT ts, model, latency_ms, total_tokens FROM research.llm_call ORDER BY ts DESC LIMIT 20;
+SELECT started_at, served_model, latency_ms, total_tokens
+FROM llm_call ORDER BY id DESC LIMIT 20;
 ```
 
 ---
@@ -435,11 +448,13 @@ Server-side edits need no such thing — `bun run dev` hot-reloads.
 
 ## Reading the record
 
-Everything is in PostgreSQL: `sim.*` for operational state, `research.*` for the append-only
-record, `auth.*` for accounts and keys. There is no log file to tail — the record *is* the log, and
-it includes admitted events that were gated before the model (off-lot, fast-forward, dedupe, and
-budget/rate handling). Unconfigured or paused requests, tempo-throttled routine events, and busy
-heartbeats stop before the recording boundary and intentionally leave no row.
+Everything is in PostgreSQL, in one `public` schema — 20 tables, all written in the same
+transaction as the turn they describe (ARCHITECTURE.md §7). There is no log file to tail — the record
+*is* the log, and there is no writer queue behind it either: a row you cannot see is a turn that did
+not happen, not one still waiting to be flushed. It includes admitted events that were gated before
+the model (off-lot, fast-forward, dedupe, and budget/rate handling). Unconfigured or paused requests,
+tempo-throttled routine events, and busy heartbeats stop before the recording boundary and
+intentionally leave no row.
 
 ```bash
 bun run db:studio                      # Drizzle Studio
@@ -448,17 +463,22 @@ psql "$DATABASE_URL"                   # or straight SQL
 
 ```sql
 -- what the Sim did today, and why
-SELECT ts, trigger, outcome, action_label, used_llm, reason
-FROM research.decision ORDER BY ts DESC LIMIT 50;
+SELECT d.ts, d.caused_by, d.outcome, d.action_label, d.description,
+  EXISTS (SELECT 1 FROM llm_call AS c WHERE c.decision_id = d.id) AS used_llm
+FROM decision AS d ORDER BY d.id DESC LIMIT 50;
 
--- what it cost, per model
-SELECT model, count(*), sum(total_tokens), sum(cost_usd)
-FROM research.llm_call GROUP BY model;
+-- what it cost, per model actually served
+SELECT served_model, count(*), sum(total_tokens), sum(cost_usd)
+FROM llm_call WHERE outcome = 'ok' GROUP BY served_model;
 
 -- did the actions it chose actually work?
-SELECT status, count(*) FROM research.tool_call
-WHERE phase = 'result' GROUP BY status;
+SELECT status, count(*) FROM decision
+WHERE dispatch_id IS NOT NULL GROUP BY status;
 ```
+
+The last one used to read a separate tool-call table. There isn't one: a dispatch was only ever the
+`decision` it belongs to, so `decision.dispatch_id` names the wire hop and `decision.status` is what
+the game reported back about it.
 
 ---
 
@@ -466,6 +486,6 @@ WHERE phase = 'result' GROUP BY status;
 
 If you find a failure mode that isn't covered here, please open an issue with:
 - Output of `make help` (it prints the resolved `MODS_DIR`) and `bun run smoke`,
-- The last few rows of `research.decision` around the failure,
+- The last few rows of `decision` around the failure,
 - The exact cheat command you typed,
 - Game version (Game Options → About).

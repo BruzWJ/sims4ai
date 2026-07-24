@@ -6,7 +6,7 @@
  *      set a key".
  *   2. The API key the in-game mod authenticates with. This is the one that scopes Sims to you.
  *
- * Both are per-user: `sim.user_setting` is keyed by `auth.user.id`, which is also carried by each
+ * Both are per-user: `user_setting` is keyed by `auth_user.id`, which is also carried by each
  * minted API-key row and used to scope the Sims the mod may drive.
  */
 'use client'
@@ -38,7 +38,7 @@ interface KeyRow {
 
 /**
  * MUST match `providerCredential()`'s default in lib/auth.ts and `credentialKeyFor()` in
- * lib/decide.ts, exactly, including case. `sim.user_setting` is keyed by this string, so a
+ * lib/decide.ts, exactly, including case. `user_setting` is keyed by this string, so a
  * mismatch does not fail — it stores the credential under a name nothing reads. The UI reports
  * the key as saved and every Sim then fails its first decision for want of one.
  *
@@ -228,7 +228,7 @@ export default function SettingsPage(): React.JSX.Element {
           {savingProvider ? 'Saving…' : 'Save provider key'}
         </Button>
         <p className="text-xs text-muted-foreground">
-          Stored in <code>sim.user_setting</code>, scoped to your account, and never shown again.
+          Stored in <code>user_setting</code>, scoped to your account, and never shown again.
         </p>
       </section>
 

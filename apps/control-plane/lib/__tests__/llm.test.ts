@@ -13,8 +13,9 @@ import {
   generate,
   getModel,
   LlmCapacityExhaustedError,
-  providerConfigDigest,
+  providerCacheKey,
   toDecimalString,
+  type LlmCallAttempt,
 } from '../llm'
 
 const CFG = {
@@ -24,13 +25,29 @@ const CFG = {
   baseUrl: 'https://openrouter.example/api/v1',
 }
 
+/**
+ * One physical attempt admits itself, then settles itself. `beginAttempt` returns the row id the
+ * ledger INSERTed before the request — that row is the per-hour cap — or `null` when the cap is
+ * already reached. There is no retry ordinal: every physical attempt is its own row.
+ */
 const OPTS = {
   system: 'You are a Sim.',
   messages: [{ role: 'user' as const, content: 'You feel hungry.' }],
   timeoutMs: 5_000,
-  runConfigDigest: 'r'.repeat(64),
-  beginAttempt: async (attempt: { retryOrdinal: number }) => String(attempt.retryOrdinal),
+  beginAttempt: async () => '1',
   finishAttempt: async () => {},
+}
+
+/** Admit `n` attempts and then deny, recording every attempt the layer asked to start. */
+function meter(limit = Number.POSITIVE_INFINITY) {
+  const started: LlmCallAttempt[] = []
+  return {
+    started,
+    beginAttempt: async (attempt: LlmCallAttempt) => {
+      started.push(attempt)
+      return started.length > limit ? null : String(started.length)
+    },
+  }
 }
 
 /** A minimal OpenAI-shaped chat completion, with whatever usage the test cares about. */
@@ -234,7 +251,7 @@ describe('G — record what the provider actually served', () => {
   })
 
   it('falls back to the requested model only when the provider names none', () => {
-    const res = buildResult(CFG, { response: { modelId: '' } }, 5, 1)
+    const res = buildResult(CFG, { response: { modelId: '' } }, 5)
     expect(res.meta.model).toBe(CFG.model)
   })
 
@@ -268,7 +285,6 @@ describe('reply shapes', () => {
     expect(res.text).toBe('I make a sandwich.')
     expect(res.toolCalls).toEqual([])
     expect(res.meta.finishReason).toBe('stop')
-    expect(res.meta.attempt).toBe(1)
     expect(res.meta.provider).toBe('openrouter')
   })
 
@@ -341,20 +357,15 @@ describe('reply shapes', () => {
 describe('physical provider-attempt metering', () => {
   it('checks capacity immediately before the first physical request', async () => {
     const stub = stubFetch(chatResponse())
-    const attempts: number[] = []
+    const gate = meter(0)
 
-    await expect(generate(CFG, {
-      ...OPTS,
-      beginAttempt: async (attempt) => {
-        attempts.push(attempt.retryOrdinal)
-        return null
-      },
-    })).rejects.toMatchObject({
+    await expect(generate(CFG, { ...OPTS, ...gate })).rejects.toMatchObject({
       name: 'LlmCapacityExhaustedError',
       attemptsStarted: 0,
     })
 
-    expect(attempts).toEqual([1])
+    expect(gate.started).toHaveLength(1)
+    // The cap is checked BEFORE the request, so a denied attempt costs the provider nothing.
     expect(stub.bodies()).toEqual([])
   })
 
@@ -373,41 +384,33 @@ describe('physical provider-attempt metering', () => {
         headers: { 'content-type': 'application/json' },
       })
     }))
-    const attempts: number[] = []
-    const outcomes: {
-      id: string
-      settlement:
-        | { outcome: 'error'; error: string }
-        | { outcome: 'ok' }
-    }[] = []
+    const gate = meter()
+    const outcomes: { id: string; outcome: string; error?: string }[] = []
 
-    const result = await generate(CFG, {
+    await generate(CFG, {
       ...OPTS,
-      beginAttempt: async (attempt) => {
-        attempts.push(attempt.retryOrdinal)
-        expect(attempt).toMatchObject({
-          provider: CFG.provider,
-          model: CFG.model,
-          providerConfigDigest: providerConfigDigest(CFG),
-          runConfigDigest: OPTS.runConfigDigest,
+      ...gate,
+      finishAttempt: async (id, settlement) => {
+        outcomes.push({
+          id,
+          outcome: settlement.outcome,
+          ...(settlement.outcome === 'error' ? { error: settlement.error } : {}),
         })
-        return String(attempt.retryOrdinal)
       },
-      finishAttempt: async (id, settlement) => { outcomes.push({ id, settlement }) },
     })
 
-    expect(attempts).toEqual([1, 2])
+    // Two rows, because two requests physically left this process. ARCHITECTURE.md §6/§7.
+    expect(gate.started).toHaveLength(2)
+    expect(gate.started[0]).toEqual({
+      provider: CFG.provider,
+      requestedModel: CFG.model,
+      // The exact generation input, verbatim and once.
+      promptText: expect.stringContaining('You feel hungry.'),
+    })
     expect(fetches).toBe(2)
-    expect(result.meta.attempt).toBe(2)
     expect(outcomes).toEqual([
-      {
-        id: '1',
-        settlement: { outcome: 'error', error: expect.stringContaining('API') },
-      },
-      {
-        id: '2',
-        settlement: { outcome: 'ok' },
-      },
+      { id: '1', outcome: 'error', error: expect.stringContaining('API') },
+      { id: '2', outcome: 'ok' },
     ])
   })
 
@@ -420,26 +423,18 @@ describe('physical provider-attempt metering', () => {
         headers: { 'content-type': 'application/json' },
       })
     }))
-    const attempts: number[] = []
+    const gate = meter(1)
 
-    const promise = generate(CFG, {
-      ...OPTS,
-      beginAttempt: async (attempt) => {
-        attempts.push(attempt.retryOrdinal)
-        return attempt.retryOrdinal === 1 ? '1' : null
-      },
-    })
-
-    await expect(promise).rejects.toSatisfy((error: unknown) =>
+    await expect(generate(CFG, { ...OPTS, ...gate })).rejects.toSatisfy((error: unknown) =>
       error instanceof LlmCapacityExhaustedError
       && error.attemptsStarted === 1
       && error.lastProviderError !== undefined)
-    expect(attempts).toEqual([1, 2])
+    expect(gate.started).toHaveLength(2)
     expect(fetches).toBe(1)
   })
 
   it('settles an attempt when the SDK rejects outside the retry classes', async () => {
-    const finishAttempt = vi.fn(OPTS.finishAttempt)
+    const finishAttempt = vi.fn(async () => {})
     await expect(generate(CFG, {
       ...OPTS,
       messages: [{ role: 'unexpected', content: 'bad prompt' }] as never,
@@ -460,18 +455,11 @@ describe('physical provider-attempt metering', () => {
         headers: { 'content-type': 'application/json' },
       })
     }))
-    const attempts: number[] = []
+    const gate = meter()
 
-    await expect(generate(CFG, {
-      ...OPTS,
-      timeoutMs: 20,
-      beginAttempt: async (attempt) => {
-        attempts.push(attempt.retryOrdinal)
-        return String(attempt.retryOrdinal)
-      },
-    })).rejects.toBeDefined()
+    await expect(generate(CFG, { ...OPTS, ...gate, timeoutMs: 20 })).rejects.toBeDefined()
 
-    expect(attempts).toEqual([1])
+    expect(gate.started).toHaveLength(1)
     expect(fetches).toBe(1)
   })
 })
@@ -502,12 +490,12 @@ describe('provider deadline', () => {
 /* ─── provider cache ───────────────────────────────────────────────────────── */
 
 describe('provider cache', () => {
-  it('digests the exact endpoint and credential without exposing either credential', () => {
-    const first = providerConfigDigest(CFG)
-    expect(first).toMatch(/^[0-9a-f]{64}$/)
+  it('keys on the exact endpoint and a HASH of the credential, never the credential', () => {
+    const first = providerCacheKey(CFG)
     expect(first).not.toContain(CFG.apiKey)
-    expect(providerConfigDigest({ ...CFG, apiKey: 'rotated-secret' })).not.toBe(first)
-    expect(providerConfigDigest({ ...CFG, baseUrl: 'https://other.example/v1' })).not.toBe(first)
+    expect(providerCacheKey({ ...CFG, apiKey: 'rotated-secret' })).not.toBe(first)
+    expect(providerCacheKey({ ...CFG, baseUrl: 'https://other.example/v1' })).not.toBe(first)
+    expect(providerCacheKey({ ...CFG, model: 'openai/gpt-4o' })).not.toBe(first)
   })
 
   it('reuses one model instance for the same config', () => {

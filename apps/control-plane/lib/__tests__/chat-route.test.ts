@@ -24,8 +24,6 @@ vi.mock('../ingress', () => ({
 }))
 
 import { POST } from '../../app/api/v1/chat/route'
-import { BufferedRecorder } from '../recording/buffered'
-import { NullRecorder } from '../recording/writer'
 
 const chatBody = (over: Record<string, unknown> = {}) => ({
   request_id: '00000000-0000-4000-8000-000000000402',
@@ -71,22 +69,20 @@ beforeEach(() => {
     provider: 'drive',
     body: { decision: 'noop' },
   })
+  // One argument: the turn records itself synchronously, so nothing hands a recorder down.
   mocks.handleIngressRequest.mockImplementation(async (_db, _request, handle) => {
-    const result = await handle(
-      {
-        kind: 'chat',
-        userId: 'user-1',
-        playerId: 'player-00000000000000000000000000000001',
-        simId: '1',
-        requestId: '00000000-0000-4000-8000-000000000402',
-        requestHash: 'hash',
-        captureSessionId: GAME_EVENT.capture_session_id,
-        captureSequence: GAME_EVENT.capture_sequence,
-        controlEpoch: 0,
-        token: 'token',
-      },
-      new BufferedRecorder(new NullRecorder()),
-    )
+    const result = await handle({
+      kind: 'chat',
+      userId: 'user-1',
+      playerId: 'player-00000000000000000000000000000001',
+      simId: '1',
+      requestId: '00000000-0000-4000-8000-000000000402',
+      requestHash: 'hash',
+      captureSessionId: GAME_EVENT.capture_session_id,
+      captureSequence: GAME_EVENT.capture_sequence,
+      controlEpoch: 0,
+      token: 'token',
+    })
     return Response.json(result.body, { status: result.status })
   })
 })

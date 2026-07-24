@@ -1,15 +1,54 @@
 /**
- * Synchronous operational state for ingress, dedupe, leases, model attempts, decisions, and
- * schedules. These correctness primitives never depend on droppable research telemetry.
+ * Every statement the request path runs.
  *
- * Claim and admission transitions must stay atomic: splitting one into a read and write lets
+ * There is no second writer. The event, the decision it produced, the model calls it paid for and
+ * the receipt that settles the HTTP response all commit in ONE transaction per turn, so the record
+ * can never disagree with what the Sim actually did. See ARCHITECTURE.md §7.
+ *
+ * Claim and admission transitions must stay atomic: splitting one into a read and a write lets
  * concurrent workers both observe "free" and both act.
+ *
+ * Every instant is `timestamptz` and every TTL is `now() - interval …` evaluated by Postgres, so
+ * the gates are authoritative on the database clock rather than on whichever app process happened
+ * to compute one. The game's own clock — `abs_ticks`/`sim_day`/`sim_hour` — moves BACKWARD on a
+ * save reload and never orders anything.
  */
 import { randomUUID } from 'node:crypto'
 
-import { sql } from 'drizzle-orm'
+import { sql, type SQL } from 'drizzle-orm'
 
 import type { Db } from './client'
+import { jsonSafe } from './encoding'
+import type { RunIdentity } from './run'
+import { DECISION_OUTCOMES, type DecisionOutcome } from './schema'
+
+/* ─── the outcomes a clock may read ────────────────────────────────────────── */
+
+/**
+ * The server's own refusals.
+ *
+ * They get a decision row so the record survives them, but the Sim did not live them: they are our
+ * bookkeeping, not its life.
+ */
+export const REFUSAL_OUTCOMES = ['budget', 'no_lease', 'capacity', 'deadline'] as const
+export type RefusalOutcome = (typeof REFUSAL_OUTCOMES)[number]
+export type LivedOutcome = Exclude<DecisionOutcome, RefusalOutcome>
+
+/**
+ * Everything else: the outcomes that mean the Sim actually lived a beat.
+ *
+ * The tempo gate, the loop guard, the novelty damper and the memory cursor read these and nothing
+ * else. The rule used to be invisible — encoded in WHICH code path called the writer, so a refusal
+ * left no row at all — and it is now one predicate, declared once.
+ */
+export const LIVED_OUTCOMES: readonly LivedOutcome[] = DECISION_OUTCOMES.filter(
+  (outcome): outcome is LivedOutcome => !(REFUSAL_OUTCOMES as readonly string[]).includes(outcome),
+)
+
+/** That predicate. Every clock below carries it; nothing else may. */
+const lived = sql`outcome IN (${sql.join(LIVED_OUTCOMES.map((o) => sql`${o}`), sql`, `)})`
+
+/* ─── identity and the execution fence ─────────────────────────────────────── */
 
 export type Scope = readonly [playerId: string, simId: string]
 
@@ -22,16 +61,6 @@ export interface ExecutionFence {
   requestId: string
 }
 
-export interface CaptureIdentity {
-  captureSessionId: string
-  captureSequence: string
-}
-
-/** NUL is the only byte Postgres text cannot store; a pipe in a player_id would collide. */
-export const scopeKey = (s: Scope): string => `${s[0]}\u001F${s[1]}`
-
-export const nowSeconds = (): number => Date.now() / 1000
-
 type ClaimResult = 'ok' | 'same_request' | 'duplicate' | 'revoked'
 
 export class ExecutionRevokedError extends Error {
@@ -43,7 +72,7 @@ export class ExecutionRevokedError extends Error {
 
 const currentExecution = (fence: ExecutionFence) => sql`
   SELECT 1
-  FROM sim.config
+  FROM sim
   WHERE player_id = ${fence.scope[0]} AND sim_id = ${fence.scope[1]}
     AND status = 'enabled' AND control_epoch = ${fence.controlEpoch}
     AND admitted_capture_session_id = ${fence.captureSessionId}::uuid
@@ -57,6 +86,53 @@ async function lockExecutionForUpdate(
   const rows = await executor.execute(sql`${currentExecution(fence)} FOR UPDATE`)
   if (rows.length === 0) throw new ExecutionRevokedError()
 }
+
+type SqlExecutor = Pick<Db, 'execute'>
+
+/** One `jsonb` bind. Everything goes through `jsonSafe`: a non-finite float would abort the turn. */
+const jsonbText = (value: unknown): string => JSON.stringify(jsonSafe(value))
+
+/* ─── the run ──────────────────────────────────────────────────────────────── */
+
+/**
+ * Resolve the immutable run this Sim is currently living, creating it on first use.
+ *
+ * A run row is immutable once created, so the same `(sim, model, config_digest)` always returns the
+ * same id — including after a human switches model away and back, which is correct: the same
+ * configuration is the same experimental condition. There is no open/close lifecycle to write.
+ */
+export async function resolveRun(
+  db: Db,
+  scope: Scope,
+  identity: RunIdentity,
+): Promise<string> {
+  if (identity.model === '') throw new TypeError('run identity has no model')
+  const existing = sql`
+    SELECT run_id::text AS run_id FROM run
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
+      AND model = ${identity.model} AND config_digest = ${identity.configDigest}`
+  const rows = await db.execute(sql`
+    WITH inserted AS (
+      INSERT INTO run (player_id, sim_id, provider, model, params, code_version, config_digest)
+      VALUES (${scope[0]}, ${scope[1]}, ${identity.provider}, ${identity.model},
+              ${jsonbText(identity.params)}::jsonb, ${identity.codeVersion},
+              ${identity.configDigest})
+      ON CONFLICT (player_id, sim_id, model, config_digest) DO NOTHING
+      RETURNING run_id::text AS run_id
+    )
+    SELECT run_id FROM inserted
+    UNION ALL
+    ${existing}
+    LIMIT 1`) as { run_id: string }[]
+  if (rows[0] !== undefined) return rows[0].run_id
+  // The conflicting insert committed after this statement's snapshot was taken, so neither branch
+  // above could see it. A fresh snapshot always can.
+  const settled = await db.execute(existing) as { run_id: string }[]
+  if (settled[0] === undefined) throw new Error('failed to resolve the run identity')
+  return settled[0].run_id
+}
+
+/* ─── ingress: the exactly-once transport receipt ───────────────────────────── */
 
 export interface IngressClaim {
   kind: 'event' | 'chat'
@@ -89,7 +165,7 @@ export type IngressClaimResult =
   | { kind: 'replay'; response: IngressResponse }
   | { kind: 'busy' | 'conflict' | 'revoked' | 'superseded' }
 
-type SqlExecutor = Pick<Db, 'execute'>
+const INGRESS_CLAIM_TTL_SECONDS = 60
 
 export function ingressExecutionFence(claim: IngressClaim): ExecutionFence {
   return {
@@ -124,22 +200,23 @@ export async function claimIngress(
     const sessionLockKey = `capture-session:${identity.userId}:${identity.playerId}`
     await tx.execute(sql`
       SELECT pg_advisory_xact_lock(hashtextextended(${sessionLockKey}, 0))`)
+    // Ownership is proved once here, on `sim.user_id`, which a composite foreign key holds equal to
+    // the player's own claim. No table below this line carries a second copy of it.
     const controls = await tx.execute(sql`
-      SELECT config.status, config.control_epoch, config.admitted_request_id,
+      SELECT driven.status, driven.control_epoch, driven.admitted_request_id,
              incoming.ordinal::text AS incoming_ordinal,
              admitted.ordinal::text AS admitted_ordinal,
-             config.admitted_capture_sequence::text AS admitted_sequence
-      FROM sim.config AS config
-      JOIN sim.capture_session AS incoming
+             driven.admitted_capture_sequence::text AS admitted_sequence
+      FROM sim AS driven
+      JOIN capture_session AS incoming
         ON incoming.session_id = ${identity.captureSessionId}::uuid
-        AND incoming.user_id = ${identity.userId}
         AND incoming.player_id = ${identity.playerId}
         AND incoming.active
-      LEFT JOIN sim.capture_session AS admitted
-        ON admitted.session_id = config.admitted_capture_session_id
-      WHERE config.user_id = ${identity.userId}
-        AND config.player_id = ${identity.playerId} AND config.sim_id = ${identity.simId}
-      FOR UPDATE OF config`) as {
+      LEFT JOIN capture_session AS admitted
+        ON admitted.session_id = driven.admitted_capture_session_id
+      WHERE driven.user_id = ${identity.userId}
+        AND driven.player_id = ${identity.playerId} AND driven.sim_id = ${identity.simId}
+      FOR UPDATE OF driven`) as {
       status: string
       control_epoch: number | string
       admitted_request_id: string | null
@@ -163,10 +240,9 @@ export async function claimIngress(
       )
     const rows = await tx.execute(sql`
       SELECT kind, request_hash, capture_session_id::text, capture_sequence::text,
-             control_epoch, claim_token, response_json, http_status, provider
-      FROM sim.ingress_receipt
-      WHERE user_id = ${identity.userId}
-        AND player_id = ${identity.playerId} AND sim_id = ${identity.simId}
+             control_epoch, response_json, http_status, provider
+      FROM mod_request
+      WHERE player_id = ${identity.playerId} AND sim_id = ${identity.simId}
         AND request_id = ${identity.requestId}
       FOR UPDATE`) as {
       kind: string
@@ -174,7 +250,6 @@ export async function claimIngress(
       capture_session_id: string
       capture_sequence: string
       control_epoch: number | string
-      claim_token: string | null
       response_json: string | null
       http_status: number | null
       provider: string | null
@@ -206,21 +281,19 @@ export async function claimIngress(
           },
         }
       }
-      if (row.claim_token === null) {
-        const token = randomUUID()
-        const reclaimed = await tx.execute(sql`
-          UPDATE sim.ingress_receipt
-          SET claim_token = ${token}::uuid
-          WHERE user_id = ${identity.userId}
-            AND player_id = ${identity.playerId} AND sim_id = ${identity.simId}
-            AND request_id = ${identity.requestId} AND request_hash = ${identity.requestHash}
-            AND kind = ${identity.kind}
-            AND control_epoch = ${identity.controlEpoch}
-            AND claim_token IS NULL AND response_json IS NULL
-          RETURNING 1`)
-        if (reclaimed.length !== 1) {
-          throw new Error('released ingress claim could not be reacquired')
-        }
+      const token = randomUUID()
+      const reclaimed = await tx.execute(sql`
+        UPDATE mod_request
+        SET claim_token = ${token}::uuid,
+            claim_expires_at = now() + make_interval(secs => ${INGRESS_CLAIM_TTL_SECONDS})
+        WHERE player_id = ${identity.playerId} AND sim_id = ${identity.simId}
+          AND request_id = ${identity.requestId} AND request_hash = ${identity.requestHash}
+          AND kind = ${identity.kind}
+          AND control_epoch = ${identity.controlEpoch}
+          AND response_json IS NULL
+          AND (claim_token IS NULL OR claim_expires_at <= now())
+        RETURNING 1`)
+      if (reclaimed.length === 1) {
         return { kind: 'claimed' as const, claim: { ...identity, token } }
       }
       return { kind: 'busy' as const }
@@ -232,35 +305,38 @@ export async function claimIngress(
 
     const token = randomUUID()
     const inserted = await tx.execute(sql`
-      INSERT INTO sim.ingress_receipt
-        (kind, user_id, player_id, sim_id, request_id, request_hash,
-         capture_session_id, capture_sequence, control_epoch, claim_token)
-      VALUES (${identity.kind}, ${identity.userId}, ${identity.playerId}, ${identity.simId},
+      INSERT INTO mod_request
+        (kind, player_id, sim_id, request_id, request_hash,
+         capture_session_id, capture_sequence, control_epoch,
+         claim_token, claim_expires_at)
+      VALUES (${identity.kind}, ${identity.playerId}, ${identity.simId},
               ${identity.requestId}, ${identity.requestHash},
               ${identity.captureSessionId}::uuid, ${identity.captureSequence}::bigint,
-              ${identity.controlEpoch}, ${token}::uuid)
+              ${identity.controlEpoch}, ${token}::uuid,
+              now() + make_interval(secs => ${INGRESS_CLAIM_TTL_SECONDS}))
       ON CONFLICT DO NOTHING
       RETURNING 1`)
     if (inserted.length !== 1) return { kind: 'conflict' as const }
 
+    // Only now: `sim.admitted_request_id` references the receipt this statement just wrote.
     await tx.execute(sql`
-      UPDATE sim.config SET
+      UPDATE sim SET
         admitted_capture_session_id = ${identity.captureSessionId}::uuid,
         admitted_capture_sequence = ${identity.captureSequence}::bigint,
         admitted_request_id = ${identity.requestId}
       WHERE user_id = ${identity.userId}
         AND player_id = ${identity.playerId} AND sim_id = ${identity.simId}`)
-    const scope: Scope = [identity.playerId, identity.simId]
     await tx.execute(sql`
-      DELETE FROM sim.lease
-      WHERE scope = ${scopeKey(scope)} AND request_id <> ${identity.requestId}`)
+      DELETE FROM decision_lease
+      WHERE player_id = ${identity.playerId} AND sim_id = ${identity.simId}
+        AND request_id <> ${identity.requestId}`)
     await tx.execute(sql`
-      UPDATE sim.scheduled_work SET
+      UPDATE reflection_job SET
         claim_token = NULL, claim_owner = NULL, claim_control_epoch = NULL,
         claim_capture_session_id = NULL, claim_capture_sequence = NULL,
-        claim_expires_at = NULL, updated_at = now()
+        claim_expires_at = NULL
       WHERE player_id = ${identity.playerId} AND sim_id = ${identity.simId}
-        AND state = 'pending' AND claim_owner IS NOT NULL
+        AND phase NOT IN ('completed', 'canceled') AND claim_owner IS NOT NULL
         AND claim_owner <> ${identity.requestId}`)
     return { kind: 'claimed' as const, claim: { ...identity, token } }
   })
@@ -274,7 +350,7 @@ export async function completeIngress(
 ): Promise<boolean> {
   const rows = await db.execute(sql`
     WITH current AS MATERIALIZED (
-      SELECT 1 FROM sim.config
+      SELECT 1 FROM sim
       WHERE user_id = ${claim.userId}
         AND player_id = ${claim.playerId} AND sim_id = ${claim.simId}
         AND status = 'enabled' AND control_epoch = ${claim.controlEpoch}
@@ -283,10 +359,11 @@ export async function completeIngress(
         AND admitted_request_id = ${claim.requestId}
       FOR SHARE
     ), updated AS (
-      UPDATE sim.ingress_receipt SET
+      UPDATE mod_request SET
         response_json = ${response.responseText}, http_status = ${response.status},
-        provider = ${response.provider}, claim_token = NULL
-      WHERE kind = ${claim.kind} AND user_id = ${claim.userId}
+        provider = ${response.provider},
+        claim_token = NULL, claim_expires_at = NULL
+      WHERE kind = ${claim.kind}
         AND player_id = ${claim.playerId} AND sim_id = ${claim.simId}
         AND request_id = ${claim.requestId} AND request_hash = ${claim.requestHash}
         AND capture_session_id = ${claim.captureSessionId}::uuid
@@ -299,8 +376,8 @@ export async function completeIngress(
     SELECT response_json, http_status, provider FROM updated
     UNION ALL
     SELECT receipt.response_json, receipt.http_status, receipt.provider
-    FROM sim.ingress_receipt AS receipt
-    WHERE receipt.kind = ${claim.kind} AND receipt.user_id = ${claim.userId}
+    FROM mod_request AS receipt
+    WHERE receipt.kind = ${claim.kind}
       AND receipt.player_id = ${claim.playerId} AND receipt.sim_id = ${claim.simId}
       AND receipt.request_id = ${claim.requestId}
       AND receipt.request_hash = ${claim.requestHash}
@@ -323,8 +400,8 @@ export async function completeIngress(
 
 export async function releaseIngressClaim(db: SqlExecutor, claim: IngressClaim): Promise<void> {
   await db.execute(sql`
-    UPDATE sim.ingress_receipt SET claim_token = NULL
-    WHERE kind = ${claim.kind} AND user_id = ${claim.userId}
+    UPDATE mod_request SET claim_token = NULL, claim_expires_at = NULL
+    WHERE kind = ${claim.kind}
       AND player_id = ${claim.playerId} AND sim_id = ${claim.simId}
       AND request_id = ${claim.requestId} AND request_hash = ${claim.requestHash}
       AND capture_session_id = ${claim.captureSessionId}::uuid
@@ -333,13 +410,19 @@ export async function releaseIngressClaim(db: SqlExecutor, claim: IngressClaim):
       AND claim_token = ${claim.token}::uuid AND response_json IS NULL`)
 }
 
-/** Persist the latest generation-fenced runtime-health snapshot on the synchronous path. */
+/* ─── mod health ───────────────────────────────────────────────────────────── */
+
+/**
+ * Upsert the latest generation-fenced runtime-health snapshot, and invalidate the run in the same
+ * statement when the mod reports itself unhealthy — the one fact the old append-only history was
+ * ever read for, now applied at the moment the report lands.
+ */
 export async function recordModHealth(
   db: Db,
   fence: ExecutionFence,
+  runId: string,
   snapshot: Record<string, unknown>,
   healthy: boolean,
-  absTicks: number | null,
 ): Promise<boolean> {
   const zone = snapshot['zone_generation']
   if (typeof zone !== 'number' || !Number.isInteger(zone) || zone < 0) {
@@ -350,31 +433,38 @@ export async function recordModHealth(
       ${currentExecution(fence)}
       FOR SHARE
     ), written AS (
-      INSERT INTO sim.mod_health
-      (scope, player_id, sim_id, event_id, zone_generation, healthy, snapshot, abs_ticks,
-       updated_at)
-      SELECT ${scopeKey(fence.scope)}, ${fence.scope[0]}, ${fence.scope[1]}, ${fence.requestId},
-             ${zone}, ${healthy}, ${JSON.stringify(snapshot)}::jsonb, ${absTicks}, now()
+      INSERT INTO mod_health
+        (player_id, sim_id, run_id, zone_generation, healthy, snapshot, updated_at)
+      SELECT ${fence.scope[0]}, ${fence.scope[1]}, ${runId}::uuid,
+             ${zone}, ${healthy}, ${jsonbText(snapshot)}::jsonb, now()
       FROM current
-      ON CONFLICT (scope) DO UPDATE SET
-        event_id = EXCLUDED.event_id,
+      ON CONFLICT (player_id, sim_id) DO UPDATE SET
+        run_id = EXCLUDED.run_id,
         zone_generation = EXCLUDED.zone_generation,
         healthy = EXCLUDED.healthy,
         snapshot = EXCLUDED.snapshot,
-        abs_ticks = EXCLUDED.abs_ticks,
         updated_at = EXCLUDED.updated_at
+      RETURNING 1
+    ), invalidated AS (
+      UPDATE run SET
+        valid = false,
+        invalid_reason = coalesce(invalid_reason, 'required_mod_runtime_unhealthy')
+      WHERE run_id = ${runId}::uuid AND NOT ${healthy}::boolean
+        AND EXISTS (SELECT 1 FROM written)
       RETURNING 1
     )
     SELECT (SELECT count(*) FROM written) AS writes FROM current`)
   return rows.length > 0
 }
 
+/* ─── dedupe and the per-Sim decision lease ────────────────────────────────── */
+
 /**
- * Claim a (scope, dedupeKey) unless it was claimed within the TTL.
+ * Claim a (Sim, dedupeKey) unless it was claimed within the TTL.
  *
- * `DO NOTHING` would be WRONG here: it never refreshes `claimed_at`, so an expired key would
- * keep colliding and the Sim would be deduped forever. `now` is computed by the caller, not by
- * the database, so a TTL of 0 still means "never dedupe".
+ * `DO NOTHING` would be WRONG here: it never refreshes `claimed_at`, so an expired key would keep
+ * colliding and the Sim would be deduped forever. A TTL of 0 still means "never dedupe", because
+ * an existing row's `claimed_at` is always at or before `now()`.
  */
 export async function claim(
   db: Db,
@@ -382,27 +472,27 @@ export async function claim(
   fence: ExecutionFence,
   ttlSeconds = 90,
 ): Promise<ClaimResult> {
-  const now = nowSeconds()
   const rows = await db.execute(sql`
     WITH current AS MATERIALIZED (
       ${currentExecution(fence)}
       FOR SHARE
     ), claimed AS (
-      INSERT INTO sim.dedupe (scope, dedupe_key, event_id, control_epoch, claimed_at)
-      SELECT ${scopeKey(fence.scope)}, ${dedupeKey}, ${fence.requestId},
-             ${fence.controlEpoch}, ${now}
+      INSERT INTO event_dedupe (player_id, sim_id, dedupe_key, event_id, control_epoch, claimed_at)
+      SELECT ${fence.scope[0]}, ${fence.scope[1]}, ${dedupeKey}, ${fence.requestId},
+             ${fence.controlEpoch}, now()
       FROM current
-      ON CONFLICT (scope, dedupe_key) DO UPDATE
+      ON CONFLICT (player_id, sim_id, dedupe_key) DO UPDATE
         SET event_id = EXCLUDED.event_id,
             control_epoch = EXCLUDED.control_epoch,
             claimed_at = CASE
-              WHEN sim.dedupe.control_epoch = EXCLUDED.control_epoch
-                AND sim.dedupe.event_id = EXCLUDED.event_id
-                THEN sim.dedupe.claimed_at
+              WHEN event_dedupe.control_epoch = EXCLUDED.control_epoch
+                AND event_dedupe.event_id = EXCLUDED.event_id
+                THEN event_dedupe.claimed_at
               ELSE EXCLUDED.claimed_at
             END
-        WHERE sim.dedupe.event_id = EXCLUDED.event_id
-           OR sim.dedupe.claimed_at <= EXCLUDED.claimed_at - ${ttlSeconds}
+        WHERE event_dedupe.event_id = EXCLUDED.event_id
+           OR event_dedupe.claimed_at
+              <= EXCLUDED.claimed_at - make_interval(secs => ${ttlSeconds})
       RETURNING old.event_id AS previous_event_id,
                 old.control_epoch AS previous_control_epoch
     )
@@ -426,29 +516,28 @@ export async function claim(
 /**
  * Grant a lease unless a live one is held by a DIFFERENT request.
  *
- * Single statement for the same reason as `claim`. This is also the guarantee a file-local
- * SQLite lease could never provide: it was invisible to a second process, so two servers would
- * each believe they held it.
+ * Single statement for the same reason as `claim`. This is also the guarantee a file-local SQLite
+ * lease could never provide: it was invisible to a second process, so two servers would each
+ * believe they held it.
  */
 export async function acquireLease(
   db: Db, fence: ExecutionFence, ttlSeconds = 120,
 ): Promise<boolean> {
-  const now = nowSeconds()
   const rows = await db.execute(sql`
     WITH current AS MATERIALIZED (
       ${currentExecution(fence)}
       FOR SHARE
     ), acquired AS (
-      INSERT INTO sim.lease (scope, request_id, control_epoch, expires_at)
-      SELECT ${scopeKey(fence.scope)}, ${fence.requestId},
-             ${fence.controlEpoch}, ${now + ttlSeconds}
+      INSERT INTO decision_lease (player_id, sim_id, request_id, control_epoch, expires_at)
+      SELECT ${fence.scope[0]}, ${fence.scope[1]}, ${fence.requestId},
+             ${fence.controlEpoch}, now() + make_interval(secs => ${ttlSeconds})
       FROM current
-      ON CONFLICT (scope) DO UPDATE
+      ON CONFLICT (player_id, sim_id) DO UPDATE
         SET request_id = EXCLUDED.request_id,
             control_epoch = EXCLUDED.control_epoch,
             expires_at = EXCLUDED.expires_at
-        WHERE sim.lease.expires_at <= ${now}
-           OR sim.lease.request_id = EXCLUDED.request_id
+        WHERE decision_lease.expires_at <= now()
+           OR decision_lease.request_id = EXCLUDED.request_id
         RETURNING 1
     )
     SELECT EXISTS (SELECT 1 FROM acquired) AS acquired FROM current`) as { acquired: boolean }[]
@@ -460,23 +549,23 @@ export async function releaseLease(
   db: Db, fence: ExecutionFence,
 ): Promise<void> {
   await db.execute(sql`
-    DELETE FROM sim.lease
-    WHERE scope = ${scopeKey(fence.scope)} AND request_id = ${fence.requestId}
-      AND control_epoch = ${fence.controlEpoch}`)
+    DELETE FROM decision_lease
+    WHERE player_id = ${fence.scope[0]} AND sim_id = ${fence.scope[1]}
+      AND request_id = ${fence.requestId} AND control_epoch = ${fence.controlEpoch}`)
 }
 
 export async function renewLease(
   db: Db, fence: ExecutionFence, ttlSeconds = 120,
 ): Promise<boolean> {
-  const now = nowSeconds()
   const rows = await db.execute(sql`
     WITH current AS MATERIALIZED (
       ${currentExecution(fence)}
       FOR SHARE
     ), renewed AS (
-      UPDATE sim.lease SET expires_at = ${now + ttlSeconds}
-      WHERE scope = ${scopeKey(fence.scope)} AND request_id = ${fence.requestId}
-        AND control_epoch = ${fence.controlEpoch} AND expires_at > ${now}
+      UPDATE decision_lease SET expires_at = now() + make_interval(secs => ${ttlSeconds})
+      WHERE player_id = ${fence.scope[0]} AND sim_id = ${fence.scope[1]}
+        AND request_id = ${fence.requestId}
+        AND control_epoch = ${fence.controlEpoch} AND expires_at > now()
         AND EXISTS (SELECT 1 FROM current)
       RETURNING 1
     )
@@ -485,82 +574,216 @@ export async function renewLease(
   return rows[0].renewed
 }
 
-/* ─── decision log: counter, loop guard, novelty damping ───────────────────── */
+/* ─── the turn: one event, its decisions, and the calls they paid for ──────── */
 
-export interface DecisionRecord {
+/** The complete replay input for one admitted event. */
+export interface EventRecord {
+  /** The mod's own id. A retry REUSES it, so it is an identifier, never a key. */
   eventId?: string | null
-  dispatchId?: string | null
-  source?: string | null
-  idempotencyKey?: string | null
-  trigger?: string | null
-  actionId?: string | null
-  /** Humanised affordance label — what the render falls back to for an autopilot act with no reason. */
-  actionLabel?: string | null
-  /** The agent's own first-person line. Null for autopilot acts, which read as the bare label. */
-  description?: string | null
-  usedLlm?: boolean | null
-  causedBy?: string | null
+  type: string
+  dedupeKey?: string | null
+  onLot?: boolean
+  gameSpeed?: number
+  urgent: boolean
+  payload?: Record<string, unknown> | null
+  /** The action space the game offered, verbatim — the one replay input nothing can reconstruct. */
+  actionMenu?: unknown
+  actionsHealth?: Record<string, unknown> | null
+  /** The slow half of who the Sim is, already serialized. */
+  characterSheet?: string | null
+  /** The volatile half: needs, mood, money, location, stored whole. */
+  simContext?: unknown
   absTicks?: number | null
   simDay?: number | null
   simHour?: number | null
 }
 
-export async function insertDecision(
+/** One entry in the Sim's timeline. Written once, complete, at settlement. */
+export interface DecisionRecord {
+  outcome: DecisionOutcome
+  dispatchId?: string | null
+  /** Event-scoped identity for entries that must survive a request retry exactly once. */
+  idempotencyKey?: string | null
+  actionId?: string | null
+  /** Humanised affordance label — what the render falls back to for an act with no reason. */
+  actionLabel?: string | null
+  /** The agent's own first-person line. Null for autopilot acts, which read as the bare label. */
+  description?: string | null
+  causedBy?: string | null
+  /** What the game reported back about the dispatch, once it does. */
+  status?: string | null
+  /** Whole request, not just the model call. */
+  latencyMs?: number
+  error?: string | null
+  absTicks?: number | null
+  simDay?: number | null
+  simHour?: number | null
+}
+
+/** Everything one turn adds to the record, committed together or not at all. */
+export interface TurnRecord {
+  runId: string
+  /** Absent for a resumed or scheduled turn: there is no fresh event to record. */
+  event?: EventRecord | undefined
+  /** Usually one. Witnessed autonomy adds a second entry for the same event. */
+  decisions: readonly DecisionRecord[]
+  /** Ids returned by `beginLlmCall` for this turn's physical attempts. */
+  attemptIds?: readonly string[] | undefined
+}
+
+/** Record the admitted event and return its id, or throw if the epoch has moved on. */
+export async function insertGameEvent(
   executor: SqlExecutor,
   fence: ExecutionFence,
-  opts: DecisionRecord = {},
-  ts = nowSeconds(),
-): Promise<boolean> {
+  runId: string,
+  event: EventRecord,
+): Promise<number> {
   const rows = await executor.execute(sql`
     WITH current AS MATERIALIZED (
       ${currentExecution(fence)}
       FOR SHARE
     ), inserted AS (
-      INSERT INTO sim.decision_log
-      (scope, event_id, dispatch_id, source, idempotency_key, trigger, action_id, action_label,
-       description, used_llm, caused_by, abs_ticks, sim_day, sim_hour, ts)
-      SELECT ${scopeKey(fence.scope)}, ${opts.eventId ?? null}, ${opts.dispatchId ?? null},
-             ${opts.source ?? null}, ${opts.idempotencyKey ?? null}, ${opts.trigger ?? null},
-             ${opts.actionId ?? null}, ${opts.actionLabel ?? null}, ${opts.description ?? null},
-             ${opts.usedLlm ?? null}, ${opts.causedBy ?? null}, ${opts.absTicks ?? null},
-             ${opts.simDay ?? null}, ${opts.simHour ?? null}, ${ts}
+      INSERT INTO game_event
+      (run_id, player_id, sim_id, event_id, type, dedupe_key, on_lot, game_speed, urgent,
+       payload, action_menu, actions_health, character_sheet, sim_context,
+       abs_ticks, sim_day, sim_hour)
+      SELECT ${runId}::uuid, ${fence.scope[0]}, ${fence.scope[1]},
+             ${event.eventId ?? null}, ${event.type}, ${event.dedupeKey ?? null},
+             ${event.onLot ?? true}, ${event.gameSpeed ?? 0}, ${event.urgent},
+             ${jsonbText(event.payload ?? {})}::jsonb,
+             ${jsonbText(event.actionMenu ?? {})}::jsonb,
+             ${jsonbText(event.actionsHealth ?? {})}::jsonb,
+             ${event.characterSheet ?? null},
+             ${jsonbText(event.simContext ?? {})}::jsonb,
+             ${event.absTicks ?? null}, ${event.simDay ?? null}, ${event.simHour ?? null}
       FROM current
-      ON CONFLICT (scope, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
-      RETURNING 1
+      RETURNING id
     )
-    SELECT (SELECT count(*) FROM inserted) AS writes FROM current`)
-  return rows.length > 0
+    SELECT id::text AS id FROM inserted`) as { id: string }[]
+  if (rows[0] === undefined) throw new ExecutionRevokedError()
+  return Number(rows[0].id)
 }
 
-export async function noteDecision(
+/**
+ * Insert one complete decision.
+ *
+ * Returns its id, or `null` when an idempotency key had already claimed the slot — a retry, which
+ * is a success. Throws when the epoch has moved on. The row is never opened early and settled
+ * later: an unsettled row would advance the memory cursor and then settle below it, never to be
+ * compressed or shown.
+ */
+export async function insertDecision(
+  executor: SqlExecutor,
+  fence: ExecutionFence,
+  runId: string,
+  opts: DecisionRecord,
+  eventId: number | null = null,
+): Promise<number | null> {
+  const rows = await executor.execute(sql`
+    WITH current AS MATERIALIZED (
+      ${currentExecution(fence)}
+      FOR SHARE
+    ), inserted AS (
+      INSERT INTO decision
+      (player_id, sim_id, run_id, event_id, request_id, dispatch_id, idempotency_key, outcome,
+       caused_by, description, action_id, action_label, status, latency_ms, error,
+       abs_ticks, sim_day, sim_hour)
+      SELECT ${fence.scope[0]}, ${fence.scope[1]}, ${runId}::uuid, ${eventId}::bigint,
+             ${fence.requestId}, ${opts.dispatchId ?? null}::uuid, ${opts.idempotencyKey ?? null},
+             ${opts.outcome}, ${opts.causedBy ?? null}, ${opts.description ?? null},
+             ${opts.actionId ?? null}, ${opts.actionLabel ?? null}, ${opts.status ?? null},
+             ${opts.latencyMs ?? 0}, ${opts.error ?? null},
+             ${opts.absTicks ?? null}, ${opts.simDay ?? null}, ${opts.simHour ?? null}
+      FROM current
+      ON CONFLICT (player_id, sim_id, idempotency_key) WHERE idempotency_key IS NOT NULL
+        DO NOTHING
+      RETURNING id
+    )
+    SELECT (SELECT id::text FROM inserted) AS id FROM current`) as { id: string | null }[]
+  const row = rows[0]
+  if (row === undefined) throw new ExecutionRevokedError()
+  return row.id === null ? null : Number(row.id)
+}
+
+/**
+ * Attribute this turn's physical attempts to the decision they produced.
+ *
+ * The rate claim necessarily precedes the decision by the whole turn, so this is the one statement
+ * that can join them. It is never load-bearing: the budget gate sums over the Sim and needs no
+ * join, and a call whose turn ended in a refusal keeps a NULL decision, which is meaningful.
+ */
+async function attributeLlmCalls(
+  executor: SqlExecutor,
+  scope: Scope,
+  decisionId: number,
+  attemptIds: readonly string[],
+): Promise<void> {
+  await executor.execute(sql`
+    UPDATE llm_call SET decision_id = ${decisionId}
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND decision_id IS NULL
+      AND id IN (${sql.join(attemptIds.map((id) => sql`${id}::bigint`), sql`, `)})`)
+}
+
+/** Everything one turn records, on a transaction the caller already owns. */
+export async function recordTurnInTransaction(
+  tx: SqlExecutor,
+  fence: ExecutionFence,
+  turn: TurnRecord,
+): Promise<number | null> {
+  const eventId = turn.event === undefined
+    ? null
+    : await insertGameEvent(tx, fence, turn.runId, turn.event)
+  let settled: number | null = null
+  for (const decision of turn.decisions) {
+    const id = await insertDecision(tx, fence, turn.runId, decision, eventId)
+    // The turn's own outcome is recorded last; anything before it is a companion entry, and a
+    // retry that inserted nothing leaves the first attempt's attribution standing.
+    if (id !== null) settled = id
+  }
+  if (settled !== null && turn.attemptIds !== undefined && turn.attemptIds.length > 0) {
+    await attributeLlmCalls(tx, fence.scope, settled, turn.attemptIds)
+  }
+  return settled
+}
+
+/**
+ * Record one whole turn: the event, its decisions, the calls they paid for, and — when the request
+ * ends here — the receipt that settles its HTTP response.
+ *
+ * One transaction, so a crash can never leave a settled request with no narration. That is the one
+ * property the record cannot reconstruct: the mod's replay returns the committed response and
+ * never asks again.
+ */
+export async function recordTurn(
   db: Db,
   fence: ExecutionFence,
-  opts: DecisionRecord = {},
+  turn: TurnRecord,
   ingress?: IngressSettlement,
 ): Promise<void> {
-  if (ingress === undefined) {
-    if (!await insertDecision(db, fence, opts)) throw new ExecutionRevokedError()
-    return
-  }
   await db.transaction(async (tx) => {
-    if (!await insertDecision(tx, fence, opts)) throw new ExecutionRevokedError()
-    if (!await completeIngress(tx, ingress.claim, ingress.response)) {
+    await recordTurnInTransaction(tx, fence, turn)
+    if (ingress !== undefined
+        && !await completeIngress(tx, ingress.claim, ingress.response)) {
       throw new Error('ingress receipt settlement was not acknowledged')
     }
   })
 }
 
+/* ─── the clocks that read it ──────────────────────────────────────────────── */
+
 /**
  * Decisions in the recent window.
  *
- * WINDOWED deliberately. Counting every decision ever recorded — with nothing pruning the table
+ * WINDOWED deliberately: counting every decision ever recorded — with nothing pruning the table —
+ * would grow without bound and mean less every day.
  */
 export async function decisionsThisSession(
   db: Db, scope: Scope, windowSeconds = 86_400,
 ): Promise<number> {
   const rows = await db.execute(sql`
-    SELECT count(*)::int AS n FROM sim.decision_log
-    WHERE scope = ${scopeKey(scope)} AND ts >= ${nowSeconds() - windowSeconds}`)
+    SELECT count(*)::int AS n FROM decision
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND ${lived}
+      AND ts >= now() - make_interval(secs => ${windowSeconds})`)
   return Number((rows[0] as { n: number } | undefined)?.n ?? 0)
 }
 
@@ -568,8 +791,9 @@ export async function consecutiveSameAction(
   db: Db, scope: Scope, actionId: string,
 ): Promise<number> {
   const rows = await db.execute(sql`
-    SELECT action_id FROM sim.decision_log
-    WHERE scope = ${scopeKey(scope)} AND action_id IS NOT NULL
+    SELECT action_id FROM decision
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
+      AND action_id IS NOT NULL AND ${lived}
     ORDER BY id DESC LIMIT 50`) as { action_id: string }[]
   let n = 0
   for (const r of rows) {
@@ -581,167 +805,156 @@ export async function consecutiveSameAction(
 
 export async function recentActionIds(db: Db, scope: Scope, n = 3): Promise<string[]> {
   const rows = await db.execute(sql`
-    SELECT action_id FROM sim.decision_log
-    WHERE scope = ${scopeKey(scope)} AND action_id IS NOT NULL
+    SELECT action_id FROM decision
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
+      AND action_id IS NOT NULL AND ${lived}
     ORDER BY id DESC LIMIT ${n}`) as { action_id: string }[]
   return rows.map((r) => r.action_id)
-}
-
-/* ─── rate accounting ──────────────────────────────────────────────────────── */
-
-export interface ProviderAttemptIdentity {
-  provider: string
-  model: string
-  providerConfigDigest: string
-  runConfigDigest: string
-  retryOrdinal: number
-}
-
-export type ProviderAttemptSettlement =
-  | { outcome: 'ok' }
-  | {
-      outcome: 'error'
-      error: string
-    }
-
-/**
- * Count one model call against the per-hour budget, BEFORE the response is known.
- *
- * Must be called for EVERY model call including the resume inside the tool loop — an
- * LLM-driven action costs two calls; ARCHITECTURE.md §6/§7 requires both attempts to count.
- */
-export async function tryBeginLlmAttempt(
-  db: Db,
-  fence: ExecutionFence,
-  limit: number,
-  attempt: ProviderAttemptIdentity,
-): Promise<string | null> {
-  const key = scopeKey(fence.scope)
-  const now = nowSeconds()
-  return db.transaction(async (tx) => {
-    // The control row is also the one per-Sim rate mutex. Its post-lock READ COMMITTED snapshot
-    // both fences the epoch and makes concurrent attempts observe the preceding committed count.
-    await lockExecutionForUpdate(tx, fence)
-    const rows = await tx.execute(sql`
-      INSERT INTO sim.llm_call (scope, ts)
-      SELECT ${key}, ${now}
-      WHERE (SELECT count(*) FROM sim.llm_call
-             WHERE scope = ${key} AND ts >= ${now - 3600}) < ${Math.max(0, limit)}
-      RETURNING id::text AS id`) as { id: string }[]
-    const attemptId = rows[0]?.id
-    if (attemptId === undefined) return null
-    await tx.execute(sql`
-      INSERT INTO sim.provider_attempt
-        (scope, attempt_id, provider, requested_model, provider_config_digest,
-         run_config_digest, outcome, error, ts, completed_at)
-      VALUES
-        (${key}, ${attemptId}::bigint, ${attempt.provider}, ${attempt.model},
-         ${attempt.providerConfigDigest}, ${attempt.runConfigDigest},
-         'pending', NULL, ${now}, NULL)
-      ON CONFLICT (scope) DO UPDATE SET
-        attempt_id = EXCLUDED.attempt_id,
-        provider = EXCLUDED.provider,
-        requested_model = EXCLUDED.requested_model,
-        provider_config_digest = EXCLUDED.provider_config_digest,
-        run_config_digest = EXCLUDED.run_config_digest,
-        outcome = 'pending',
-        error = NULL,
-        ts = EXCLUDED.ts,
-        completed_at = NULL`)
-    return attemptId
-  })
-}
-
-/** Settle the exact admitted attempt before its result can influence another generation. */
-export async function finishLlmAttempt(
-  db: Db,
-  scope: Scope,
-  attemptId: string,
-  settlement: ProviderAttemptSettlement,
-): Promise<boolean> {
-  if (!/^[1-9]\d*$/.test(attemptId)) throw new TypeError('invalid provider attempt id')
-  const detail = settlement.outcome === 'error' ? settlement.error.slice(0, 300) : null
-  if (settlement.outcome === 'error' && detail === '') {
-    throw new TypeError('provider error detail is required')
-  }
-  const now = nowSeconds()
-  const rows = await db.execute(sql`
-    UPDATE sim.provider_attempt SET
-      outcome = ${settlement.outcome},
-      error = ${detail},
-      completed_at = ${now}
-    WHERE scope = ${scopeKey(scope)} AND attempt_id = ${attemptId}::bigint
-      AND outcome = 'pending'
-    RETURNING 1`)
-  if (rows.length > 0) return true
-  const current = await db.execute(sql`
-    SELECT attempt_id::text AS attempt_id, outcome
-    FROM sim.provider_attempt
-    WHERE scope = ${scopeKey(scope)}`) as { attempt_id: string; outcome: string }[]
-  if (current[0]?.attempt_id === attemptId) return false
-  const admitted = await db.execute(sql`
-    SELECT 1 FROM sim.llm_call
-    WHERE scope = ${scopeKey(scope)} AND id = ${attemptId}::bigint`)
-  return admitted.length > 0
 }
 
 /**
  * Seconds since this Sim last did or thought anything, or `null` if it never has.
  *
- * Reads `sim.decision_log`, whose `ts` is written on every path where the Sim RESPONDED — the
- * drive layer acting, the model acting, and the model choosing to sit with a thought. It is NOT
- * written for events the server gated away, which is what makes it the right clock for pacing: a
- * Sim that has been refused for six hours has not been living, and throttling it further would
- * measure our own bookkeeping.
- *
- * `sim.*` and not `research.*`, like every other gate: the research writer batches and may drop,
- * and a gate reading a droppable table would let a Sim act at a rate its own record could not
- * reproduce.
+ * Only outcomes the Sim LIVED count. A Sim that has been refused for six hours has not been
+ * living, and throttling it further would pace it by our own bookkeeping.
  */
 export async function secondsSinceLastDecision(db: Db, scope: Scope): Promise<number | null> {
   const rows = await db.execute(sql`
-    SELECT max(ts) AS last FROM sim.decision_log WHERE scope = ${scopeKey(scope)}`)
-  const last = (rows[0] as { last: number | string | null } | undefined)?.last
-  if (last === null || last === undefined) return null
-  return nowSeconds() - Number(last)
+    SELECT extract(epoch FROM now() - max(ts))::float8 AS seconds FROM decision
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND ${lived}`)
+  const seconds = (rows[0] as { seconds: number | string | null } | undefined)?.seconds
+  if (seconds === null || seconds === undefined) return null
+  return Number(seconds)
+}
+
+/* ─── model calls: the per-hour cap and the lifetime spend ─────────────────── */
+
+/** What is known before the provider is called. */
+export interface LlmCallRequest {
+  runId: string
+  provider: string
+  requestedModel: string
+  /** The exact generation input, verbatim. */
+  promptText?: string | null
+  /** Set instead of a decision when the call belongs to a scheduled reflection. */
+  jobId?: string | null
+}
+
+/** What is known once it answers. */
+export interface LlmCallResult {
+  /** The model ACTUALLY served, which can differ from the one requested. */
+  servedModel: string
+  generationId: string | null
+  finishReason: string | null
+  latencyMs: number
+  promptTokens: number
+  completionTokens: number
+  /** ⊂ completionTokens. Never add it to the total. */
+  reasoningTokens: number
+  /** ⊂ promptTokens. */
+  cachedPromptTokens: number
+  totalTokens: number
+  /** Exact decimal string, priced by whatever model actually answered. Never a float. */
+  costUsd: string | null
+  rawUsage: Record<string, unknown> | null
+  /** The model's full reply, verbatim. ARCHITECTURE.md §9. */
+  responseText: string | null
+  reasoningText: string | null
+}
+
+export type LlmCallSettlement =
+  | { outcome: 'ok'; result: LlmCallResult }
+  | { outcome: 'error'; error: string }
+
+/**
+ * Admit one model call against the per-hour cap, BEFORE the response is known.
+ *
+ * The Sim row is the one per-Sim rate mutex: its post-lock READ COMMITTED snapshot both fences the
+ * epoch and makes concurrent attempts observe the preceding committed count. The window is
+ * evaluated by Postgres, so the gate is exact rather than as exact as each app process's clock.
+ *
+ * Must be called for EVERY model call including the resume inside the tool loop — an LLM-driven
+ * action costs two calls and ARCHITECTURE.md §6/§7 requires both to count.
+ */
+export async function beginLlmCall(
+  db: Db,
+  fence: ExecutionFence,
+  limit: number,
+  request: LlmCallRequest,
+): Promise<string | null> {
+  return db.transaction(async (tx) => {
+    await lockExecutionForUpdate(tx, fence)
+    const rows = await tx.execute(sql`
+      INSERT INTO llm_call
+        (player_id, sim_id, run_id, job_id, provider, requested_model, prompt_text)
+      SELECT ${fence.scope[0]}, ${fence.scope[1]}, ${request.runId}::uuid,
+             ${request.jobId ?? null}::uuid, ${request.provider}, ${request.requestedModel},
+             ${request.promptText ?? null}
+      WHERE (SELECT count(*) FROM llm_call
+             WHERE player_id = ${fence.scope[0]} AND sim_id = ${fence.scope[1]}
+               AND started_at >= now() - interval '1 hour') < ${Math.max(0, limit)}
+      RETURNING id::text AS id`) as { id: string }[]
+    return rows[0]?.id ?? null
+  })
+}
+
+/** Settle the exact admitted attempt before its result can influence another generation. */
+export async function finishLlmCall(
+  db: Db,
+  scope: Scope,
+  attemptId: string,
+  settlement: LlmCallSettlement,
+): Promise<boolean> {
+  if (!/^[1-9]\d*$/.test(attemptId)) throw new TypeError('invalid model attempt id')
+  const detail = settlement.outcome === 'error' ? settlement.error.slice(0, 300) : null
+  if (settlement.outcome === 'error' && detail === '') {
+    throw new TypeError('provider error detail is required')
+  }
+  const call = settlement.outcome === 'ok' ? settlement.result : null
+  const rows = await db.execute(sql`
+    UPDATE llm_call SET
+      outcome = ${settlement.outcome},
+      error = ${detail},
+      served_model = ${call?.servedModel ?? null},
+      generation_id = ${call?.generationId ?? null},
+      finish_reason = ${call?.finishReason ?? null},
+      latency_ms = ${call?.latencyMs ?? 0},
+      prompt_tokens = ${call?.promptTokens ?? 0},
+      completion_tokens = ${call?.completionTokens ?? 0},
+      total_tokens = ${call?.totalTokens ?? 0},
+      reasoning_tokens = ${call?.reasoningTokens ?? 0},
+      cached_prompt_tokens = ${call?.cachedPromptTokens ?? 0},
+      cost_usd = ${call?.costUsd ?? null}::numeric,
+      raw_usage = ${call?.rawUsage == null ? null : jsonbText(call.rawUsage)}::jsonb,
+      response_text = ${call?.responseText ?? null},
+      reasoning_text = ${call?.reasoningText ?? null},
+      completed_at = now()
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
+      AND id = ${attemptId}::bigint AND outcome = 'pending'
+    RETURNING 1`)
+  return rows.length > 0
 }
 
 export async function llmCallsLastHour(db: Db, scope: Scope): Promise<number> {
   const rows = await db.execute(sql`
-    SELECT count(*)::int AS n FROM sim.llm_call
-    WHERE scope = ${scopeKey(scope)} AND ts >= ${nowSeconds() - 3600}`)
+    SELECT count(*)::int AS n FROM llm_call
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
+      AND started_at >= now() - interval '1 hour'`)
   return Number((rows[0] as { n: number } | undefined)?.n ?? 0)
 }
 
-export type UnflushedLlmCosts = Readonly<Record<string, string>>
-
-const DECISION_UID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
-
-/** Research-backed lifetime spend, exact-added to successful calls not yet flushed by this turn. */
-export async function lifetimeSpend(
-  db: Db,
-  scope: Scope,
-  unflushed: UnflushedLlmCosts,
-): Promise<string> {
-  const local = Object.entries(unflushed)
-  for (const [decisionUid, cost] of local) {
-    if (!DECISION_UID.test(decisionUid)) throw new TypeError('invalid decision uid')
-    decimalParts(cost, 'spent')
-  }
-  const exclusion = local.length === 0
-    ? sql``
-    : sql`AND (call.decision_uid IS NULL OR call.decision_uid NOT IN (${
-        sql.join(local.map(([decisionUid]) => sql`${decisionUid}::uuid`), sql`, `)
-      }))`
+/**
+ * Exact lifetime spend for one Sim, across every run it has ever lived.
+ *
+ * One row per physical attempt, one table, no compensation: the same rows that make the per-hour
+ * cap exact make the USD budget exact. Cost is whatever the provider reported for that generation,
+ * so a mid-life model switch is priced correctly per call with no price table anywhere.
+ */
+export async function lifetimeSpend(db: Db, scope: Scope): Promise<string> {
   const rows = await db.execute(sql`
-    SELECT coalesce(sum(call.cost_usd), 0)::text AS total
-    FROM research.llm_call AS call
-    JOIN research.sim AS seen ON seen.sim_uid = call.sim_uid
-    WHERE seen.player_id = ${scope[0]} AND seen.sim_id = ${scope[1]}
-      ${exclusion}`)
-  const row = rows[0] as { total: string } | undefined
-  return sumAccountingDecimals([row?.total ?? '0', ...local.map(([, cost]) => cost)])
+    SELECT coalesce(sum(cost_usd), 0)::text AS total FROM llm_call
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}`)
+  return (rows[0] as { total: string } | undefined)?.total ?? '0'
 }
 
 interface DecimalParts {
@@ -769,22 +982,7 @@ function decimalParts(value: string, field: 'spent' | 'budget'): DecimalParts {
   }
 }
 
-function sumAccountingDecimals(values: readonly string[]): string {
-  const parts = values.map((value) => decimalParts(value, 'spent'))
-  const scale = Math.max(0, ...parts.map((value) => value.scale))
-  const total = parts.reduce(
-    (sum, value) => sum + value.units * BigInt(10) ** BigInt(scale - value.scale),
-    BigInt(0),
-  )
-  const negative = total < BigInt(0)
-  const digits = (negative ? -total : total).toString().padStart(scale + 1, '0')
-  if (scale === 0) return `${negative ? '-' : ''}${digits}`
-  const integer = digits.slice(0, -scale)
-  const fraction = digits.slice(-scale).replace(/0+$/, '')
-  return `${negative ? '-' : ''}${integer}${fraction === '' ? '' : `.${fraction}`}`
-}
-
-/** Sum and compare exact accounting decimals without floating-point rounding. */
+/** Compare exact accounting decimals without floating-point rounding. */
 export function exceedsBudget(
   persistedSpend: string,
   budget: string,
@@ -805,21 +1003,18 @@ export interface ScheduleState {
   memoryCursorId: number
   soulPeriod: number
   soulReflectionAtTicks: number
-  soul: string | null
 }
 
 const SIM_DAY_TICKS = 2_160_000
 
 export type ScheduleLane = 'memory' | 'soul' | 'stage'
-export type ScheduleKind = 'memory_period' | 'soul_reflection' | 'stage_transition'
-export type SchedulePhase = 'generate' | 'await_memory' | 'final_period' | 'stage_summary'
+export type SchedulePhase = 'generate' | 'await_memory' | 'stage_summary'
 
 export interface ScheduleReservation {
-  workId: string
+  jobId: string
   claimToken: string
   fence: ExecutionFence
   lane: ScheduleLane
-  kind: ScheduleKind
   phase: SchedulePhase
   windowStartTicks: number
   windowEndTicks: number
@@ -831,17 +1026,13 @@ export interface ScheduleReservation {
   toStage: number | null
   stageStartedTicks: number | null
   transitionTicks: number | null
-  finalPeriodStartTicks: number | null
-  finalPeriodEndTicks: number | null
-  finalPeriodStartDecisionId: number | null
-  finalPeriodEndDecisionId: number | null
-  dependsOnWorkId: string | null
+  dependsOnJobId: string | null
   attemptCount: number
 }
 
 export interface SoulWorkCommit {
   reservation: ScheduleReservation
-  soul: string
+  soul: { stage: string; body: string }
 }
 
 export interface ReservedSchedules {
@@ -850,8 +1041,8 @@ export interface ReservedSchedules {
   stage: ScheduleReservation | null
 }
 
-interface ScheduleWorkRow {
-  work_id: string
+interface ScheduleJobRow {
+  job_id: string
   player_id: string
   sim_id: string
   claim_token: string | null
@@ -859,9 +1050,7 @@ interface ScheduleWorkRow {
   claim_control_epoch: number | string | null
   claim_capture_session_id: string | null
   claim_capture_sequence: string | null
-  claim_expires_at: number | string | null
   lane: string
-  kind: string
   phase: string
   window_start_ticks: number | string
   window_end_ticks: number | string
@@ -873,22 +1062,18 @@ interface ScheduleWorkRow {
   to_stage: number | null
   stage_started_ticks: number | string | null
   transition_ticks: number | string | null
-  final_period_start_ticks: number | string | null
-  final_period_end_ticks: number | string | null
-  final_period_start_decision_id: number | string | null
-  final_period_end_decision_id: number | string | null
-  depends_on_work_id: string | null
+  depends_on_job_id: string | null
   attempt_count: number
 }
 
-function scheduleReservation(row: ScheduleWorkRow): ScheduleReservation {
+function scheduleReservation(row: ScheduleJobRow): ScheduleReservation {
   if (row.claim_token === null || row.claim_owner === null
       || row.claim_control_epoch === null || row.claim_capture_session_id === null
       || row.claim_capture_sequence === null) {
-    throw new Error('scheduled work was returned without an execution claim')
+    throw new Error('reflection job was returned without an execution claim')
   }
   return {
-    workId: row.work_id,
+    jobId: row.job_id,
     claimToken: row.claim_token,
     fence: {
       scope: [row.player_id, row.sim_id],
@@ -898,7 +1083,6 @@ function scheduleReservation(row: ScheduleWorkRow): ScheduleReservation {
       requestId: row.claim_owner,
     },
     lane: row.lane as ScheduleLane,
-    kind: row.kind as ScheduleKind,
     phase: row.phase as SchedulePhase,
     windowStartTicks: Number(row.window_start_ticks),
     windowEndTicks: Number(row.window_end_ticks),
@@ -910,30 +1094,39 @@ function scheduleReservation(row: ScheduleWorkRow): ScheduleReservation {
     toStage: row.to_stage === null ? null : Number(row.to_stage),
     stageStartedTicks: row.stage_started_ticks === null ? null : Number(row.stage_started_ticks),
     transitionTicks: row.transition_ticks === null ? null : Number(row.transition_ticks),
-    finalPeriodStartTicks:
-      row.final_period_start_ticks === null ? null : Number(row.final_period_start_ticks),
-    finalPeriodEndTicks:
-      row.final_period_end_ticks === null ? null : Number(row.final_period_end_ticks),
-    finalPeriodStartDecisionId: row.final_period_start_decision_id === null
-      ? null
-      : Number(row.final_period_start_decision_id),
-    finalPeriodEndDecisionId: row.final_period_end_decision_id === null
-      ? null
-      : Number(row.final_period_end_decision_id),
-    dependsOnWorkId: row.depends_on_work_id,
+    dependsOnJobId: row.depends_on_job_id,
     attemptCount: Number(row.attempt_count),
   }
 }
 
 const scheduleColumns = sql.raw(`
-  work_id, player_id, sim_id, claim_token, claim_owner, claim_control_epoch,
-  claim_capture_session_id, claim_capture_sequence, claim_expires_at, lane, kind, phase,
+  job_id, player_id, sim_id, claim_token, claim_owner, claim_control_epoch,
+  claim_capture_session_id, claim_capture_sequence, lane, phase,
   window_start_ticks, window_end_ticks, input_start_ticks,
   input_start_decision_id, input_end_decision_id, period, from_stage, to_stage,
-  stage_started_ticks, transition_ticks, final_period_start_ticks,
-  final_period_end_ticks, final_period_start_decision_id, final_period_end_decision_id,
-  depends_on_work_id, attempt_count
+  stage_started_ticks, transition_ticks, depends_on_job_id, attempt_count
 `)
+
+/** `completed` and `canceled` are terminal; everything else is a job still owed. */
+const jobIsLive = sql.raw(`phase NOT IN ('completed', 'canceled')`)
+
+/** Move one live job forward without touching its claim, and return its exact new row. */
+async function advanceJob(
+  tx: SqlExecutor,
+  jobId: string,
+  set: SQL,
+): Promise<ScheduleJobRow | undefined> {
+  const rows = await tx.execute(sql`
+    UPDATE reflection_job SET ${set}
+    WHERE job_id = ${jobId}::uuid AND ${jobIsLive}
+    RETURNING ${scheduleColumns}`) as unknown as ScheduleJobRow[]
+  return rows[0]
+}
+
+/** The exact operational-journal watermark. `0` legitimately means "before the first decision". */
+const decisionWatermark = (scope: Scope) => sql`
+  SELECT coalesce(max(id), 0)::bigint AS cursor FROM decision
+  WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND ${lived}`
 
 /** Seed both committed clocks at first sight and rebase branch-local cutoffs after a rewind. */
 export async function prepareSchedules(
@@ -946,7 +1139,7 @@ export async function prepareSchedules(
   return db.transaction(async (tx) => {
     const prior = await tx.execute(sql`
       SELECT schedule_observed_at_ticks
-      FROM sim.config
+      FROM sim
       WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
         AND status = 'enabled' AND control_epoch = ${fence.controlEpoch}
         AND admitted_capture_session_id = ${fence.captureSessionId}::uuid
@@ -958,39 +1151,39 @@ export async function prepareSchedules(
     if (prior[0] === undefined) throw new ExecutionRevokedError()
     const rewound = prior[0].schedule_observed_at_ticks !== null
       && Number(prior[0].schedule_observed_at_ticks) > nowTicks
-    const cursorRows = await tx.execute(sql`
-      SELECT coalesce(max(id), 0)::bigint AS cursor
-      FROM sim.decision_log WHERE scope = ${scopeKey(scope)}`) as {
+    const cursorRows = await tx.execute(decisionWatermark(scope)) as {
       cursor: number | string
     }[]
     const currentCursor = Number(cursorRows[0]?.cursor ?? 0)
-    // A rewind retires every pending job plus completed work at or after the replacement boundary.
-    // Away from a rewind, only pending work strictly beyond the observed clock is stale.
+    // A rewind retires every live job plus completed work at or after the replacement boundary.
+    // Away from a rewind, only live work strictly beyond the observed clock is stale.
     await tx.execute(sql`
-      UPDATE sim.scheduled_work SET
-        state = 'canceled', claim_token = NULL, claim_owner = NULL,
+      UPDATE reflection_job SET
+        phase = 'canceled', claim_token = NULL, claim_owner = NULL,
         claim_control_epoch = NULL, claim_capture_session_id = NULL,
-        claim_capture_sequence = NULL, claim_expires_at = NULL, updated_at = now()
+        claim_capture_sequence = NULL, claim_expires_at = NULL
       WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
-        AND state IN ('pending', 'completed')
-        AND ((${rewound} AND state = 'pending')
-          OR (${rewound} AND state = 'completed'
-            AND greatest(window_end_ticks, coalesce(transition_ticks, window_end_ticks),
-              coalesce(final_period_end_ticks, window_end_ticks)) >= ${nowTicks})
-          OR (NOT ${rewound} AND state = 'pending'
-            AND greatest(window_end_ticks, coalesce(transition_ticks, window_end_ticks),
-              coalesce(final_period_end_ticks, window_end_ticks)) > ${nowTicks})
+        AND phase <> 'canceled'
+        AND ((${rewound} AND ${jobIsLive})
+          OR (${rewound} AND phase = 'completed'
+            AND greatest(window_end_ticks, coalesce(transition_ticks, window_end_ticks))
+              >= ${nowTicks})
+          OR (NOT ${rewound} AND ${jobIsLive}
+            AND greatest(window_end_ticks, coalesce(transition_ticks, window_end_ticks))
+              > ${nowTicks})
           OR (${rewound} AND ${observedStage}::integer IS NOT NULL
-            AND ((kind = 'stage_transition' AND to_stage > ${observedStage})
-              OR (kind = 'soul_reflection' AND depends_on_work_id IN (
-                SELECT stage.work_id FROM sim.scheduled_work AS stage
+            AND ((lane = 'stage' AND to_stage > ${observedStage})
+              OR (lane = 'soul' AND depends_on_job_id IN (
+                SELECT stage.job_id FROM reflection_job AS stage
                 WHERE stage.player_id = ${scope[0]} AND stage.sim_id = ${scope[1]}
-                  AND stage.kind = 'stage_transition' AND stage.to_stage > ${observedStage}
+                  AND stage.lane = 'stage' AND stage.to_stage > ${observedStage}
               )))))`)
 
     if (rewound) {
+      // The soul is restored by the same invalidation: the newest valid soul row is once again the
+      // one that was current before the discarded future.
       await tx.execute(sql`
-        UPDATE sim.memory SET valid = false, invalidated_at = now()
+        UPDATE memory SET valid = false
         WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND valid = true
           AND (abs_ticks >= ${nowTicks}
             OR (${observedStage}::integer IS NOT NULL AND kind = 'stage' AND
@@ -998,11 +1191,20 @@ export async function prepareSchedules(
                 WHEN 'infant' THEN 0 WHEN 'toddler' THEN 1 WHEN 'child' THEN 2
                 WHEN 'teen' THEN 3 WHEN 'youngadult' THEN 4 WHEN 'adult' THEN 5
                 WHEN 'elder' THEN 6 ELSE -1
-              END >= ${observedStage}))`)
+              END >= ${observedStage})
+            -- A soul/aspiration row slips past both tests above: it is kind='soul', and its write
+            -- tick can predate the boundary, yet the job that wrote it was just canceled with the
+            -- discarded future (a soul depends_on a stage the rewind undid). The soul the Sim keeps
+            -- must be one a SURVIVING job wrote, so retire every row whose writer this same rewind
+            -- retired — the invalidation just above cancels those jobs first.
+            OR written_by_job_id IN (
+              SELECT job_id FROM reflection_job
+              WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND phase = 'canceled'
+            ))`)
     }
 
     const rows = await tx.execute(sql`
-      UPDATE sim.config SET
+      UPDATE sim SET
         memory_flush_period = coalesce(memory_flush_period, 0),
         soul_reflection_period = coalesce(soul_reflection_period, 0),
         memory_window_start_ticks = CASE
@@ -1012,7 +1214,8 @@ export async function prepareSchedules(
           ELSE memory_window_start_ticks
         END,
         memory_cursor_id = CASE
-          WHEN schedule_observed_at_ticks IS NULL OR ${rewound} THEN ${currentCursor}
+          WHEN schedule_observed_at_ticks IS NULL OR ${rewound}
+            THEN nullif(${currentCursor}::bigint, 0)
           ELSE memory_cursor_id
         END,
         soul_reflection_at_ticks = CASE
@@ -1021,15 +1224,6 @@ export async function prepareSchedules(
             THEN ${nowTicks}
           ELSE soul_reflection_at_ticks
         END,
-        soul = CASE WHEN ${rewound} THEN (
-          SELECT work.reflected_soul
-          FROM sim.scheduled_work AS work
-          WHERE work.player_id = ${scope[0]} AND work.sim_id = ${scope[1]}
-            AND work.lane = 'soul' AND work.kind = 'soul_reflection'
-            AND work.state = 'completed'
-          ORDER BY work.period DESC, work.created_at DESC
-          LIMIT 1
-        ) ELSE soul END,
         memory_stage = CASE
           WHEN ${rewound} AND ${observedStage}::integer IS NOT NULL THEN ${observedStage}
           ELSE memory_stage
@@ -1044,14 +1238,14 @@ export async function prepareSchedules(
         AND admitted_capture_session_id = ${fence.captureSessionId}::uuid
         AND admitted_capture_sequence = ${fence.captureSequence}::bigint
         AND admitted_request_id = ${fence.requestId}
-      RETURNING memory_flush_period, memory_window_start_ticks, memory_cursor_id,
-                soul_reflection_period, soul_reflection_at_ticks, soul`) as {
+      RETURNING memory_flush_period, memory_window_start_ticks,
+                coalesce(memory_cursor_id, 0)::bigint AS memory_cursor_id,
+                soul_reflection_period, soul_reflection_at_ticks`) as {
       memory_flush_period: number
       memory_window_start_ticks: number
       memory_cursor_id: number | string
       soul_reflection_period: number
       soul_reflection_at_ticks: number
-      soul: string | null
     }[]
     const row = rows[0]
     if (row === undefined) throw new ExecutionRevokedError()
@@ -1062,7 +1256,6 @@ export async function prepareSchedules(
       memoryCursorId: Number(row.memory_cursor_id),
       soulPeriod: Number(row.soul_reflection_period),
       soulReflectionAtTicks: Number(row.soul_reflection_at_ticks),
-      soul: row.soul,
     }
   })
 }
@@ -1078,9 +1271,13 @@ interface ReserveScheduleOptions {
 /**
  * Reserve all due schedule lanes from one committed snapshot.
  *
- * Reservations never move `sim.config`. A released or expired claim reuses the same row, work id,
- * period, and exact tick window. The locked Sim config makes stage/memory coordination one
- * serial decision while still allowing the returned memory and soul calls to run concurrently.
+ * Reservations never move the Sim row. A released or expired claim reuses the same job, period and
+ * exact tick window. The locked Sim makes stage/memory coordination one serial decision while
+ * still allowing the returned memory and soul calls to run concurrently.
+ *
+ * A stage transition owns no memory window of its own: when the stage it is leaving has unflushed
+ * life in it, the stage job SPAWNS an ordinary memory job and waits on it, which is exactly what
+ * `depends_on_job_id` already models.
  */
 export async function reserveScheduledWork(
   db: Db,
@@ -1089,8 +1286,7 @@ export async function reserveScheduledWork(
   options: ReserveScheduleOptions,
 ): Promise<ReservedSchedules> {
   const { scope } = fence
-  const now = nowSeconds()
-  const expiresAt = now + Math.max(1, options.claimTtlSeconds ?? 180)
+  const claimTtl = Math.max(1, options.claimTtlSeconds ?? 180)
   const memoryInterval = Math.max(1, options.memoryIntervalTicks)
   const soulInterval = Math.max(1, options.soulIntervalTicks)
 
@@ -1098,8 +1294,9 @@ export async function reserveScheduledWork(
     const configs = await tx.execute(sql`
       SELECT memory_flush_period, memory_window_start_ticks,
              soul_reflection_period, soul_reflection_at_ticks,
-             memory_stage, stage_start_ticks, memory_cursor_id
-      FROM sim.config
+             memory_stage, stage_start_ticks,
+             coalesce(memory_cursor_id, 0)::bigint AS memory_cursor_id
+      FROM sim
       WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
         AND status = 'enabled' AND control_epoch = ${fence.controlEpoch}
         AND admitted_capture_session_id = ${fence.captureSessionId}::uuid
@@ -1116,130 +1313,122 @@ export async function reserveScheduledWork(
     }[]
     const config = configs[0]
     if (config === undefined) throw new ExecutionRevokedError()
-    const cursorRows = await tx.execute(sql`
-      SELECT coalesce(max(id), 0)::bigint AS cursor
-      FROM sim.decision_log WHERE scope = ${scopeKey(scope)}`) as {
+    const cursorRows = await tx.execute(decisionWatermark(scope)) as {
       cursor: number | string
     }[]
     const inputEndDecisionId = Number(cursorRows[0]?.cursor ?? 0)
 
     if (config.memory_stage === null && options.observedStage !== null) {
       await tx.execute(sql`
-        UPDATE sim.config SET memory_stage = ${options.observedStage}, stage_start_ticks = ${nowTicks}
+        UPDATE sim SET memory_stage = ${options.observedStage}, stage_start_ticks = ${nowTicks}
         WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND memory_stage IS NULL`)
       config.memory_stage = options.observedStage
       config.stage_start_ticks = nowTicks
     }
 
-    const loadPending = async (): Promise<ScheduleWorkRow[]> => {
+    const loadLive = async (): Promise<ScheduleJobRow[]> => {
       const rows = await tx.execute(sql`
-        SELECT ${scheduleColumns} FROM sim.scheduled_work
-        WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND state = 'pending'
+        SELECT ${scheduleColumns} FROM reflection_job
+        WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND ${jobIsLive}
         ORDER BY created_at
         FOR UPDATE`)
-      return rows as unknown as ScheduleWorkRow[]
+      return rows as unknown as ScheduleJobRow[]
     }
 
-    const claimRow = async (row: ScheduleWorkRow): Promise<ScheduleReservation | null> => {
-      if (row.claim_token !== null
-          && Number(row.claim_expires_at ?? 0) > now) return null
+    const claimRow = async (row: ScheduleJobRow): Promise<ScheduleReservation | null> => {
       const claimed = await tx.execute(sql`
-        UPDATE sim.scheduled_work SET
+        UPDATE reflection_job SET
           claim_token = gen_random_uuid(), claim_owner = ${fence.requestId},
           claim_control_epoch = ${fence.controlEpoch},
           claim_capture_session_id = ${fence.captureSessionId}::uuid,
           claim_capture_sequence = ${fence.captureSequence}::bigint,
-          claim_expires_at = ${expiresAt},
-          attempt_count = attempt_count + 1,
-          last_attempt_at = ${now}, updated_at = now()
-        WHERE work_id = ${row.work_id} AND state = 'pending'
-          AND (claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ${now})
-        RETURNING ${scheduleColumns}`) as unknown as ScheduleWorkRow[]
+          claim_expires_at = now() + make_interval(secs => ${claimTtl}),
+          attempt_count = attempt_count + 1
+        WHERE job_id = ${row.job_id}::uuid AND ${jobIsLive}
+          AND (claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= now())
+        RETURNING ${scheduleColumns}`) as unknown as ScheduleJobRow[]
       return claimed[0] === undefined ? null : scheduleReservation(claimed[0])
     }
 
     const insertClaimed = async (values: {
       lane: ScheduleLane
-      kind: ScheduleKind
       phase: SchedulePhase
       windowStartTicks: number
       windowEndTicks: number
       inputStartTicks?: number
-      inputStartDecisionId?: number
       inputEndDecisionId?: number
       period?: number | null
       fromStage?: number | null
       toStage?: number | null
       stageStartedTicks?: number | null
       transitionTicks?: number | null
-      finalPeriodStartTicks?: number | null
-      finalPeriodEndTicks?: number | null
-      finalPeriodStartDecisionId?: number | null
-      finalPeriodEndDecisionId?: number | null
-      dependsOnWorkId?: string | null
+      dependsOnJobId?: string | null
     }): Promise<ScheduleReservation> => {
       const inserted = await tx.execute(sql`
-        INSERT INTO sim.scheduled_work
-          (player_id, sim_id, lane, kind, phase, state,
+        INSERT INTO reflection_job
+          (player_id, sim_id, lane, phase,
            window_start_ticks, window_end_ticks, input_start_ticks,
            input_start_decision_id, input_end_decision_id, period, from_stage, to_stage,
-           stage_started_ticks, transition_ticks, final_period_start_ticks,
-           final_period_end_ticks, final_period_start_decision_id,
-           final_period_end_decision_id, depends_on_work_id,
+           stage_started_ticks, transition_ticks, depends_on_job_id,
            claim_token, claim_owner, claim_control_epoch,
-           claim_capture_session_id, claim_capture_sequence, claim_expires_at,
-           attempt_count, last_attempt_at)
+           claim_capture_session_id, claim_capture_sequence, claim_expires_at, attempt_count)
         VALUES
-          (${scope[0]}, ${scope[1]}, ${values.lane}, ${values.kind}, ${values.phase}, 'pending',
+          (${scope[0]}, ${scope[1]}, ${values.lane}, ${values.phase},
            ${values.windowStartTicks}, ${values.windowEndTicks},
            ${values.inputStartTicks ?? values.windowStartTicks},
-           ${values.inputStartDecisionId ?? Number(config.memory_cursor_id)},
+           ${Number(config.memory_cursor_id)},
            ${values.inputEndDecisionId ?? inputEndDecisionId}, ${values.period ?? null},
            ${values.fromStage ?? null}, ${values.toStage ?? null},
            ${values.stageStartedTicks ?? null}, ${values.transitionTicks ?? null},
-           ${values.finalPeriodStartTicks ?? null}, ${values.finalPeriodEndTicks ?? null},
-           ${values.finalPeriodStartDecisionId ?? null},
-           ${values.finalPeriodEndDecisionId ?? null},
-           ${values.dependsOnWorkId ?? null}, gen_random_uuid(), ${fence.requestId},
+           ${values.dependsOnJobId ?? null}::uuid, gen_random_uuid(), ${fence.requestId},
            ${fence.controlEpoch}, ${fence.captureSessionId}::uuid,
-           ${fence.captureSequence}::bigint, ${expiresAt}, 1, ${now})
-        RETURNING ${scheduleColumns}`) as unknown as ScheduleWorkRow[]
+           ${fence.captureSequence}::bigint,
+           now() + make_interval(secs => ${claimTtl}), 1)
+        RETURNING ${scheduleColumns}`) as unknown as ScheduleJobRow[]
       const row = inserted[0]
-      if (row === undefined) throw new Error('failed to reserve scheduled work')
+      if (row === undefined) throw new Error('failed to reserve reflection job')
       return scheduleReservation(row)
     }
 
-    let pending = await loadPending()
-    let activeMemory = pending.find((row) => row.lane === 'memory')
-    let activeStage = pending.find((row) => row.lane === 'stage')
+    /** The period a stage transition still owes, as an ordinary memory job it can wait on. */
+    const spawnFinalPeriod = (endTicks: number, endDecisionId: number) => insertClaimed({
+      lane: 'memory',
+      phase: 'generate',
+      windowStartTicks: Number(config.memory_window_start_ticks),
+      windowEndTicks: endTicks,
+      inputEndDecisionId: endDecisionId,
+      period: Number(config.memory_flush_period) + 1,
+    })
+
+    const live = await loadLive()
+    const activeMemory = live.find((row) => row.lane === 'memory')
+    let activeStage = live.find((row) => row.lane === 'stage')
+    let memory: ScheduleReservation | null = null
     let stage: ScheduleReservation | null = null
 
     if (activeStage !== undefined && activeStage.phase === 'await_memory') {
       const dependencies = await tx.execute(sql`
-        SELECT state FROM sim.scheduled_work WHERE work_id = ${activeStage.depends_on_work_id}`) as {
-        state: string
-      }[]
-      if (dependencies[0]?.state === 'completed') {
-        const committedStart = Number(config.memory_window_start_ticks)
-        const committedCursor = Number(config.memory_cursor_id)
+        SELECT phase FROM reflection_job
+        WHERE job_id = ${activeStage.depends_on_job_id}::uuid`) as { phase: string }[]
+      if (dependencies[0]?.phase === 'completed') {
         const transition = Number(activeStage.transition_ticks)
         const transitionCursor = Number(activeStage.input_end_decision_id)
-        const needsRemainder = committedCursor < transitionCursor
-        const advanced = await tx.execute(sql`
-          UPDATE sim.scheduled_work SET
-            phase = ${needsRemainder ? 'final_period' : 'stage_summary'},
-            period = ${needsRemainder ? Number(config.memory_flush_period) + 1 : null},
-            final_period_start_ticks = ${needsRemainder ? committedStart : null},
-            final_period_end_ticks = ${needsRemainder ? transition : null},
-            final_period_start_decision_id = ${needsRemainder ? committedCursor : null},
-            final_period_end_decision_id = ${needsRemainder ? transitionCursor : null},
-            updated_at = now()
-          WHERE work_id = ${activeStage.work_id} AND state = 'pending'
-          RETURNING ${scheduleColumns}`) as unknown as ScheduleWorkRow[]
-        activeStage = advanced[0]
+        // The dependency may have closed a window that ended before the transition did.
+        if (Number(config.memory_cursor_id) < transitionCursor) {
+          let dependency = activeMemory?.job_id
+          if (dependency === undefined) {
+            memory = await spawnFinalPeriod(transition, transitionCursor)
+            dependency = memory.jobId
+          }
+          activeStage = await advanceJob(tx, activeStage.job_id, sql`
+            depends_on_job_id = ${dependency}::uuid`)
+        } else {
+          activeStage = await advanceJob(tx, activeStage.job_id, sql`phase = 'stage_summary'`)
+        }
       }
     }
 
+    let hasStageJob = activeStage !== undefined
     if (activeStage !== undefined) {
       stage = await claimRow(activeStage)
     } else if (options.observedStage !== null
@@ -1252,91 +1441,70 @@ export async function reserveScheduledWork(
       const duration = nowTicks - stageStarted
       const needsFinalPeriod = duration > SIM_DAY_TICKS && duration >= memoryInterval
         && Number(config.memory_window_start_ticks) < nowTicks
-      const dependency = needsFinalPeriod ? activeMemory : undefined
+      let dependency = needsFinalPeriod ? activeMemory?.job_id ?? null : null
+      if (needsFinalPeriod && dependency === null) {
+        memory = await spawnFinalPeriod(nowTicks, inputEndDecisionId)
+        dependency = memory.jobId
+      }
       stage = await insertClaimed({
         lane: 'stage',
-        kind: 'stage_transition',
-        phase: dependency !== undefined
-          ? 'await_memory'
-          : needsFinalPeriod ? 'final_period' : 'stage_summary',
+        phase: dependency === null ? 'stage_summary' : 'await_memory',
         windowStartTicks: stageStarted,
         windowEndTicks: nowTicks,
         inputStartTicks: Number(config.memory_window_start_ticks),
-        period: needsFinalPeriod && dependency === undefined
-          ? Number(config.memory_flush_period) + 1
-          : null,
         fromStage: Number(config.memory_stage),
         toStage: options.observedStage,
         stageStartedTicks: stageStarted,
         transitionTicks: nowTicks,
-        finalPeriodStartTicks: needsFinalPeriod && dependency === undefined
-          ? Number(config.memory_window_start_ticks)
-          : null,
-        finalPeriodEndTicks: needsFinalPeriod && dependency === undefined ? nowTicks : null,
-        finalPeriodStartDecisionId: needsFinalPeriod && dependency === undefined
-          ? Number(config.memory_cursor_id)
-          : null,
-        finalPeriodEndDecisionId: needsFinalPeriod && dependency === undefined
-          ? inputEndDecisionId
-          : null,
-        dependsOnWorkId: dependency?.work_id ?? null,
+        dependsOnJobId: dependency,
       })
-      pending = await loadPending()
-      activeMemory = pending.find((row) => row.lane === 'memory')
-      activeStage = pending.find((row) => row.lane === 'stage')
+      hasStageJob = true
     }
 
-    let memory: ScheduleReservation | null = null
-    if (activeMemory !== undefined) {
+    if (memory === null && activeMemory !== undefined) {
       // A stage waiting on this exact memory window must own both claims in the same attempt.
-      if (activeStage === undefined || (stage !== null && stage.phase === 'await_memory')) {
-        memory = await claimRow(activeMemory)
-      }
-    } else if (activeStage === undefined
+      if (!hasStageJob || stage?.phase === 'await_memory') memory = await claimRow(activeMemory)
+    } else if (memory === null && !hasStageJob
       && Number(config.memory_window_start_ticks) + memoryInterval <= nowTicks) {
       memory = await insertClaimed({
         lane: 'memory',
-        kind: 'memory_period',
         phase: 'generate',
         windowStartTicks: Number(config.memory_window_start_ticks),
         windowEndTicks: nowTicks,
-        inputStartTicks: Number(config.memory_window_start_ticks),
         period: Number(config.memory_flush_period) + 1,
       })
     }
 
-    pending = await loadPending()
-    const activeSoul = pending.find((row) => row.lane === 'soul')
+    const activeSoul = live.find((row) => row.lane === 'soul')
     const stages = await tx.execute(sql`
-        SELECT stage.work_id
-        FROM sim.scheduled_work AS stage
+        SELECT stage.job_id
+        FROM reflection_job AS stage
         WHERE ${options.observedStage}::integer = ${options.aspirationStage}
           AND stage.player_id = ${scope[0]} AND stage.sim_id = ${scope[1]}
-          AND stage.kind = 'stage_transition' AND stage.state = 'completed'
+          AND stage.lane = 'stage' AND stage.phase = 'completed'
           AND stage.to_stage = ${options.aspirationStage}
           AND NOT EXISTS (
-            SELECT 1 FROM sim.scheduled_work AS soul
-            WHERE soul.depends_on_work_id = stage.work_id
-              AND soul.kind = 'soul_reflection' AND soul.state IN ('pending', 'completed')
+            SELECT 1 FROM reflection_job AS soul
+            WHERE soul.depends_on_job_id = stage.job_id
+              AND soul.lane = 'soul' AND soul.phase <> 'canceled'
           )
         ORDER BY stage.created_at DESC
         LIMIT 1
-        FOR UPDATE OF stage`) as { work_id: string }[]
-    const aspirationStageWorkId = stages[0]?.work_id ?? null
+        FOR UPDATE OF stage`) as { job_id: string }[]
+    const aspirationStageJobId = stages[0]?.job_id ?? null
     let soul: ScheduleReservation | null = null
     if (activeSoul !== undefined) {
       soul = await claimRow(activeSoul)
-    } else if (aspirationStageWorkId !== null
+    } else if (aspirationStageJobId !== null
       || Number(config.soul_reflection_at_ticks) + soulInterval <= nowTicks) {
       soul = await insertClaimed({
         lane: 'soul',
-        kind: 'soul_reflection',
         phase: 'generate',
         windowStartTicks: Number(config.soul_reflection_at_ticks),
         windowEndTicks: nowTicks,
         inputStartTicks: Number(config.memory_window_start_ticks),
         period: Number(config.soul_reflection_period) + 1,
-        dependsOnWorkId: aspirationStageWorkId,
+        dependsOnJobId: aspirationStageJobId,
       })
     }
 
@@ -1351,16 +1519,24 @@ export async function releaseScheduledWork(
 ): Promise<void> {
   const fence = reservation.fence
   await db.execute(sql`
-    UPDATE sim.scheduled_work SET
+    UPDATE reflection_job SET
       claim_token = NULL, claim_owner = NULL, claim_control_epoch = NULL,
       claim_capture_session_id = NULL, claim_capture_sequence = NULL,
-      claim_expires_at = NULL, updated_at = now()
-    WHERE work_id = ${reservation.workId} AND claim_token = ${reservation.claimToken}
+      claim_expires_at = NULL
+    WHERE job_id = ${reservation.jobId}::uuid AND claim_token = ${reservation.claimToken}::uuid
       AND claim_owner = ${fence.requestId} AND claim_control_epoch = ${fence.controlEpoch}
       AND claim_capture_session_id = ${fence.captureSessionId}::uuid
       AND claim_capture_sequence = ${fence.captureSequence}::bigint
-      AND state = 'pending'`)
+      AND ${jobIsLive}`)
 }
+
+/** Complete a claimed job, releasing its claim in the same statement. */
+const completeJob = (reservation: ScheduleReservation) => sql`
+  UPDATE reflection_job SET
+    phase = 'completed', claim_token = NULL, claim_owner = NULL, claim_control_epoch = NULL,
+    claim_capture_session_id = NULL, claim_capture_sequence = NULL, claim_expires_at = NULL
+  WHERE job_id = ${reservation.jobId}::uuid AND claim_token = ${reservation.claimToken}::uuid
+    AND claim_control_epoch = ${reservation.fence.controlEpoch}`
 
 /** Atomically write a period memory and make its boundary visible. */
 export async function commitMemoryWork(
@@ -1368,7 +1544,7 @@ export async function commitMemoryWork(
   reservation: ScheduleReservation,
   memory: { stage: string; body: string },
 ): Promise<boolean> {
-  if (reservation.kind !== 'memory_period' || reservation.period === null || memory.body === '') {
+  if (reservation.lane !== 'memory' || reservation.period === null || memory.body === '') {
     return false
   }
   const fence = reservation.fence
@@ -1377,37 +1553,33 @@ export async function commitMemoryWork(
   return db.transaction(async (tx) => {
     await lockExecutionForUpdate(tx, fence)
     const jobs = await tx.execute(sql`
-      SELECT phase FROM sim.scheduled_work
-      WHERE work_id = ${reservation.workId} AND claim_token = ${reservation.claimToken}
+      SELECT 1 FROM reflection_job
+      WHERE job_id = ${reservation.jobId}::uuid AND claim_token = ${reservation.claimToken}::uuid
         AND claim_control_epoch = ${fence.controlEpoch}
         AND claim_capture_session_id = ${fence.captureSessionId}::uuid
         AND claim_capture_sequence = ${fence.captureSequence}::bigint
-        AND state = 'pending' AND kind = 'memory_period'
-      FOR UPDATE`) as { phase: string }[]
-    if (jobs[0]?.phase !== 'generate') return false
+        AND lane = 'memory' AND phase = 'generate'
+      FOR UPDATE`) as unknown[]
+    if (jobs.length === 0) return false
     const configs = await tx.execute(sql`
-      UPDATE sim.config SET
+      UPDATE sim SET
         memory_flush_period = ${period},
         memory_window_start_ticks = ${reservation.windowEndTicks},
-        memory_cursor_id = ${reservation.inputEndDecisionId}
+        memory_cursor_id = nullif(${reservation.inputEndDecisionId}::bigint, 0)
       WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
         AND status = 'enabled' AND control_epoch = ${fence.controlEpoch}
         AND coalesce(memory_flush_period, 0) = ${period - 1}
         AND memory_window_start_ticks IS NOT DISTINCT FROM ${reservation.windowStartTicks}
-        AND memory_cursor_id = ${reservation.inputStartDecisionId}
+        AND coalesce(memory_cursor_id, 0) = ${reservation.inputStartDecisionId}
       RETURNING 1`) as unknown[]
     if (configs.length === 0) return false
     await tx.execute(sql`
-      INSERT INTO sim.memory (player_id, sim_id, kind, stage, body, period, abs_ticks)
-      VALUES (${scope[0]}, ${scope[1]}, 'period', ${memory.stage}, ${memory.body},
-              ${period}, ${reservation.windowEndTicks})
+      INSERT INTO memory
+        (player_id, sim_id, written_by_job_id, kind, stage, body, period, abs_ticks)
+      VALUES (${scope[0]}, ${scope[1]}, ${reservation.jobId}::uuid, 'period',
+              ${memory.stage}, ${memory.body}, ${period}, ${reservation.windowEndTicks})
       ON CONFLICT DO NOTHING`)
-    await tx.execute(sql`
-      UPDATE sim.scheduled_work SET state = 'completed', claim_token = NULL,
-        claim_owner = NULL, claim_control_epoch = NULL, claim_capture_session_id = NULL,
-        claim_capture_sequence = NULL, claim_expires_at = NULL, updated_at = now()
-      WHERE work_id = ${reservation.workId} AND claim_token = ${reservation.claimToken}
-        AND claim_control_epoch = ${fence.controlEpoch}`)
+    await tx.execute(completeJob(reservation))
     return true
   })
 }
@@ -1415,80 +1587,84 @@ export async function commitMemoryWork(
 /**
  * Amend the soul and complete its exact reservation on the caller's transaction.
  *
- * This primitive is shared with the pending-turn transaction so a reflected aspiration cannot
+ * This primitive is shared with the parked-turn transaction so a reflected aspiration cannot
  * become committed schedule state before its game dispatch is durable.
+ *
+ * The soul is a `memory` row like any other, so it is versioned, it is restored by the same rewind
+ * invalidation that retires a discarded future, and the Sim config physically cannot hold one.
  */
 export async function commitSoulWorkInTransaction(
   db: SqlExecutor,
   reservation: ScheduleReservation,
-  soul: string,
+  soul: { stage: string; body: string },
 ): Promise<boolean> {
-  if (reservation.lane !== 'soul' || reservation.kind !== 'soul_reflection'
-      || reservation.phase !== 'generate' || reservation.period === null || soul === '') return false
+  if (reservation.lane !== 'soul' || reservation.phase !== 'generate'
+      || reservation.period === null || soul.body === '') return false
   const fence = reservation.fence
   const scope = fence.scope
   const period = reservation.period
   await lockExecutionForUpdate(db, fence)
   const jobs = await db.execute(sql`
-    SELECT soul.state, soul.claim_token, soul.claim_owner, soul.claim_control_epoch,
-      soul.claim_expires_at,
-      soul.reflected_soul, config.soul AS config_soul,
-      config.soul_reflection_period AS config_period,
-      config.soul_reflection_at_ticks AS config_at_ticks
-    FROM sim.scheduled_work AS soul
-    JOIN sim.config AS config
-      ON config.player_id = soul.player_id AND config.sim_id = soul.sim_id
-    LEFT JOIN sim.scheduled_work AS stage ON stage.work_id = soul.depends_on_work_id
-    WHERE soul.work_id = ${reservation.workId}
-      AND soul.player_id = ${scope[0]} AND soul.sim_id = ${scope[1]}
-      AND soul.lane = 'soul' AND soul.kind = 'soul_reflection' AND soul.phase = 'generate'
-      AND config.status = 'enabled' AND config.control_epoch = ${fence.controlEpoch}
-      AND (soul.state = 'completed'
-        OR (soul.claim_owner = ${fence.requestId}
-          AND soul.claim_control_epoch = ${fence.controlEpoch}
-          AND soul.claim_capture_session_id = ${fence.captureSessionId}::uuid
-          AND soul.claim_capture_sequence = ${fence.captureSequence}::bigint))
-      AND soul.window_start_ticks = ${reservation.windowStartTicks}
-      AND soul.window_end_ticks = ${reservation.windowEndTicks}
-      AND soul.input_start_ticks = ${reservation.inputStartTicks}
-      AND soul.input_start_decision_id = ${reservation.inputStartDecisionId}
-      AND soul.input_end_decision_id = ${reservation.inputEndDecisionId}
-      AND soul.period = ${period}
-      AND soul.from_stage IS NOT DISTINCT FROM ${reservation.fromStage}
-      AND soul.to_stage IS NOT DISTINCT FROM ${reservation.toStage}
-      AND soul.stage_started_ticks IS NOT DISTINCT FROM ${reservation.stageStartedTicks}
-      AND soul.transition_ticks IS NOT DISTINCT FROM ${reservation.transitionTicks}
-      AND soul.final_period_start_ticks IS NOT DISTINCT FROM ${reservation.finalPeriodStartTicks}
-      AND soul.final_period_end_ticks IS NOT DISTINCT FROM ${reservation.finalPeriodEndTicks}
-      AND soul.final_period_start_decision_id IS NOT DISTINCT FROM ${reservation.finalPeriodStartDecisionId}
-      AND soul.final_period_end_decision_id IS NOT DISTINCT FROM ${reservation.finalPeriodEndDecisionId}
-      AND soul.depends_on_work_id IS NOT DISTINCT FROM ${reservation.dependsOnWorkId}::uuid
-      AND soul.attempt_count = ${reservation.attemptCount}
-      AND (soul.depends_on_work_id IS NULL OR (stage.player_id = soul.player_id
-        AND stage.sim_id = soul.sim_id AND stage.kind = 'stage_transition' AND stage.state = 'completed'))
-    FOR UPDATE OF soul`) as {
-      state: string
+    SELECT job.phase, job.claim_token, job.claim_owner, job.claim_control_epoch,
+      job.claim_expires_at,
+      driven.soul_reflection_period AS committed_period,
+      driven.soul_reflection_at_ticks AS committed_at_ticks,
+      EXISTS (
+        SELECT 1 FROM memory
+        WHERE memory.written_by_job_id = job.job_id AND memory.kind = 'soul'
+          AND memory.body = ${soul.body}
+      ) AS soul_written
+    FROM reflection_job AS job
+    JOIN sim AS driven
+      ON driven.player_id = job.player_id AND driven.sim_id = job.sim_id
+    LEFT JOIN reflection_job AS stage ON stage.job_id = job.depends_on_job_id
+    WHERE job.job_id = ${reservation.jobId}::uuid
+      AND job.player_id = ${scope[0]} AND job.sim_id = ${scope[1]}
+      AND job.lane = 'soul' AND job.phase IN ('generate', 'completed')
+      AND driven.status = 'enabled' AND driven.control_epoch = ${fence.controlEpoch}
+      AND (job.phase = 'completed'
+        OR (job.claim_owner = ${fence.requestId}
+          AND job.claim_control_epoch = ${fence.controlEpoch}
+          AND job.claim_capture_session_id = ${fence.captureSessionId}::uuid
+          AND job.claim_capture_sequence = ${fence.captureSequence}::bigint))
+      AND job.window_start_ticks = ${reservation.windowStartTicks}
+      AND job.window_end_ticks = ${reservation.windowEndTicks}
+      AND job.input_start_ticks = ${reservation.inputStartTicks}
+      AND job.input_start_decision_id = ${reservation.inputStartDecisionId}
+      AND job.input_end_decision_id = ${reservation.inputEndDecisionId}
+      AND job.period = ${period}
+      AND job.from_stage IS NOT DISTINCT FROM ${reservation.fromStage}
+      AND job.to_stage IS NOT DISTINCT FROM ${reservation.toStage}
+      AND job.stage_started_ticks IS NOT DISTINCT FROM ${reservation.stageStartedTicks}
+      AND job.transition_ticks IS NOT DISTINCT FROM ${reservation.transitionTicks}
+      AND job.depends_on_job_id IS NOT DISTINCT FROM ${reservation.dependsOnJobId}::uuid
+      AND job.attempt_count = ${reservation.attemptCount}
+      AND (job.depends_on_job_id IS NULL
+        OR (stage.player_id = job.player_id AND stage.sim_id = job.sim_id
+          AND stage.lane = 'stage' AND stage.phase = 'completed'))
+    FOR UPDATE OF job`) as {
+      phase: string
       claim_token: string | null
       claim_owner: string | null
       claim_control_epoch: number | string | null
-      claim_expires_at: number | null
-      reflected_soul: string | null
-      config_soul: string | null
-      config_period: number | null
-      config_at_ticks: number | string
+      claim_expires_at: Date | null
+      committed_period: number | null
+      committed_at_ticks: number | string
+      soul_written: boolean
     }[]
   const job = jobs[0]
   if (job === undefined) return false
-  if (job.state === 'completed') {
+  if (job.phase === 'completed') {
     return job.claim_token === null && job.claim_owner === null
       && job.claim_control_epoch === null && job.claim_expires_at === null
-      && job.reflected_soul === soul && job.config_soul === soul
-      && job.config_period === period && Number(job.config_at_ticks) === reservation.windowEndTicks
+      && job.soul_written
+      && job.committed_period === period
+      && Number(job.committed_at_ticks) === reservation.windowEndTicks
   }
-  if (job.state !== 'pending' || job.claim_token !== reservation.claimToken) return false
+  if (job.claim_token !== reservation.claimToken) return false
   const configs = await db.execute(sql`
-    UPDATE sim.config SET soul = ${soul}, soul_reflection_period = ${period},
-      soul_reflection_at_ticks = ${reservation.windowEndTicks}, updated_at = now()
+    UPDATE sim SET soul_reflection_period = ${period},
+      soul_reflection_at_ticks = ${reservation.windowEndTicks}
     WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
       AND status = 'enabled' AND control_epoch = ${fence.controlEpoch}
       AND coalesce(soul_reflection_period, 0) = ${period - 1}
@@ -1496,11 +1672,10 @@ export async function commitSoulWorkInTransaction(
     RETURNING 1`) as unknown[]
   if (configs.length === 0) return false
   await db.execute(sql`
-    UPDATE sim.scheduled_work SET state = 'completed', reflected_soul = ${soul}, claim_token = NULL,
-      claim_owner = NULL, claim_control_epoch = NULL, claim_capture_session_id = NULL,
-      claim_capture_sequence = NULL, claim_expires_at = NULL, updated_at = now()
-    WHERE work_id = ${reservation.workId} AND claim_token = ${reservation.claimToken}
-      AND claim_control_epoch = ${fence.controlEpoch}`)
+    INSERT INTO memory (player_id, sim_id, written_by_job_id, kind, stage, body, abs_ticks)
+    VALUES (${scope[0]}, ${scope[1]}, ${reservation.jobId}::uuid, 'soul',
+            ${soul.stage}, ${soul.body}, ${reservation.windowEndTicks})`)
+  await db.execute(completeJob(reservation))
   return true
 }
 
@@ -1508,107 +1683,50 @@ export async function commitSoulWorkInTransaction(
 export async function commitSoulWork(
   db: Db,
   reservation: ScheduleReservation,
-  soul: string,
+  soul: { stage: string; body: string },
 ): Promise<boolean> {
   return db.transaction((tx) => commitSoulWorkInTransaction(tx, reservation, soul))
 }
 
-/** Commit the final period of a stage, leaving the same durable job retryable at stage_summary. */
-export async function commitStageFinalPeriod(
-  db: Db,
-  reservation: ScheduleReservation,
-  memory: { stage: string; body: string },
-): Promise<ScheduleReservation | null> {
-  const start = reservation.finalPeriodStartTicks
-  const end = reservation.finalPeriodEndTicks
-  const startDecisionId = reservation.finalPeriodStartDecisionId
-  const endDecisionId = reservation.finalPeriodEndDecisionId
-  if (reservation.kind !== 'stage_transition' || reservation.phase !== 'final_period'
-      || reservation.period === null || start === null || end === null
-      || startDecisionId === null || endDecisionId === null || memory.body === '') {
-    return null
-  }
-  const fence = reservation.fence
-  const scope = fence.scope
-  const period = reservation.period
-  return db.transaction(async (tx) => {
-    await lockExecutionForUpdate(tx, fence)
-    const jobs = await tx.execute(sql`
-      SELECT ${scheduleColumns} FROM sim.scheduled_work
-      WHERE work_id = ${reservation.workId} AND claim_token = ${reservation.claimToken}
-        AND claim_control_epoch = ${fence.controlEpoch}
-        AND state = 'pending' AND phase = 'final_period'
-      FOR UPDATE`) as unknown as ScheduleWorkRow[]
-    if (jobs[0] === undefined) return null
-    const configs = await tx.execute(sql`
-      UPDATE sim.config SET memory_flush_period = ${period},
-        memory_window_start_ticks = ${end}, memory_cursor_id = ${endDecisionId}
-      WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
-        AND status = 'enabled' AND control_epoch = ${fence.controlEpoch}
-        AND coalesce(memory_flush_period, 0) = ${period - 1}
-        AND memory_window_start_ticks IS NOT DISTINCT FROM ${start}
-        AND memory_cursor_id = ${startDecisionId}
-      RETURNING 1`) as unknown[]
-    if (configs.length === 0) return null
-    await tx.execute(sql`
-      INSERT INTO sim.memory (player_id, sim_id, kind, stage, body, period, abs_ticks)
-      VALUES (${scope[0]}, ${scope[1]}, 'period', ${memory.stage}, ${memory.body},
-              ${period}, ${end})
-      ON CONFLICT DO NOTHING`)
-    const advanced = await tx.execute(sql`
-      UPDATE sim.scheduled_work SET phase = 'stage_summary', updated_at = now()
-      WHERE work_id = ${reservation.workId} AND claim_token = ${reservation.claimToken}
-        AND claim_control_epoch = ${fence.controlEpoch}
-      RETURNING ${scheduleColumns}`) as unknown as ScheduleWorkRow[]
-    return advanced[0] === undefined ? null : scheduleReservation(advanced[0])
-  })
-}
-
-/** Move a stage job past a separately reserved memory window after that dependency commits. */
+/**
+ * Move a stage job past the memory window it spawned, once that dependency commits.
+ *
+ * Returns `null` when the dependency closed a window that still ends before the transition: the
+ * remainder is another memory job, and the next reservation pass spawns it.
+ */
 export async function advanceStageAfterMemory(
   db: Db,
   reservation: ScheduleReservation,
 ): Promise<ScheduleReservation | null> {
-  if (reservation.kind !== 'stage_transition' || reservation.phase !== 'await_memory'
-      || reservation.dependsOnWorkId === null || reservation.transitionTicks === null) return null
+  if (reservation.lane !== 'stage' || reservation.phase !== 'await_memory'
+      || reservation.dependsOnJobId === null) return null
   const fence = reservation.fence
   const scope = fence.scope
-  const transitionTicks = reservation.transitionTicks
   return db.transaction(async (tx) => {
     await lockExecutionForUpdate(tx, fence)
     const jobs = await tx.execute(sql`
-      SELECT 1 FROM sim.scheduled_work s
-      JOIN sim.scheduled_work d ON d.work_id = s.depends_on_work_id
-      WHERE s.work_id = ${reservation.workId} AND s.claim_token = ${reservation.claimToken}
-        AND s.claim_control_epoch = ${fence.controlEpoch}
-        AND s.state = 'pending' AND s.phase = 'await_memory' AND d.state = 'completed'
-      FOR UPDATE OF s`) as unknown[]
+      SELECT 1 FROM reflection_job AS job
+      JOIN reflection_job AS dependency ON dependency.job_id = job.depends_on_job_id
+      WHERE job.job_id = ${reservation.jobId}::uuid
+        AND job.claim_token = ${reservation.claimToken}::uuid
+        AND job.claim_control_epoch = ${fence.controlEpoch}
+        AND job.phase = 'await_memory' AND dependency.phase = 'completed'
+      FOR UPDATE OF job`) as unknown[]
     if (jobs.length === 0) return null
     const configs = await tx.execute(sql`
-      SELECT memory_flush_period, memory_window_start_ticks, memory_cursor_id FROM sim.config
+      SELECT coalesce(memory_cursor_id, 0)::bigint AS memory_cursor_id FROM sim
       WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
         AND status = 'enabled' AND control_epoch = ${fence.controlEpoch}`) as {
-      memory_flush_period: number
-      memory_window_start_ticks: number | string
       memory_cursor_id: number | string
     }[]
     const config = configs[0]
     if (config === undefined) return null
-    const start = Number(config.memory_window_start_ticks)
-    const startDecisionId = Number(config.memory_cursor_id)
-    const needsFinal = startDecisionId < reservation.inputEndDecisionId
+    if (Number(config.memory_cursor_id) < reservation.inputEndDecisionId) return null
     const advanced = await tx.execute(sql`
-      UPDATE sim.scheduled_work SET
-        phase = ${needsFinal ? 'final_period' : 'stage_summary'},
-        period = ${needsFinal ? Number(config.memory_flush_period) + 1 : null},
-        final_period_start_ticks = ${needsFinal ? start : null},
-        final_period_end_ticks = ${needsFinal ? transitionTicks : null},
-        final_period_start_decision_id = ${needsFinal ? startDecisionId : null},
-        final_period_end_decision_id = ${needsFinal ? reservation.inputEndDecisionId : null},
-        updated_at = now()
-      WHERE work_id = ${reservation.workId} AND claim_token = ${reservation.claimToken}
+      UPDATE reflection_job SET phase = 'stage_summary'
+      WHERE job_id = ${reservation.jobId}::uuid AND claim_token = ${reservation.claimToken}::uuid
         AND claim_control_epoch = ${fence.controlEpoch}
-      RETURNING ${scheduleColumns}`) as unknown as ScheduleWorkRow[]
+      RETURNING ${scheduleColumns}`) as unknown as ScheduleJobRow[]
     return advanced[0] === undefined ? null : scheduleReservation(advanced[0])
   })
 }
@@ -1619,7 +1737,7 @@ export async function commitStageWork(
   reservation: ScheduleReservation,
   summary: { stage: string; body: string } | null,
 ): Promise<boolean> {
-  if (reservation.kind !== 'stage_transition' || reservation.phase !== 'stage_summary'
+  if (reservation.lane !== 'stage' || reservation.phase !== 'stage_summary'
       || reservation.fromStage === null || reservation.toStage === null
       || reservation.transitionTicks === null) return false
   const fence = reservation.fence
@@ -1627,17 +1745,18 @@ export async function commitStageWork(
   return db.transaction(async (tx) => {
     await lockExecutionForUpdate(tx, fence)
     const jobs = await tx.execute(sql`
-      SELECT 1 FROM sim.scheduled_work
-      WHERE work_id = ${reservation.workId} AND claim_token = ${reservation.claimToken}
+      SELECT 1 FROM reflection_job
+      WHERE job_id = ${reservation.jobId}::uuid AND claim_token = ${reservation.claimToken}::uuid
         AND claim_control_epoch = ${fence.controlEpoch}
-        AND state = 'pending' AND phase = 'stage_summary'
+        AND phase = 'stage_summary'
       FOR UPDATE`) as unknown[]
     if (jobs.length === 0) return false
     const configs = await tx.execute(sql`
-      UPDATE sim.config SET memory_stage = ${reservation.toStage},
+      UPDATE sim SET memory_stage = ${reservation.toStage},
         stage_start_ticks = ${reservation.transitionTicks},
         memory_window_start_ticks = ${reservation.transitionTicks},
-        memory_cursor_id = greatest(memory_cursor_id, ${reservation.inputEndDecisionId})
+        memory_cursor_id = nullif(
+          greatest(coalesce(memory_cursor_id, 0), ${reservation.inputEndDecisionId}::bigint), 0)
       WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
         AND status = 'enabled' AND control_epoch = ${fence.controlEpoch}
         AND memory_stage = ${reservation.fromStage}
@@ -1646,16 +1765,11 @@ export async function commitStageWork(
     if (configs.length === 0) return false
     if (summary !== null && summary.body !== '') {
       await tx.execute(sql`
-        INSERT INTO sim.memory (player_id, sim_id, kind, stage, body, abs_ticks)
-        VALUES (${scope[0]}, ${scope[1]}, 'stage', ${summary.stage}, ${summary.body},
-                ${reservation.transitionTicks})`)
+        INSERT INTO memory (player_id, sim_id, written_by_job_id, kind, stage, body, abs_ticks)
+        VALUES (${scope[0]}, ${scope[1]}, ${reservation.jobId}::uuid, 'stage',
+                ${summary.stage}, ${summary.body}, ${reservation.transitionTicks})`)
     }
-    await tx.execute(sql`
-      UPDATE sim.scheduled_work SET state = 'completed', claim_token = NULL,
-        claim_owner = NULL, claim_control_epoch = NULL, claim_capture_session_id = NULL,
-        claim_capture_sequence = NULL, claim_expires_at = NULL, updated_at = now()
-      WHERE work_id = ${reservation.workId} AND claim_token = ${reservation.claimToken}
-        AND claim_control_epoch = ${fence.controlEpoch}`)
+    await tx.execute(completeJob(reservation))
     return true
   })
 }

@@ -401,16 +401,37 @@ def test_per_type_interval_is_dynamic_and_per_sim():
     assert eh.emit(novel, sim_info=b, now=120.0) is True
 
 
-def test_urgent_and_queue_idle_bypass_all_routine_pacing():
+def test_urgent_skips_routine_pacing_but_still_pays_its_own_floor():
     a, b = _Info("1001"), _Info("1002")
     _project_enabled("1001", "1002")
 
+    # Urgency ignores the 30s per-type debounce and the 8s per-Sim floor...
     assert eh.emit("fire_started", sim_info=a, now=100.0, urgent=True) is True
-    assert eh.emit("fire_started", sim_info=a, now=101.0, urgent=True) is True
-    assert eh.emit("fire_started", sim_info=a, now=101.1, urgent=True) is True
-    assert eh.emit("fire_started", sim_info=b, now=101.0, urgent=True) is True
-    assert eh.emit("queue_idle", sim_info=a, now=101.2) is True
-    assert eh.emit("queue_idle", sim_info=a, now=101.3) is True
+    assert eh.emit("was_talked_to", sim_info=a, now=104.0, urgent=True) is True
+    # ...but not its own floor, or a group conversation revokes every turn before it can act.
+    assert eh.emit("was_talked_to", sim_info=a, now=105.0, urgent=True) is False
+    assert eh.emit("was_talked_to", sim_info=a, now=106.9, urgent=True) is False
+    assert eh.emit("was_talked_to", sim_info=a, now=107.0, urgent=True) is True
+    # The floor is per Sim: one Sim being talked at never silences another.
+    assert eh.emit("was_talked_to", sim_info=b, now=107.0, urgent=True) is True
+
+
+def test_a_routine_emission_still_paces_the_urgent_that_follows_it():
+    a = _Info("1001")
+    _project_enabled("1001")
+
+    assert eh.emit("mood_change", sim_info=a, now=100.0) is True
+    assert eh.emit("was_talked_to", sim_info=a, now=102.0, urgent=True) is False
+    assert eh.emit("was_talked_to", sim_info=a, now=103.0, urgent=True) is True
+
+
+def test_queue_idle_bypasses_all_pacing():
+    a = _Info("1001")
+    _project_enabled("1001")
+
+    assert eh.emit("fire_started", sim_info=a, now=100.0, urgent=True) is True
+    assert eh.emit("queue_idle", sim_info=a, now=100.2) is True
+    assert eh.emit("queue_idle", sim_info=a, now=100.3) is True
 
 
 def test_suppression_blocks_even_urgent_emission():

@@ -10,8 +10,7 @@ import { eq, sql } from 'drizzle-orm'
 
 import { getSessionUser } from '../../../lib/better-auth'
 import { listSims } from '../../../lib/control'
-import { db } from '../../../../../packages/db/index'
-import { simConfig } from '../../../../../packages/db/index'
+import { db, sim as simTable } from '../../../../../packages/db/index'
 
 import { SimList, type SimRow } from './sim-list'
 
@@ -51,9 +50,6 @@ export default async function SimsPage() {
     minResponseIntervalS: s.minResponseIntervalS,
     memoryFlushIntervalDays: s.memoryFlushIntervalDays,
     soulReflectionIntervalDays: s.soulReflectionIntervalDays,
-    // Read-only in the UI: the Sim wrote it. The Sim's life goal is the game's aspiration, shown
-    // in the character sheet on the game side, not stored here.
-    soul: s.soul,
     lastSeenIso: seen.get(key(s.playerId, s.simId)) ?? null,
     modHealth: health.get(key(s.playerId, s.simId)) ?? null,
   }))
@@ -79,12 +75,12 @@ const key = (playerId: string, simId: string) => `${playerId}\u001F${simId}`
 async function lastSeenByScope(userId: string): Promise<Map<string, string>> {
   const rows = await db
     .select({
-      playerId: simConfig.playerId,
-      simId: simConfig.simId,
-      lastSeen: simConfig.lastSeen,
+      playerId: simTable.playerId,
+      simId: simTable.simId,
+      lastSeen: simTable.lastSeen,
     })
-    .from(simConfig)
-    .where(eq(simConfig.userId, userId))
+    .from(simTable)
+    .where(eq(simTable.userId, userId))
 
   return new Map(rows.map((r) => [key(r.playerId, r.simId), r.lastSeen.toISOString()]))
 }
@@ -97,10 +93,10 @@ interface ModHealthView {
 
 async function modHealthByScope(userId: string): Promise<Map<string, ModHealthView>> {
   const rows = await db.execute(sql`
-        SELECT h.player_id, h.sim_id, h.healthy, h.snapshot, h.updated_at
-        FROM sim.mod_health h
-        JOIN sim.config c USING (player_id, sim_id)
-        WHERE c.user_id = ${userId}`) as unknown as {
+    SELECT h.player_id, h.sim_id, h.healthy, h.snapshot, h.updated_at
+    FROM mod_health AS h
+    JOIN sim AS s USING (player_id, sim_id)
+    WHERE s.user_id = ${userId}`) as unknown as {
           player_id: string
           sim_id: string
           healthy: boolean

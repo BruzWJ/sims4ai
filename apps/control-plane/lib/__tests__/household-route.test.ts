@@ -70,6 +70,10 @@ describe('POST /v1/household identity boundary', () => {
     { ...validBody, household_id: 'house-1' },
     { ...validBody, household_id: '0' },
     { ...validBody, household_id: 42 },
+    // Household is NOT NULL end to end: a null or absent household is a malformed request, never a
+    // Sim without one — the mod refuses to publish a roster whose household it could not read.
+    { ...validBody, household_id: null },
+    { ...validBody, household_name: null },
     { ...validBody, capture_session_id: 'session-1' },
     { ...validBody, capture_session_id: 501 },
     { ...validBody, ignored: true },

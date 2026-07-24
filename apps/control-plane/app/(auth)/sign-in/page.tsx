@@ -4,7 +4,7 @@
  * One page for both, because the two forms differ by a single field and a deployment usually has
  * exactly one human. A separate `/sign-up` would double the surface to keep in step for no gain.
  *
- * Sims are scoped to `auth.user.id`, so this is the entry point to everything: without an account
+ * Sims are scoped to `auth_user.id`, so this is the entry point to everything: without an account
  * there is no tenant, and without a tenant a registered Sim belongs to nobody.
  */
 'use client'

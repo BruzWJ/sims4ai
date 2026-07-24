@@ -1,16 +1,20 @@
 /**
  * RECENT LIFE — the Sim's own account of its current unflushed memory period.
  *
- * Read straight from `sim.decision_log`, the DURABLE per-turn record (not `research.decision`, which
- * is batched and may drop a row under load — a hole here would read as amnesia the platform can't
- * tell from real memory decay). One row per responded turn; the render is a narrated chain:
+ * Read straight from `decision`, the one per-turn record, filtered to the outcomes the Sim
+ * actually LIVED — a refusal we issued is our bookkeeping, and rendering it as a beat of the
+ * Sim's life would put the server's own voice in the Sim's memory. One row per lived turn; the
+ * render is a narrated chain:
  *
  *   - a DELIBERATED decision carries the model's own sentence  → "want to make eggs because I'm starving"
  *   - an AUTOPILOT act (drive / survival fallback) has no reason → the bare label, "grabbed a plate"
  *   - a THOUGHT the Sim let pass                                → "too wiped for the gym, letting it pass"
  *
  * Only a settled adverse outcome (`failed`/`gone`/…) earns a `[bracket]`; a success is the silent
- * default. The chain reads as what the Sim did and why, not a log of triggers and menu labels.
+ * default — which holds because a pick that ran nothing (`opened`, a drill-down into its own
+ * choices) is stripped of its action id and label at settlement (`agent.ts`), so it reaches this
+ * read as the intent it was and can never render as a completed act. The chain reads as what the
+ * Sim did and why, not a log of triggers and menu labels.
  *
  * The save-reload problem is a bound on `abs_ticks`, the monotonic tick count: a reload rewinds the
  * clock, so a line from a future the reload undid must not be shown. It CANNOT be `sim_day`, which is
@@ -19,8 +23,7 @@
  */
 import { sql } from 'drizzle-orm'
 
-import type { Db } from '../../../packages/db/index'
-import { scopeKey } from '../../../packages/db/index'
+import { LIVED_OUTCOMES, type Db } from '../../../packages/db/index'
 
 export interface LifeEntry {
   /** The agent's own first-person line; `null` for an autopilot act. */
@@ -40,9 +43,10 @@ export interface LifeEntry {
  *
  * Nothing extra is stored for this: it is the durable operational record, rebuilt into the prompt on
  * every turn. Kept: any turn the SIM lived through — it acted (deliberately or on autopilot), or it
- * thought and chose to sit with it. Dropped: operational-only rows with neither authored prose nor
- * an action label, including recorded world gates and `fallback_no_actions`; pre-admission throttle
- * and busy-heartbeat requests never write a row in the first place.
+ * thought and chose to sit with it. Dropped: the server's own refusals, and rows with neither
+ * authored prose nor an action label — recorded world gates, `no_actions`, and the reflections
+ * whose text belongs in `memory` rather than in the Sim's account of its week. Pre-admission
+ * throttle and busy-heartbeat requests never write a row in the first place.
  */
 export async function loadRecentLife(
   db: Db,
@@ -58,12 +62,12 @@ export async function loadRecentLife(
   const since = opts.sinceAbsTicks ?? null
   const afterId = opts.afterDecisionId ?? null
   const throughId = opts.throughDecisionId ?? null
-  const key = scopeKey([scope.playerId, scope.simId])
 
   const rows = await db.execute(sql`
     SELECT description, action_label, status, caused_by, sim_day, sim_hour
-    FROM sim.decision_log
-    WHERE scope = ${key}
+    FROM decision
+    WHERE player_id = ${scope.playerId} AND sim_id = ${scope.simId}
+      AND outcome IN (${sql.join(LIVED_OUTCOMES.map((o) => sql`${o}`), sql`, `)})
       -- an act or a thought; a row is always one of the two, this just future-proofs the read
       AND (description IS NOT NULL OR action_label IS NOT NULL)
       AND (${upTo}::bigint IS NULL OR abs_ticks IS NULL OR abs_ticks <= ${upTo}::bigint)

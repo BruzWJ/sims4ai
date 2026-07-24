@@ -65,6 +65,22 @@ Reaction dispatch UUID:
 Later reaction dispatch UUID:  
 Screenshots/log/SQL evidence:
 
+## Queued interaction resolves
+
+- [ ] One life action and one `set_aspiration` were dispatched (both take the queued capability path).
+- [ ] Each `/tools/result` status is the operation's own outcome (`acted`, or `gone`/`failed` for a
+      genuine game reason) — **not** `unobserved capability interaction could not be removed`,
+      `unbound capability interaction could not be removed`, or `capability interaction has no
+      completion boundary`.
+- [ ] The actual in-game mutation agrees with the reported status (no mutation reported as failed, no
+      failure reported as acted).
+- [ ] One native affordance's finish callback produced a `queue_idle` naming its dispatch.
+
+Life action dispatch UUID / status:  
+`set_aspiration` dispatch UUID / status:  
+Native affordance dispatch UUID:  
+Screenshots/log/SQL evidence:
+
 ## Dynamic affordances
 
 | Source | Label | Target identity | Action ID/hash | Dispatch/result evidence |

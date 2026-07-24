@@ -67,22 +67,27 @@ def get_active_sim_info():
 
 
 def household_identity():
-    """Return optional household grouping metadata; it is not Sim identity."""
+    """Return (household_id, household_name) for grouping, or None when the read FAILED.
+
+    Grouping only — identity stays (player_id, sim_id). Every Sim in The Sims 4 belongs to a named
+    household, so a missing household is a degraded read to retry, never a fact to publish: None is
+    that failure signal, distinct from a real identity, so the roster sync can refuse rather than
+    blank a known household. Non-raising on the sim thread, stdlib only, Python 3.7.
+    """
     try:
         household = services.active_household()
         if household is None:
-            return (None, None)
+            raise ValueError("no active household")
         hid = household.id
         name = household.name
-        if hid is not None and (type(hid) is not int or hid <= 0):
+        if type(hid) is not int or hid <= 0:
             raise ValueError("household.id must be a positive native integer")
-        return (
-            None if hid is None else str(hid),
-            None if not name else str(name),
-        )
+        if not name:
+            raise ValueError("household has no name")
+        return (str(hid), str(name))
     except Exception as e:
         _log.warning("[Sims4AI] household identity read failed: %s", e)
-        return (None, None)
+        return None
 
 
 def household_sim_infos():

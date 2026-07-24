@@ -94,10 +94,9 @@ export async function POST(req: Request): Promise<Response> {
       captureSequence: body.capture_sequence,
       rawText,
     },
-    (claim, recorder) =>
+    (claim) =>
       decideEvent(event, {
         ports: (ports ??= defaultPorts(db)),
-        recorder,
         tenant,
         deadline,
         ingress: claim,

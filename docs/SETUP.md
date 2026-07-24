@@ -69,7 +69,6 @@ deployment without accounts has nothing to own anything; the server refuses to s
 ```bash
 bun run db:up        # PostgreSQL 18 in Docker; blocks until healthy
 bun run db:migrate   # apply migrations
-bun run db:provision:arena # create/harden the read-only research role
 bun run dev          # http://localhost:8765
 ```
 
@@ -121,7 +120,6 @@ bun install
 cp .env.example .env        # then edit per "Modes" above
 bun run db:up
 bun run db:migrate
-bun run db:provision:arena
 bun run dev
 ```
 
@@ -226,7 +224,6 @@ bun install
 copy .env.example .env      # then edit per "Modes" above
 bun run db:up
 bun run db:migrate
-bun run db:provision:arena
 bun run dev
 ```
 
@@ -344,13 +341,12 @@ Everything runs **from the repo root**.
 | Command | |
 |---|---|
 | `bun install` | dependencies |
-| `bun run setup` | `install` + `db:up` + `db:migrate` + Arena-role provisioning |
+| `bun run setup` | `install` + `db:up` + `db:migrate` |
 | `bun run db:up` / `db:stop` | start / stop PostgreSQL. `db:stop` is a pause: the container and your data both survive, and `db:up` brings it back |
 | `bun run db:migrate` | apply migrations |
-| `bun run db:provision:arena` | create/harden the read-only `research.*` role (requires PostgreSQL role-management privilege) |
 | `bun run db:generate` | generate a migration from schema changes — **never hand-write one** |
 | `bun run db:reset` | destroy the volume and rebuild from scratch |
-| `bun run db:test:reset` | validate, recreate, migrate, and provision only the explicit `SIMS4AI_TEST_DATABASE_URL` target |
+| `bun run db:test:reset` | validate, recreate, and migrate only the explicit `SIMS4AI_TEST_DATABASE_URL` target |
 | `bun run db:studio` | Drizzle Studio |
 | `bun run dev` | dev server on 8765 |
 | `bun run build` / `bun run start` | production build / serve |

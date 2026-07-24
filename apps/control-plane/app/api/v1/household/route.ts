@@ -15,8 +15,6 @@ export const runtime = 'nodejs'
 
 const MAX_SIMS = 64
 
-const householdIdSchema = wireSimIdSchema.nullable()
-
 const rosterEntrySchema = z.strictObject({
   sim_id: wireSimIdSchema,
   sim_name: z.string().min(1).nullable(),
@@ -25,8 +23,10 @@ const rosterEntrySchema = z.strictObject({
 const householdBodySchema = z.strictObject({
   capture_session_id: wireUuidSchema,
   player_id: wirePlayerIdSchema,
-  household_id: householdIdSchema,
-  household_name: z.string().min(1).max(120).nullable(),
+  // Household is NOT NULL end to end: the mod refuses to publish a roster whose household it could
+  // not read, so a missing or null household here is a malformed request, not a Sim without one.
+  household_id: wireSimIdSchema,
+  household_name: z.string().min(1).max(120),
   sims: z.array(rosterEntrySchema).min(1).max(MAX_SIMS).superRefine((sims, ctx) => {
     const seen = new Set<string>()
     for (const [index, sim] of sims.entries()) {

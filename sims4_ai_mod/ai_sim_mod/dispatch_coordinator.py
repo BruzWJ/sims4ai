@@ -12,11 +12,13 @@ _DISPATCHES = {}
 def register(
         dispatch_id, sim_info, label, zone_generation, control_epoch):
     """Register exactly one server-owned dispatch before installing its finish callback."""
+    sim_key = sim_context.wire_sim_id(sim_info)
     with _LOCK:
         if dispatch_id in _DISPATCHES:
             return False
         _DISPATCHES[dispatch_id] = {
             "sim_info": sim_info,
+            "sim_key": sim_key,
             "label": label,
             "zone_generation": zone_generation,
             "control_epoch": control_epoch,
@@ -83,13 +85,28 @@ def _current_locked(key):
     return state
 
 
+def _is_sim_head_locked(key, state):
+    """The first live registration is the only completion owner for its Sim."""
+    for other_key in tuple(_DISPATCHES):
+        other = _current_locked(other_key)
+        if other is not None and other["sim_key"] == state["sim_key"]:
+            return other_key == key
+    return False
+
+
 def poll_on_sim_thread(zone_generation):
     """After-drain callback owned by the one generation-fenced game-thread alarm."""
     with _LOCK:
-        keys = [
-            key for key, state in _DISPATCHES.items()
-            if state["zone_generation"] == zone_generation
-        ]
+        keys = []
+        for key in tuple(_DISPATCHES):
+            current = _current_locked(key)
+            if (current is not None
+                    and current["zone_generation"] == zone_generation
+                    and _is_sim_head_locked(key, current)
+                    and current["finished"] and current["acknowledged"]
+                    and not current["interrupted"]
+                    and not current["in_flight"]):
+                keys.append(key)
     for key in keys:
         _poll_one_on_sim_thread(key, zone_generation)
 
@@ -99,7 +116,8 @@ def _poll_one_on_sim_thread(key, zone_generation):
         state = _current_locked(key)
         if (state is None or state["zone_generation"] != zone_generation
                 or not state["finished"] or not state["acknowledged"]
-                or state["interrupted"] or state["in_flight"]):
+                or state["interrupted"] or state["in_flight"]
+                or not _is_sim_head_locked(key, state)):
             return
         sim_info = state["sim_info"]
         label = state["label"]
@@ -109,7 +127,8 @@ def _poll_one_on_sim_thread(key, zone_generation):
         state = _current_locked(key)
         if (state is None or state["zone_generation"] != zone_generation
                 or not state["finished"] or not state["acknowledged"]
-                or state["interrupted"] or state["in_flight"]):
+                or state["interrupted"] or state["in_flight"]
+                or not _is_sim_head_locked(key, state)):
             return
         state["in_flight"] = True
     try:

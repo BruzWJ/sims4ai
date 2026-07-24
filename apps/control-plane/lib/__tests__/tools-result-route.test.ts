@@ -12,7 +12,6 @@ vi.mock('../agent', async (importOriginal) => ({
   resumeTurn: mocks.resumeTurn,
   defaultResumePorts: mocks.defaultResumePorts,
 }))
-vi.mock('../runtime', () => ({ getRecorder: () => ({ enabled: false }) }))
 
 import { POST } from '../../app/api/v1/tools/result/route'
 

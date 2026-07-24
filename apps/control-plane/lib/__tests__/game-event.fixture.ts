@@ -1,6 +1,6 @@
 import type { AvailableActions } from '../actions'
 import type { ActionHealth } from '../action-descriptor'
-import type { GameEvent } from '../decide'
+import type { OperationalGameEvent } from '../decide'
 import type { DynamicAction } from '../dynamic-actions'
 import type { LifeAction } from '../life-actions'
 import type { SimContext } from '../wire'
@@ -116,16 +116,10 @@ export function simContext(over: Record<string, unknown> = {}): SimContext {
   } as unknown as SimContext
 }
 
-export function gameEvent(over: Record<string, unknown> = {}): GameEvent {
-  const value: Record<string, unknown> = {
+export function gameEvent(over: Record<string, unknown> = {}): OperationalGameEvent {
+  return {
     ...structuredClone(GAME_EVENT),
     ...over,
     sim_context: simContext(record(over['sim_context'])),
-  }
-  const scope = record(value['scope'])
-  if (scope['sim_id'] === '0') {
-    delete value['capture_session_id']
-    delete value['capture_sequence']
-  }
-  return value as unknown as GameEvent
+  } as unknown as OperationalGameEvent
 }

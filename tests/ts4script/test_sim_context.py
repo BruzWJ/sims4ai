@@ -210,12 +210,30 @@ def test_household_identity_is_read_for_grouping(monkeypatch):
     assert sc.household_identity() == ("42", "Goth")
 
 
-def test_household_identity_is_empty_without_an_active_household(monkeypatch):
+def test_household_identity_signals_failure_without_an_active_household(monkeypatch):
+    """Every Sim belongs to a household, so an absent one is a FAILED read to retry — None, not a
+    value — and the roster sync refuses to publish rather than blanking a known household."""
     import ai_sim_mod.sim_context as sc
     importlib.reload(sc)
     monkeypatch.setattr(sc, "services", types.SimpleNamespace(active_household=lambda: None))
 
-    assert sc.household_identity() == (None, None)
+    assert sc.household_identity() is None
+
+
+def test_household_identity_signals_failure_on_a_degraded_household(monkeypatch):
+    """A non-positive id or an empty name is a degraded read, not a fact: None, so the sync retries
+    instead of publishing a null the schema now forbids."""
+    import ai_sim_mod.sim_context as sc
+    importlib.reload(sc)
+    for household in (
+        type("HH", (), {"id": 0, "name": "Goth"})(),
+        type("HH", (), {"id": 42, "name": ""})(),
+    ):
+        monkeypatch.setattr(
+            sc, "services",
+            types.SimpleNamespace(active_household=lambda h=household: h),
+        )
+        assert sc.household_identity() is None
 
 
 # ── Restored: the metaclass-name fix, preferences, aspiration options + progress ──

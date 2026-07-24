@@ -4,8 +4,6 @@ import {
   defaultPorts,
   gameEventSchema,
   invalidEventResult,
-  isNoSimEvent,
-  noSimEventResult,
   type DecidePorts,
 } from '../../../../lib/decide'
 import { handleIngressRequest } from '../../../../lib/ingress'
@@ -28,11 +26,9 @@ export async function POST(req: Request): Promise<Response> {
     const result = invalidEventResult(parsed.error)
     return modJson(result.body, result.status, result.provider)
   }
+  // A scopeless event has no second path: it fails the one strict envelope above and is refused
+  // 400 before any gate, because it is a malformed request rather than something a Sim lived.
   const event = parsed.data
-  if (isNoSimEvent(event)) {
-    const result = noSimEventResult(event)
-    return modJson(result.body, result.status, result.provider)
-  }
   const requestId = event.event_id
   const playerId = event.scope.player_id
   const simId = event.scope.sim_id
@@ -50,10 +46,9 @@ export async function POST(req: Request): Promise<Response> {
       captureSequence: event.capture_sequence,
       rawText,
     },
-    (claim, recorder) =>
+    (claim) =>
       decideEvent(event, {
         ports: (ports ??= defaultPorts(db)),
-        recorder,
         tenant,
         deadline,
         ingress: claim,

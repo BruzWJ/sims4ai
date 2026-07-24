@@ -1,5 +1,6 @@
 import {
   ExecutionRevokedError,
+  type DecisionOutcome,
   type ExecutionFence,
   type Scope,
 } from '../../../packages/db/index'
@@ -16,7 +17,6 @@ import {
 import { interpretBodyOutput } from './dispatch'
 import {
   admitGeneration,
-  recordOperationalGeneration,
   type OperationalGenerationPorts,
 } from './generation-admission'
 import {
@@ -25,10 +25,23 @@ import {
   type ProviderConfig,
 } from './llm'
 import { buildGeneration, type ModelFacingEvent, type PromptInput } from './prompts'
-import type { DecisionOutcome } from './recording/models'
-import type { DecisionTrace } from './recording/trace'
 import type { RequestDeadline } from './request-deadline'
 import type { SimContext } from './wire'
+
+/**
+ * Faults that are OURS, not the provider's.
+ *
+ * `decideBodyTurn` records the real outcome whatever goes wrong on our side, so an error noted
+ * here would otherwise vanish entirely — and a memory-recall or prompt-build failure recorded as a
+ * provider error corrupts the per-model reliability comparison this record exists to support.
+ */
+export class Faults {
+  private readonly notes: string[] = []
+  note = (error: string): void => { this.notes.push(error) }
+  joined(error?: string | null | undefined): string | null {
+    return [...this.notes, ...(error == null ? [] : [error])].join('; ') || null
+  }
+}
 
 export interface BodyDecisionPolicy {
   comfortNeed: number
@@ -54,15 +67,18 @@ interface BodyDecisionInput {
   apiKey: string | null
   baseUrl: string | null
   maxTokens: number
-  runConfigDigest: string
+  /** The immutable run this turn's physical calls are evidence for. */
+  runId: string
   budgetUsd: string | null
-  unflushedCosts: Record<string, string>
   deadline: RequestDeadline
   leaseTtlSeconds: number
   policy: BodyDecisionPolicy
   preempt: boolean
   unavailableDetail: string
-  trace: DecisionTrace
+  /** Collects every admitted attempt id so the settling decision can claim them. */
+  onAttempt: (attemptId: string) => void
+  /** Faults that are OURS, not the provider's; they ride out on the decision this turn records. */
+  noteError: (error: string) => void
   ports: BodyDecisionPorts
 }
 
@@ -78,13 +94,13 @@ export type BodyDecisionResult =
       kind: 'dispatch'
       call: ActDispatch
       label: string
-      source: 'act' | 'drive' | 'budget'
+      /** `drive` covers every autopilot dispatch; WHY it fell back rides on `error`. */
+      outcome: 'act' | 'drive'
     })
   | (BodyResultBase & {
       kind: 'terminal'
       wireDecision: 'noop' | 'loop_capped' | 'error'
       outcome: DecisionOutcome
-      source: string
       actionId?: string | undefined
       actionLabel?: string | undefined
     })
@@ -109,7 +125,7 @@ export async function decideBodyTurn(input: BodyDecisionInput): Promise<BodyDeci
     try {
       recentIds = await input.ports.recentActionIds(input.fence.scope)
     } catch {
-      input.trace.noteError('action history unavailable')
+      input.noteError('action history unavailable')
     }
   }
   const prepared = prepareAvailableActions(input.actions, input.context.needs, {
@@ -118,19 +134,12 @@ export async function decideBodyTurn(input: BodyDecisionInput): Promise<BodyDeci
     recentIds,
   }, input.policy.blockedTools)
   if (prepared.unavailableReasons.length > 0) {
-    input.trace.noteError(
-      `action choices unavailable: ${prepared.unavailableReasons.join('; ')}`,
-    )
+    input.noteError(`action choices unavailable: ${prepared.unavailableReasons.join('; ')}`)
   }
   const actions = prepared.actions
-  input.trace.menu({
-    offered: prepared.offered,
-    blocked: prepared.blocked,
-    ranked: actions.length,
-  })
 
   if (input.apiKey === null || input.model === null || input.model === '') {
-    input.trace.noteError(input.unavailableDetail)
+    input.noteError(input.unavailableDetail)
     return survival(input, prepared.fallback, 'model_unavailable', false)
   }
 
@@ -148,7 +157,6 @@ export async function decideBodyTurn(input: BodyDecisionInput): Promise<BodyDeci
     budgetUsd: input.budgetUsd,
     deadline: input.deadline,
     leaseTtlSeconds: input.leaseTtlSeconds,
-    unflushedCosts: input.unflushedCosts,
     lifetimeSpend: input.ports.lifetimeSpend,
     renewLease: input.ports.renewLease,
   })
@@ -156,7 +164,7 @@ export async function decideBodyTurn(input: BodyDecisionInput): Promise<BodyDeci
     return survival(input, prepared.fallback, 'budget', false, admission.error)
   }
   if (admission.kind === 'deadline') {
-    input.trace.noteError('request deadline exhausted before generation')
+    input.noteError('request deadline exhausted before generation')
     return survival(input, prepared.fallback, 'model_unavailable', false)
   }
   if (admission.kind === 'no_lease') {
@@ -181,11 +189,12 @@ export async function decideBodyTurn(input: BodyDecisionInput): Promise<BodyDeci
       fence: input.fence,
       maxLlmCallsPerHour: input.policy.maxLlmCallsPerHour,
       provider,
+      runId: input.runId,
+      onAttempt: input.onAttempt,
       system: generation.system,
       messages: generation.messages,
       maxTokens: input.maxTokens,
       timeoutMs: admission.timeoutMs,
-      runConfigDigest: input.runConfigDigest,
       ...(actions.length === 0
         ? {}
         : { tools: [buildActTool(actions)] }),
@@ -193,29 +202,19 @@ export async function decideBodyTurn(input: BodyDecisionInput): Promise<BodyDeci
   } catch (error) {
     if (error instanceof ExecutionRevokedError) throw error
     if (error instanceof LlmCapacityExhaustedError) {
-      input.trace.noteError('per-hour model-call cap reached')
+      input.noteError('per-hour model-call cap reached')
       return survival(input, prepared.fallback, 'rate_cap', error.attemptsStarted > 0)
     }
     return survival(input, prepared.fallback, 'provider_error', true)
   }
 
   const output = interpretBodyOutput(reply.text, reply.toolCalls, actions)
-  recordOperationalGeneration(
-    input.trace,
-    generation,
-    reply,
-    input.unflushedCosts,
-    output.kind === 'malformed'
-      ? { outcome: 'malformed_generation', error: output.error }
-      : undefined,
-  )
 
   if (output.kind === 'rejected_action') {
     return {
       kind: 'terminal',
       wireDecision: 'noop',
       outcome: output.kind,
-      source: output.kind,
       usedLlm: true,
       provider: reply.meta.provider,
       reply: output.sentence,
@@ -226,7 +225,6 @@ export async function decideBodyTurn(input: BodyDecisionInput): Promise<BodyDeci
       kind: 'terminal',
       wireDecision: 'error',
       outcome: 'error',
-      source: 'malformed_generation',
       usedLlm: true,
       provider: reply.meta.provider,
       reply: '',
@@ -243,7 +241,6 @@ export async function decideBodyTurn(input: BodyDecisionInput): Promise<BodyDeci
       kind: 'terminal',
       wireDecision: 'noop',
       outcome: 'noop',
-      source: 'noop',
       usedLlm: true,
       provider: reply.meta.provider,
       reply: output.sentence,
@@ -254,7 +251,7 @@ export async function decideBodyTurn(input: BodyDecisionInput): Promise<BodyDeci
     kind: 'dispatch',
     call: createActDispatch(output.id, output.sentence, input.preempt),
     label: output.label,
-    source: output.kind,
+    outcome: 'act',
     usedLlm: true,
     provider: reply.meta.provider,
     reply: output.sentence,
@@ -274,7 +271,6 @@ async function survival(
       kind: 'terminal',
       wireDecision: 'noop',
       outcome: 'no_actions',
-      source: 'fallback_no_actions',
       usedLlm,
       provider: 'drive',
       reply: '',
@@ -287,7 +283,6 @@ async function survival(
       kind: 'terminal',
       wireDecision: 'loop_capped',
       outcome: 'loop_guard',
-      source: 'loop_guard',
       actionId: fallback.id,
       actionLabel: fallback.label,
       usedLlm,
@@ -296,11 +291,14 @@ async function survival(
       error,
     }
   }
+  // The Sim DID act, so the outcome is the autopilot one and every clock counts it. Recording a
+  // refusal outcome here would hide a budget-capped Sim's own loop from the loop guard, which is
+  // precisely when the drive layer runs every single turn.
   return {
     kind: 'dispatch',
     call: createActDispatch(fallback.id, '', input.preempt),
     label: fallback.label,
-    source: cause === 'budget' || cause === 'rate_cap' ? 'budget' : 'drive',
+    outcome: 'drive',
     usedLlm,
     provider: 'drive',
     reply: '',

@@ -12,7 +12,6 @@ const base = () => ({
     requestId: '00000000-0000-4000-8000-000000000401',
   },
   budgetUsd: '2.00' as string | null,
-  unflushedCosts: {},
   deadline: createRequestDeadline(60_000),
   leaseTtlSeconds: 30,
   lifetimeSpend: vi.fn(async () => '1.00'),
@@ -46,7 +45,9 @@ describe('logical generation admission', () => {
       kind: 'budget',
       error: 'cumulative USD budget reached',
     })
-    expect(input.lifetimeSpend).toHaveBeenCalledWith(input.fence.scope, input.unflushedCosts)
+    // One argument: the budget gate sums `llm_call.cost_usd` over the SIM, so there is nothing
+    // in flight to reconcile and nothing that can be double-counted.
+    expect(input.lifetimeSpend).toHaveBeenCalledWith(input.fence.scope)
     expect(input.lifetimeSpend).toHaveBeenCalledOnce()
   })
 

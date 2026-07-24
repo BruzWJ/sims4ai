@@ -1,8 +1,8 @@
 /**
  * Postgres connection — the ONE database.
  *
- * It holds both schemas: `sim.*` (operational state, synchronous and exact) and `research.*`
- * (the append-only record, batched). There is no second store and no fallback.
+ * One `public` schema, twenty tables, one write mode: every table is written in the same transaction
+ * as the operational statements of the same request. There is no second store and no fallback.
  */
 import { drizzle } from 'drizzle-orm/postgres-js'
 import postgres from 'postgres'

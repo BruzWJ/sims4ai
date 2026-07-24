@@ -8,45 +8,38 @@ import {
   commitSoulWorkInTransaction,
   completeIngress,
   consecutiveSameAction,
-  insertDecision,
-  nowSeconds,
   recentActionIds,
+  recordTurnInTransaction,
   releaseLease,
-  scopeKey,
   type DecisionRecord as OperationalDecision,
   type ExecutionFence,
   type IngressSettlement,
   type SoulWorkCommit,
   type Scope,
+  type TurnRecord,
 } from '../../../packages/db/index'
 import {
   actDispatchSchema,
-  actResultSchema,
-  type ActResult,
   type AvailableActions,
   type ActDispatch,
 } from './actions'
 import {
   hasAtMostOneAspirationCall,
   setAspirationDispatchSchema,
-  setAspirationResultSchema,
 } from './aspiration'
 import { providerCredential, type Tenant } from './auth'
-import { decideBodyTurn, type BodyDecisionPorts } from './body-decision'
+import { decideBodyTurn, Faults, type BodyDecisionPorts } from './body-decision'
 import {
   bodyStateSchema,
   createWireResponse,
   hasAtMostOneBodyCall,
+  wireToolResultSchema,
   wireResponseSchema,
+  type WireToolResult,
   type WireResponse,
 } from './dispatch'
 import { defaultOperationalGenerationPorts } from './generation-admission'
-import { TEEN_ORDINAL } from './life-stage'
 import { formatRecentLife, loadRecentLife, type LifeEntry } from './recent-life'
-import { toolCallRecord } from './recording/models'
-import { BufferedRecorder } from './recording/buffered'
-import { DecisionTrace, type TraceBody } from './recording/trace'
-import type { Recorder } from './recording/writer'
 import type { RequestDeadline } from './request-deadline'
 import {
   nullableAbsTicksSchema,
@@ -54,7 +47,7 @@ import {
   type SimClock,
 } from './sim-clock'
 import {
-  idleSimContextSchema,
+  simContextSchema,
   simClockFromContext,
   wireCaptureSequenceSchema,
   wirePlayerIdSchema,
@@ -65,28 +58,30 @@ import {
 
 const parkedActionCallSchema = actDispatchSchema.extend({
   label: z.string(),
-  decisionUid: z.string(),
 })
 const parkedToolCallSchema = z.union([
   parkedActionCallSchema,
   setAspirationDispatchSchema.extend({
     label: z.string(),
-    decisionUid: z.string(),
-    workId: z.string().uuid(),
+    jobId: z.string().uuid(),
   }),
 ])
-type CurrentToolResult =
-  | ActResult
-  | z.infer<typeof setAspirationResultSchema>
+type CurrentToolResult = WireToolResult
 export type CurrentToolResults = Record<string, CurrentToolResult>
 type CurrentToolStatus = CurrentToolResult['status']
 
 export const toolResultEnvelopeSchema = z.strictObject({
   control_epoch: z.number().int().nonnegative(),
   results: z.record(wireUuidSchema, z.record(z.string(), z.unknown())),
+  /**
+   * The next choices, present exactly when the pick left the Sim free to choose again — which a
+   * pick that dispatched nothing (a sub-menu opened, an instant or failed action) does even while
+   * an earlier action still runs. So the context here is the live one, busy or idle, and a busy one
+   * is what tells the resumed act to preempt.
+   */
   idle_state: z
     .strictObject({
-      sim_context: idleSimContextSchema,
+      sim_context: simContextSchema,
       ...bodyStateSchema.shape,
     })
     .nullable(),
@@ -126,10 +121,6 @@ export const agentStateSchema = z.object({
   )
       .refine(hasAtMostOneBodyCall, 'at most one pending body tool call is allowed')
       .refine(hasAtMostOneAspirationCall, 'at most one pending aspiration tool call is allowed'),
-  unflushedCosts: z.record(
-    wireUuidSchema,
-    z.string().regex(/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/),
-  ),
   prompt: z.object({
     soul: z.string(),
     memories: z.string(),
@@ -146,15 +137,9 @@ export const agentStateSchema = z.object({
     blockedTools: z.array(z.string()),
   }).strict(),
   record: z.object({
-    sessionId: z.string().nullable(),
     clock: simClockSchema,
-    runIdentity: z.object({
-      provider: z.string().nullable(),
-      model: z.string(),
-      configDigest: z.string().regex(/^[0-9a-f]{64}$/),
-      params: z.record(z.string(), z.unknown()),
-      codeVersion: z.string().nullable(),
-    }).strict(),
+    /** The run this turn started under; a resumed decision must land in it, not in a newer one. */
+    runId: wireUuidSchema,
   }).strict(),
   hop: z.number().int().nonnegative(),
 }).strict()
@@ -164,6 +149,9 @@ export type NewAgentState = z.input<typeof agentStateSchema>
 export const MAX_TOOL_HOPS = 4
 const PENDING_CLAIM_TTL_SECONDS = 600
 
+/** Everything the resumed turn adds to the record; the run comes off the parked state. */
+export type TurnDraft = Omit<TurnRecord, 'runId'>
+
 const executionFence = (state: AgentState): ExecutionFence => ({
   scope: [state.scope.playerId, state.scope.simId],
   controlEpoch: state.controlEpoch,
@@ -172,7 +160,7 @@ const executionFence = (state: AgentState): ExecutionFence => ({
   requestId: state.requestId,
 })
 
-/** Validate each result against the exact tool that owns its dispatch id. */
+/** Validate every dispatch against the one neutral tool-result wire contract. */
 export function validateToolResults(
   state: AgentState,
   raw: Record<string, unknown>,
@@ -185,8 +173,7 @@ export function validateToolResults(
   }
   const results: CurrentToolResults = {}
   for (const call of state.pendingToolCalls) {
-    const schema = call.name === 'set_aspiration' ? setAspirationResultSchema : actResultSchema
-    const parsed = schema.safeParse(raw[call.id])
+    const parsed = wireToolResultSchema.safeParse(raw[call.id])
     if (!parsed.success) {
       return { ok: false, dispatchId: call.id, toolName: call.name }
     }
@@ -234,7 +221,7 @@ export type ResumeTurnResult =
 export async function parkTurn(
   db: Db,
   state: NewAgentState,
-  decisions: readonly OperationalDecision[] = [],
+  turn?: TurnDraft,
   ingress?: IngressSettlement,
   soulWork?: SoulWorkCommit,
 ): Promise<boolean> {
@@ -260,7 +247,7 @@ export async function parkTurn(
     const stateJson = JSON.stringify(parsed)
     const parked = await db.transaction(async (tx) => {
       const current = await tx.execute(sql`
-        SELECT 1 FROM sim.config
+        SELECT 1 FROM sim
         WHERE user_id = ${parsed.userId}
           AND player_id = ${parsed.scope.playerId} AND sim_id = ${parsed.scope.simId}
           AND status = 'enabled' AND control_epoch = ${parsed.controlEpoch}
@@ -269,31 +256,27 @@ export async function parkTurn(
           AND admitted_request_id = ${parsed.requestId}
         FOR UPDATE`)
       if (current.length === 0) return false
+      // Tenant, Sim, epoch and capture position are all one foreign key away in `mod_request`,
+      // which the claimed ingress already wrote.
       const rows = await tx.execute(sql`
-        INSERT INTO sim.pending
-          (request_id, user_id, player_id, sim_id, control_epoch,
-           capture_session_id, capture_sequence, state_json)
-        VALUES (${parsed.requestId}, ${parsed.userId}, ${parsed.scope.playerId},
-                ${parsed.scope.simId}, ${parsed.controlEpoch},
-                ${parsed.captureSessionId}::uuid, ${parsed.captureSequence}::bigint,
-                ${stateJson})
+        INSERT INTO parked_turn (request_id, state_json)
+        VALUES (${parsed.requestId}, ${stateJson})
         ON CONFLICT (request_id) DO NOTHING
         RETURNING 1`)
-      if (rows.length === 0) {
+      // This exact untouched state can only exist because an earlier attempt COMMITTED — and it
+      // committed the record with it. Re-recording would mint a second `game_event` for one turn.
+      const replay = rows.length === 0
+      if (replay) {
         const exact = await tx.execute(sql`
-          SELECT 1 FROM sim.pending
-          WHERE request_id = ${parsed.requestId} AND user_id = ${parsed.userId}
-            AND player_id = ${parsed.scope.playerId} AND sim_id = ${parsed.scope.simId}
-            AND control_epoch = ${parsed.controlEpoch}
-            AND capture_session_id = ${parsed.captureSessionId}::uuid
-            AND capture_sequence = ${parsed.captureSequence}::bigint
+          SELECT 1 FROM parked_turn
+          WHERE request_id = ${parsed.requestId}
             AND state_json = ${stateJson} AND receipts_json = '{}'
             AND version = 0 AND claim_token IS NULL AND claimed_at IS NULL
           FOR UPDATE`)
         if (exact.length === 0) return false
       }
       if (
-        soulWork !== undefined &&
+        !replay && soulWork !== undefined &&
         !(await commitSoulWorkInTransaction(
           tx,
           soulWork.reservation,
@@ -302,10 +285,8 @@ export async function parkTurn(
       ) {
         throw new Error('soul work settlement was not acknowledged')
       }
-      for (const decision of decisions) {
-        if (!await insertDecision(tx, fence, decision)) {
-          throw new Error('decision execution was not acknowledged')
-        }
+      if (!replay && turn !== undefined) {
+        await recordTurnInTransaction(tx, fence, { ...turn, runId: parsed.record.runId })
       }
       if (ingress !== undefined && !(await completeIngress(tx, ingress.claim, ingress.response))) {
         throw new Error('ingress receipt settlement was not acknowledged')
@@ -334,11 +315,14 @@ export async function claimParkedTurn(
   const receiptKey = dispatchReceiptKey(envelope.results)
   return db.transaction(async (tx) => {
     // Discover the scope without a row lock, then acquire every operational lock in the canonical
-    // config → pending order shared by status changes, parking, and settlement.
+    // sim → parked_turn order shared by status changes, parking, and settlement.
     const owners = await tx.execute(sql`
-      SELECT user_id, player_id, sim_id
-      FROM sim.pending
-      WHERE request_id = ${requestId}
+      SELECT driven.user_id, request.player_id, request.sim_id
+      FROM parked_turn AS parked
+      JOIN mod_request AS request ON request.request_id = parked.request_id
+      JOIN sim AS driven
+        ON driven.player_id = request.player_id AND driven.sim_id = request.sim_id
+      WHERE parked.request_id = ${requestId}
       LIMIT 1`) as {
       user_id: string
       player_id: string
@@ -353,7 +337,7 @@ export async function claimParkedTurn(
       SELECT status, control_epoch,
              admitted_capture_session_id::text, admitted_capture_sequence::text,
              admitted_request_id
-      FROM sim.config
+      FROM sim
       WHERE user_id = ${userId}
         AND player_id = ${scope[0]} AND sim_id = ${scope[1]}
       FOR SHARE`) as {
@@ -370,25 +354,20 @@ export async function claimParkedTurn(
     }
 
     const rows = await tx.execute(sql`
-      SELECT user_id, player_id, sim_id, control_epoch,
-             capture_session_id::text, capture_sequence::text,
-             state_json, receipts_json, version, claim_token, claimed_at
-      FROM sim.pending
-      WHERE request_id = ${requestId}
-        AND user_id = ${userId}
-        AND player_id = ${scope[0]} AND sim_id = ${scope[1]}
-      FOR UPDATE`) as {
-      user_id: string
-      player_id: string
-      sim_id: string
+      SELECT request.control_epoch,
+             request.capture_session_id::text, request.capture_sequence::text,
+             parked.state_json, parked.receipts_json, parked.version
+      FROM parked_turn AS parked
+      JOIN mod_request AS request ON request.request_id = parked.request_id
+      WHERE parked.request_id = ${requestId}
+        AND request.player_id = ${scope[0]} AND request.sim_id = ${scope[1]}
+      FOR UPDATE OF parked`) as {
       control_epoch: number | string
       capture_session_id: string
       capture_sequence: string
       state_json: string | null
       receipts_json: string
       version: number
-      claim_token: string | null
-      claimed_at: number | string | null
     }[]
     const row = rows[0]
     if (row === undefined) return { kind: 'revoked' as const, scope }
@@ -415,9 +394,9 @@ export async function claimParkedTurn(
     if (state.controlEpoch !== controlEpoch
         || state.captureSessionId !== row.capture_session_id
         || state.captureSequence !== row.capture_sequence
-        || state.userId !== row.user_id
-        || state.scope.playerId !== row.player_id
-        || state.scope.simId !== row.sim_id) {
+        || state.userId !== userId
+        || state.scope.playerId !== scope[0]
+        || state.scope.simId !== scope[1]) {
       return { kind: 'revoked' as const, scope }
     }
     const expected = state.pendingToolCalls.map((call) => call.id).sort()
@@ -436,23 +415,27 @@ export async function claimParkedTurn(
     }
 
     const token = randomUUID()
-    const now = nowSeconds()
     const claimTtl = Math.max(PENDING_CLAIM_TTL_SECONDS, state.leaseTtlSeconds + 30)
-    if (row.claim_token !== null && Number(row.claimed_at ?? 0) > now - claimTtl) {
-      return { kind: 'busy' as const }
-    }
+    // One statement: taking a live claim and taking an expired one are the same decision, and
+    // splitting it into a read and a write lets two workers both observe "free".
     const claimed = await tx.execute(sql`
-      UPDATE sim.pending SET claim_token = ${token}::uuid, claimed_at = ${now}
+      UPDATE parked_turn SET claim_token = ${token}::uuid, claimed_at = now()
       WHERE request_id = ${requestId} AND version = ${Number(row.version)}
         AND state_json IS NOT NULL
+        AND (claim_token IS NULL OR claimed_at <= now() - make_interval(secs => ${claimTtl}))
       RETURNING 1`)
     if (claimed.length !== 1) return { kind: 'busy' as const }
 
     for (const call of state.pendingToolCalls) {
-      await tx.execute(sql`
-        UPDATE sim.decision_log SET status = ${validated.results[call.id]!.status}
-        WHERE scope = ${scopeKey(scope)} AND dispatch_id = ${call.id}::uuid
-          AND status IS NULL`)
+      const { status } = validated.results[call.id]!
+      const target = sql`
+        WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
+          AND dispatch_id = ${call.id}::uuid AND status IS NULL`
+      // A drill-down dispatched nothing — it only surfaced the pick's own choices. The turn keeps
+      // the Sim's stated intent, but must never settle as a completed act with the parent's label.
+      await tx.execute(status === 'opened'
+        ? sql`UPDATE decision SET action_id = NULL, action_label = NULL ${target}`
+        : sql`UPDATE decision SET status = ${status} ${target}`)
     }
     return {
       kind: 'claimed' as const,
@@ -483,7 +466,7 @@ export async function settleParkedTurn(
   nextState: AgentState | null,
   outcome: ResumeOutcome,
   decision: OperationalDecision | null,
-  aspirationWorkId: string | null,
+  attemptIds: readonly string[] = [],
 ): Promise<ResumeOutcome | null> {
   const parsedOutcome = wireResponseSchema.parse(outcome)
   const parsedNext = nextState === null ? null : agentStateSchema.parse(nextState)
@@ -504,7 +487,7 @@ export async function settleParkedTurn(
     const controls = await tx.execute(sql`
       SELECT admitted_capture_session_id::text, admitted_capture_sequence::text,
              admitted_request_id
-      FROM sim.config
+      FROM sim
       WHERE user_id = ${claim.userId}
         AND player_id = ${scope[0]} AND sim_id = ${scope[1]}
         AND status = 'enabled' AND control_epoch = ${claim.controlEpoch}
@@ -525,7 +508,7 @@ export async function settleParkedTurn(
     const nextJson = storedNext === null ? null : JSON.stringify(storedNext)
     const receiptJson = JSON.stringify(storedOutcome)
     const settled = await tx.execute(sql`
-      UPDATE sim.pending SET
+      UPDATE parked_turn SET
         state_json = ${nextJson},
         receipts_json = (
           receipts_json::jsonb
@@ -535,38 +518,20 @@ export async function settleParkedTurn(
         claim_token = NULL,
         claimed_at = NULL
       WHERE request_id = ${claim.requestId}
-        AND user_id = ${claim.userId}
-        AND player_id = ${scope[0]} AND sim_id = ${scope[1]}
-        AND control_epoch = ${claim.controlEpoch}
         AND version = ${claim.version}
         AND claim_token = ${claim.token}::uuid
       RETURNING 1`)
     if (settled.length === 0) return null
-    const journal = !current || decision === null
-      ? null
-      : {
+    if (current && decision !== null) {
+      await recordTurnInTransaction(tx, executionFence(claim.state), {
+        runId: claim.state.record.runId,
+        // A resumed turn answers no fresh event; it is another entry against the same run.
+        decisions: [{
           ...decision,
           idempotencyKey: `resume:${claim.requestId}:${claim.receiptKey}`,
-        }
-    if (journal !== null && !await insertDecision(
-      tx,
-      executionFence(claim.state),
-      journal,
-      nowSeconds(),
-    )) {
-      throw new Error('resumed decision execution was not acknowledged')
-    }
-    if (aspirationWorkId !== null) {
-      await tx.execute(sql`
-        UPDATE sim.scheduled_work AS soul SET aspiration_applied = true, updated_at = now()
-        FROM sim.scheduled_work AS stage
-        WHERE soul.work_id = ${aspirationWorkId}::uuid
-        AND soul.player_id = ${scope[0]} AND soul.sim_id = ${scope[1]}
-        AND soul.lane = 'soul' AND soul.kind = 'soul_reflection' AND soul.state = 'completed'
-        AND stage.work_id = soul.depends_on_work_id
-        AND stage.player_id = soul.player_id AND stage.sim_id = soul.sim_id
-        AND stage.lane = 'stage' AND stage.kind = 'stage_transition'
-        AND stage.state = 'completed' AND stage.to_stage = ${TEEN_ORDINAL}`)
+        }],
+        attemptIds,
+      })
     }
     return storedOutcome
   })
@@ -574,11 +539,8 @@ export async function settleParkedTurn(
 
 export async function releaseParkedClaim(db: Db, claim: PendingClaim): Promise<void> {
   await db.execute(sql`
-    UPDATE sim.pending SET claim_token = NULL, claimed_at = NULL
+    UPDATE parked_turn SET claim_token = NULL, claimed_at = NULL
     WHERE request_id = ${claim.requestId}
-      AND user_id = ${claim.userId}
-      AND player_id = ${claim.scope[0]} AND sim_id = ${claim.scope[1]}
-      AND control_epoch = ${claim.controlEpoch}
       AND version = ${claim.version}
       AND claim_token = ${claim.token}::uuid`)
 }
@@ -586,19 +548,19 @@ export async function releaseParkedClaim(db: Db, claim: PendingClaim): Promise<v
 /** Read the exact result receipt after an ambiguous settlement attempt. */
 export async function parkedReceipt(db: Db, claim: PendingClaim): Promise<ResumeOutcome | null> {
   const rows = await db.execute(sql`
-    SELECT pending.receipts_json,
-           config.admitted_capture_session_id::text,
-           config.admitted_capture_sequence::text,
-           config.admitted_request_id
-    FROM sim.pending AS pending
-    JOIN sim.config AS config
-      ON config.user_id = pending.user_id
-      AND config.player_id = pending.player_id AND config.sim_id = pending.sim_id
-    WHERE pending.request_id = ${claim.requestId}
-      AND pending.user_id = ${claim.userId}
-      AND pending.player_id = ${claim.scope[0]} AND pending.sim_id = ${claim.scope[1]}
-      AND pending.control_epoch = ${claim.controlEpoch}
-      AND config.status = 'enabled' AND config.control_epoch = pending.control_epoch
+    SELECT parked.receipts_json,
+           driven.admitted_capture_session_id::text,
+           driven.admitted_capture_sequence::text,
+           driven.admitted_request_id
+    FROM parked_turn AS parked
+    JOIN mod_request AS request ON request.request_id = parked.request_id
+    JOIN sim AS driven
+      ON driven.player_id = request.player_id AND driven.sim_id = request.sim_id
+    WHERE parked.request_id = ${claim.requestId}
+      AND driven.user_id = ${claim.userId}
+      AND request.player_id = ${claim.scope[0]} AND request.sim_id = ${claim.scope[1]}
+      AND request.control_epoch = ${claim.controlEpoch}
+      AND driven.status = 'enabled' AND driven.control_epoch = request.control_epoch
     LIMIT 1`) as {
     receipts_json: string
     admitted_capture_session_id: string | null
@@ -637,7 +599,7 @@ export interface ResumePorts extends BodyDecisionPorts {
     nextState: AgentState | null,
     outcome: ResumeOutcome,
     decision: OperationalDecision | null,
-    aspirationWorkId: string | null,
+    attemptIds: readonly string[],
   ): Promise<ResumeOutcome | null>
   releaseParkedClaim(claim: PendingClaim): Promise<void>
   parkedReceipt(claim: PendingClaim): Promise<ResumeOutcome | null>
@@ -657,8 +619,8 @@ export function defaultResumePorts(db: Db, tenant: Tenant): ResumePorts {
   return {
     ...defaultOperationalGenerationPorts(db),
     claimParked: (requestId, userId, envelope) => claimParkedTurn(db, requestId, userId, envelope),
-    settleParked: (claim, nextState, outcome, decision, aspirationWorkId) =>
-      settleParkedTurn(db, claim, nextState, outcome, decision, aspirationWorkId),
+    settleParked: (claim, nextState, outcome, decision, attemptIds) =>
+      settleParkedTurn(db, claim, nextState, outcome, decision, attemptIds),
     releaseParkedClaim: (claim) => releaseParkedClaim(db, claim),
     parkedReceipt: (claim) => parkedReceipt(db, claim),
     providerCredential: (key) => providerCredential(db, tenant, key),
@@ -671,7 +633,6 @@ export function defaultResumePorts(db: Db, tenant: Tenant): ResumePorts {
 
 export interface ResumeDeps {
   ports: ResumePorts
-  recorder: Recorder
   tenant: Tenant
   deadline: RequestDeadline
   maxHops?: number
@@ -707,24 +668,14 @@ export async function resumeTurn(
   if (claimed.kind !== 'claimed') return claimed
 
   const { claim, envelope: validatedEnvelope } = claimed
-  const validatedResults = validatedEnvelope.results
   const state = claim.state
   const scope: Scope = [state.scope.playerId, state.scope.simId]
-  const aspirationCall = state.pendingToolCalls.find((call) => call.name === 'set_aspiration')
-  const aspirationWorkId =
-    aspirationCall !== undefined && validatedResults[aspirationCall.id]!.status === 'acted'
-    ? aspirationCall.workId
-    : null
-  const buffered = new BufferedRecorder(deps.recorder)
   const clock = resumedClock(state, validatedEnvelope.idle_state)
-  recordResults(state, validatedResults, clock, buffered)
+  const attemptIds: string[] = []
   let execution: ResumeExecution
   if (claim.current) {
     try {
-      execution = await runResume(state, scope, validatedEnvelope, clock, {
-        ...deps,
-        recorder: buffered,
-      })
+      execution = await runResume(state, scope, validatedEnvelope, clock, attemptIds, deps)
     } catch (error) {
       console.error('[agent] resume failed', error)
       await releasePendingClaim(deps, claim)
@@ -742,7 +693,7 @@ export async function resumeTurn(
       execution.nextState,
       execution.outcome,
       execution.decision,
-      aspirationWorkId,
+      attemptIds,
     )
   } catch (error) {
     settlementError = error
@@ -761,7 +712,6 @@ export async function resumeTurn(
     if (settlementError instanceof Error) throw settlementError
     return { kind: 'revoked', outcome: ended(requestId) }
   }
-  buffered.flush()
   if (settled.tool_calls.length === 0) {
     await release(deps, state)
   }
@@ -773,13 +723,18 @@ async function runResume(
   scope: Scope,
   envelope: CurrentToolResultEnvelope,
   clock: SimClock,
+  attemptIds: string[],
   deps: ResumeDeps,
 ): Promise<ResumeExecution> {
   // A result without neutral idle state means the body is still busy. Reflection writes are
   // confirmations, not an invitation to start a second autonomous turn.
   const fresh = freshStateForBody(state, envelope)
   if (fresh === null) {
-    const label = bodyCallOf(state)?.label ?? ''
+    // Only a dispatched interaction occupies the body, so only that one may say it started.
+    const body = bodyCallOf(state)
+    const label = body !== undefined && envelope.results[body.id]?.status === 'acted'
+      ? body.label
+      : ''
     return complete(ended(state.requestId, label ? `I start ${label.toLowerCase()}.` : ''))
   }
 
@@ -788,7 +743,7 @@ async function runResume(
     return complete(ended(state.requestId))
   }
 
-  const trace = resumeTrace(state, fresh, clock, deps.recorder)
+  const faults = new Faults()
   const recentJournal = formatRecentLife(
     await deps.ports.recentLife(scope, {
     upToAbsTicks: clock.absTicks,
@@ -822,42 +777,31 @@ async function runResume(
     apiKey,
     baseUrl: state.baseUrl,
     maxTokens: state.maxTokens,
-    runConfigDigest: state.record.runIdentity.configDigest,
+    runId: state.record.runId,
     budgetUsd: state.policy.budgetUsd,
-    unflushedCosts: state.unflushedCosts,
     deadline: deps.deadline,
     leaseTtlSeconds: state.leaseTtlSeconds,
     policy: state.policy,
-    preempt: false,
+    // A resume that ran nothing can arrive on a still-busy body; acting then must displace it.
+    preempt: fresh.context.is_idle === false,
     unavailableDetail: 'resume: model or credential unavailable',
-    trace,
+    onAttempt: (attemptId) => attemptIds.push(attemptId),
+    noteError: faults.note,
     ports: deps.ports,
   })
   if (choice.kind === 'no_lease') {
-    const decision = resumedDecision(state, hop, clock, {
-      source: 'no_lease',
-      usedLlm: false,
-    })
-    trace.decision('no_lease', {
-      usedLlm: false,
-      error: choice.error,
-    })
-    return complete(ended(state.requestId), decision)
+    return complete(ended(state.requestId), resumedDecision(state, hop, clock, {
+      outcome: 'no_lease',
+      error: faults.joined(choice.error),
+    }))
   }
   if (choice.kind === 'terminal') {
     const decision = resumedDecision(state, hop, clock, {
-      source: choice.source,
+      outcome: choice.outcome,
       ...(choice.actionId === undefined ? {} : { actionId: choice.actionId }),
       ...(choice.actionLabel === undefined ? {} : { actionLabel: choice.actionLabel }),
       ...(choice.reply === '' ? {} : { description: choice.reply }),
-      usedLlm: choice.usedLlm,
-    })
-    trace.decision(choice.outcome, {
-      usedLlm: choice.usedLlm,
-      actionId: choice.actionId,
-      actionLabel: choice.actionLabel,
-      reason: choice.reply || null,
-      error: choice.error,
+      error: faults.joined(choice.error),
     })
     return complete(createWireResponse(state.requestId, choice.wireDecision, {
       reply: choice.reply,
@@ -867,15 +811,14 @@ async function runResume(
 
   const pending = await dispatch(
     state,
-    scope,
-    trace,
+    faults,
     deps,
     choice.call,
     choice.label,
     hop,
     clock,
-    choice.usedLlm,
-    choice.source,
+    choice.outcome,
+    choice.error,
   )
   if (pending.kind === 'no_lease') {
     return complete(ended(state.requestId, choice.reply, choice.provider), pending.decision)
@@ -900,53 +843,38 @@ type DispatchResult =
 
 async function dispatch(
   state: AgentState,
-  scope: Scope,
-  trace: DecisionTrace,
+  faults: Faults,
   deps: ResumeDeps,
   call: ActDispatch,
   label: string,
   hop: number,
   clock: SimClock,
-  usedLlm: boolean,
-  outcome: 'act' | 'drive' | 'budget',
+  outcome: 'act' | 'drive',
+  error: string | undefined,
 ): Promise<DispatchResult> {
-  const bodyId = call.args.action_id
-  const reason = call.args.reason.trim() || null
   if (!(await deps.ports.renewLease(
     executionFence(state),
     state.leaseTtlSeconds,
   ))) {
-    trace.decision('no_lease', {
-      usedLlm,
-      error: 'lease expired before dispatch',
-    })
     return {
       kind: 'no_lease',
       decision: resumedDecision(state, hop, clock, {
-        source: 'no_lease',
-        usedLlm,
+        outcome: 'no_lease',
+        error: faults.joined('lease expired before dispatch'),
       }),
     }
   }
-  const next = stateForDispatch(state, trace, call, label, hop, clock)
-  trace.toolCall(call.name, call.args, { dispatchId: call.id })
-  trace.decision(outcome, {
-    usedLlm,
-    actionId: bodyId,
-    actionLabel: label || null,
-    reason,
-  })
   return {
     kind: 'dispatch',
     plan: {
-      nextState: next,
+      nextState: stateForDispatch(state, call, label, hop, clock),
       decision: resumedDecision(state, hop, clock, {
-        source: outcome,
+        outcome,
         dispatchId: call.id,
-        actionId: bodyId,
+        actionId: call.args.action_id,
         actionLabel: label || null,
-        description: reason,
-        usedLlm,
+        description: call.args.reason.trim() || null,
+        error: faults.joined(error),
       }),
     },
   }
@@ -954,7 +882,6 @@ async function dispatch(
 
 function stateForDispatch(
   state: AgentState,
-  trace: DecisionTrace,
   call: ActDispatch,
   label: string,
   hop: number,
@@ -963,12 +890,8 @@ function stateForDispatch(
   return {
     ...state,
     dispatchedAtMs: Date.now(),
-    pendingToolCalls: [{ ...call, label, decisionUid: trace.decisionUid }],
-    record: {
-      ...state.record,
-      clock,
-      sessionId: trace.sessionId,
-    },
+    pendingToolCalls: [{ ...call, label }],
+    record: { ...state.record, clock },
     hop,
   }
 }
@@ -1000,68 +923,6 @@ function freshStateForBody(
   }
 }
 
-function resumeTrace(
-  state: AgentState,
-  fresh: FreshState,
-  clock: SimClock,
-  recorder: Recorder,
-): DecisionTrace {
-  const body = {
-    event_id: `${state.requestId}:${state.hop + 1}`,
-    type: 'body_result',
-    scope: { player_id: state.scope.playerId, sim_id: state.scope.simId },
-    urgent: false,
-    payload: {},
-    sim_context: fresh.context,
-    available_actions: fresh.actions,
-  } satisfies TraceBody
-  const trace = new DecisionTrace(recorder, body, {
-    sessionId: state.record.sessionId,
-    clock,
-  })
-  trace.setRunIdentity(state.record.runIdentity)
-  trace.begin()
-  return trace
-}
-
-function recordResults(
-  state: AgentState,
-  results: CurrentToolResults,
-  clock: SimClock,
-  recorder: Recorder,
-): void {
-  if (!recorder.enabled) return
-  const receivedAtMs = Date.now()
-  for (const call of state.pendingToolCalls) {
-    const payload = results[call.id]!
-    try {
-      recorder.emit(
-        toolCallRecord({
-        decisionUid: call.decisionUid,
-        requestId: state.requestId,
-        dispatchId: call.id,
-        phase: 'result',
-        revision: 0,
-        name: call.name,
-        args: call.args,
-        status: payload.status,
-        result: payload,
-        error: payload.error ?? null,
-        latencyMs: Math.max(0, receivedAtMs - state.dispatchedAtMs),
-        ts: new Date(receivedAtMs),
-        playerId: state.scope.playerId,
-        simId: state.scope.simId,
-        sessionId: state.record.sessionId,
-        clock,
-        runIdentity: state.record.runIdentity,
-        }),
-      )
-    } catch {
-      // Research recording is never allowed to change result settlement or resumed play.
-    }
-  }
-}
-
 function resumedDecision(
   state: AgentState,
   hop: number,
@@ -1069,8 +930,6 @@ function resumedDecision(
   fields: OperationalDecision,
 ): OperationalDecision {
   return {
-    eventId: `${state.requestId}:${hop}`,
-    trigger: 'body_result',
     causedBy: bodyCallOf(state)?.id ?? null,
     ...clockFields(clock),
     ...fields,

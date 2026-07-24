@@ -64,7 +64,29 @@ Automated tests remain necessary, but they cannot substitute for this run.
 - Repeat with cancellation/preemption and show that it emits no finishing `queue_idle` or “you
   finished” observation.
 
-### 5. Dynamic affordance surfaces
+### 5. The queued interaction resolves on the target build
+
+The mod reads the queued interaction through one resolver, `queued_actions._pushed_interaction`,
+which uses EA's own accessor: `EnqueueResult.interaction`. That shape is **verified against the
+shipped `event_testing.results` bytecode** — `EnqueueResult(test_result, execute_result)` exposes
+`interaction` as a property delegating to `execute_result.interaction` — so this observation is no
+longer resolving an unknown. It confirms the accessor answers on a live build and that the capability
+path settles honestly.
+
+- Dispatch one life action (any `life` menu entry) and one `set_aspiration`. Both take the queued
+  capability path, so both fail loudly if the resolver cannot find the interaction.
+- Capture each `/tools/result` status. Each must be the operation's own outcome (`acted`, or `gone`
+  /`failed` for a genuine game reason). A result of `failed` with error
+  `unobserved capability interaction could not be removed`, `unbound capability interaction could not
+  be removed`, or `capability interaction has no completion boundary` fails the run: it means the
+  interaction was not resolved.
+- Capture the mod log or game state proving the mutation actually happened, and confirm it agrees
+  with the reported status. A committed mutation reported as `failed` fails the run.
+- Capture the same evidence for one native dynamic affordance, whose finish callback must produce the
+  `queue_idle` event of observation 4. A dispatch reporting `queued interaction has no completion
+  boundary` fails the run.
+
+### 6. Dynamic affordance surfaces
 
 For Off-camera Sim, capture one valid affordance from each source below in the fresh menu. Where a
 safe affordance can be selected without damaging the save, execute it and retain its dispatch/result.
@@ -80,22 +102,35 @@ allowlist, selected-Sim lookup, or nearby-object-only result fails the run.
 
 Adapt the identifiers from the evidence file; do not omit tenant/player/Sim scoping.
 
+A Sim is `(player_id, sim_id)`: scope every query by both columns, on the table you are reading. The
+dispatch and its reported result are two columns on the same timeline row — `decision.dispatch_id`
+and `decision.status` — so there is no tool-call table to join; the join to it is gone from the
+second query below because the relation it read no longer exists.
+
 ```sql
-SELECT id, event_id, dispatch_id, source, caused_by, action_label, abs_ticks, ts
-FROM sim.decision_log
-WHERE scope = '<player-id>' || chr(31) || '<sim-id>'
+SELECT id, run_id, event_id, dispatch_id, outcome, caused_by,
+       action_id, action_label, status, error, abs_ticks, sim_day, sim_hour, ts
+FROM decision
+WHERE player_id = '<player-id>' AND sim_id = '<sim-id>'
 ORDER BY id;
 
-SELECT e.event_id, e.type, d.outcome, t.dispatch_id, t.phase, t.status,
-       l.model, l.prompt_tokens, l.completion_tokens, l.total_tokens, l.cost_usd
-FROM research.game_event e
-JOIN research.sim s ON s.sim_uid = e.sim_uid
-LEFT JOIN research.decision d ON d.event_uid = e.event_uid
-LEFT JOIN research.tool_call t ON t.decision_uid = d.decision_uid
-LEFT JOIN research.llm_call l ON l.decision_uid = d.decision_uid
-WHERE s.player_id = '<player-id>' AND s.sim_id = '<sim-id>'
-ORDER BY e.ts, t.revision;
+SELECT e.id AS game_event_id, e.event_id, e.type, e.dedupe_key,
+       d.id AS decision_id, d.outcome, d.dispatch_id, d.status, d.error,
+       l.requested_model, l.served_model,
+       l.prompt_tokens, l.completion_tokens, l.total_tokens, l.cost_usd
+FROM game_event e
+LEFT JOIN decision d ON d.event_id = e.id
+LEFT JOIN llm_call l ON l.decision_id = d.id
+WHERE e.player_id = '<player-id>' AND e.sim_id = '<sim-id>'
+ORDER BY e.id, d.id, l.started_at;
 ```
+
+`decision.event_id` is `game_event.id`, not the mod's own `event_id` string — a retry reuses that
+string, so only the row id identifies the admitted event. Both queries return the whole life; pin one
+recorded run with `AND run_id = '<run-id>'` in the first and `AND e.run_id = '<run-id>'` in the
+second, where the bare name is ambiguous. The verbatim reply the model gave is on the same
+`llm_call` row (`response_text`, `reasoning_text`), and the action space the Sim was offered is
+`game_event.action_menu` — select them explicitly when an observation needs them.
 
 ## Pass condition
 

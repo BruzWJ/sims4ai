@@ -20,8 +20,8 @@ export interface SimConfig {
   playerId: string
   simId: string
   simName: string | null
-  householdId: string | null
-  householdName: string | null
+  householdId: string
+  householdName: string
   status: SimStatus
   controlEpoch: number
   admittedCaptureSessionId: string | null
@@ -35,11 +35,10 @@ export interface SimConfig {
   soulReflectionIntervalDays: number
   /** Decimal STRING, never a float — ARCHITECTURE.md §7. Money does not survive binary rounding. */
   budgetUsd: string | null
-  /** The agent-written "soul" — the Sim's understanding of itself. Read-only to humans. */
-  soul: string | null
   memoryFlushPeriod: number | null
   soulReflectionPeriod: number | null
   memoryWindowStartTicks: number | null
+  /** `0` means "before the first decision ever", which the column stores as NULL. */
   memoryCursorId: number
   soulReflectionAtTicks: number | null
   memoryStage: number | null
@@ -52,37 +51,41 @@ export interface SimConfig {
 const COLUMNS = sql`user_id, player_id, sim_id, sim_name, household_id, household_name, status, control_epoch,
                     admitted_capture_session_id, admitted_capture_sequence, admitted_request_id,
                     provider, model,
-                    max_llm_calls_per_hour, min_response_interval_s, budget_usd, params, soul,
+                    max_llm_calls_per_hour, min_response_interval_s, budget_usd, params,
                     memory_flush_interval_days, soul_reflection_interval_days,
                     memory_flush_period, soul_reflection_period,
-                    memory_window_start_ticks, memory_cursor_id, soul_reflection_at_ticks,
-                    memory_stage, stage_start_ticks`
+                    memory_window_start_ticks,
+                    coalesce(memory_cursor_id, 0)::bigint AS memory_cursor_id,
+                    soul_reflection_at_ticks, memory_stage, stage_start_ticks`
 
 /** Atomically upsert a roster member as unconfigured and return its current config. */
 export async function registerSim(
   db: Pick<Db, 'execute'>,
   userId: string,
   scope: SimScope,
-  opts?: {
-    simName?: string | null
-    householdId?: string | null
-    householdName?: string | null
+  roster: {
+    simName: string | null
+    householdId: string
+    householdName: string
   },
 ): Promise<SimConfig> {
   const rows = await db.execute(sql`
-    INSERT INTO sim.config (player_id, sim_id, sim_name, user_id, household_id, household_name)
-    VALUES (${scope.playerId}, ${scope.simId}, ${opts?.simName ?? null}, ${userId},
-            ${opts?.householdId ?? null}, ${opts?.householdName ?? null})
+    INSERT INTO sim (player_id, sim_id, sim_name, user_id, household_id, household_name)
+    VALUES (${scope.playerId}, ${scope.simId}, ${roster.simName}, ${userId},
+            ${roster.householdId}, ${roster.householdName})
     ON CONFLICT (player_id, sim_id) DO UPDATE
       SET last_seen = now(),
-          -- The game omits sim_name on most events; an absent name must not erase a known one.
-          sim_name = COALESCE(EXCLUDED.sim_name, sim.config.sim_name),
-          -- Same rule, but these DO change legitimately — a Sim marries out, a household is
-          -- renamed — so a supplied value wins and only an absent one preserves.
-          household_id = COALESCE(EXCLUDED.household_id, sim.config.household_id),
-          household_name = COALESCE(EXCLUDED.household_name, sim.config.household_name),
-          user_id = sim.config.user_id
-      WHERE sim.config.user_id = EXCLUDED.user_id
+          -- The one roster enumeration supplies the name and the sim_id together, so a NULL name
+          -- is a fact about the Sim.
+          sim_name = EXCLUDED.sim_name,
+          -- Household identity is a SEPARATE read (sim_context.household_identity) and is NOT NULL:
+          -- every Sim has a household, so the mod refuses to publish a roster whose household it
+          -- could not read rather than blanking a known one. COALESCE keeps this a real move —
+          -- EXCLUDED wins when present — while still never regressing a known household to empty.
+          household_id = COALESCE(EXCLUDED.household_id, sim.household_id),
+          household_name = COALESCE(EXCLUDED.household_name, sim.household_name),
+          user_id = sim.user_id
+      WHERE sim.user_id = EXCLUDED.user_id
     RETURNING ${COLUMNS}`)
   // DO UPDATE (unlike DO NOTHING) never suppresses RETURNING, so there is always a row.
   const config = firstConfig(rows)
@@ -112,11 +115,13 @@ export async function registerCaptureSession(
   await db.transaction(async (tx) => {
     const lockKey = `capture-session:${userId}:${playerId}`
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`)
+    // Ownership is `player.user_id` — the one binding, verified at the door on every request.
     const rows = await tx.execute(sql`
-      SELECT user_id, player_id, active
-      FROM sim.capture_session
-      WHERE session_id = ${captureSessionId}::uuid
-      FOR UPDATE`) as {
+      SELECT owner.user_id, session.player_id, session.active
+      FROM capture_session AS session
+      JOIN player AS owner ON owner.player_id = session.player_id
+      WHERE session.session_id = ${captureSessionId}::uuid
+      FOR UPDATE OF session`) as {
       user_id: string
       player_id: string
       active: boolean
@@ -131,76 +136,64 @@ export async function registerCaptureSession(
     }
 
     await tx.execute(sql`
-      UPDATE sim.capture_session SET active = false
-      WHERE user_id = ${userId} AND player_id = ${playerId} AND active`)
+      UPDATE capture_session SET active = false
+      WHERE player_id = ${playerId} AND active`)
     const inserted = await tx.execute(sql`
-      INSERT INTO sim.capture_session (session_id, user_id, player_id, active)
-      VALUES (${captureSessionId}::uuid, ${userId}, ${playerId}, true)
+      INSERT INTO capture_session (session_id, player_id, active)
+      SELECT ${captureSessionId}::uuid, ${playerId}, true
+      FROM player WHERE player_id = ${playerId} AND user_id = ${userId}
       ON CONFLICT (session_id) DO NOTHING
       RETURNING 1`)
     if (inserted.length !== 1) throw new InactiveCaptureSessionError()
 
     await tx.execute(sql`
       SELECT sim_id
-      FROM sim.config
+      FROM sim
       WHERE user_id = ${userId} AND player_id = ${playerId}
       ORDER BY sim_id
       FOR UPDATE`)
     await tx.execute(sql`
-      UPDATE sim.config SET
+      UPDATE sim SET
         admitted_capture_session_id = NULL,
         admitted_capture_sequence = NULL,
-        admitted_request_id = NULL,
-        updated_at = now()
+        admitted_request_id = NULL
       WHERE user_id = ${userId} AND player_id = ${playerId}`)
+    // Purging the receipts cascades their parked turns and releases their leases.
     await tx.execute(sql`
-      DELETE FROM sim.ingress_receipt
-      WHERE user_id = ${userId} AND player_id = ${playerId}`)
-    await tx.execute(sql`
-      DELETE FROM sim.pending
-      WHERE user_id = ${userId} AND player_id = ${playerId}`)
-    await tx.execute(sql`
-      DELETE FROM sim.dedupe
-      WHERE scope IN (
-        SELECT player_id || chr(31) || sim_id
-        FROM sim.config
-        WHERE user_id = ${userId} AND player_id = ${playerId}
+      DELETE FROM mod_request
+      WHERE player_id = ${playerId} AND sim_id IN (
+        SELECT sim_id FROM sim WHERE user_id = ${userId} AND player_id = ${playerId}
       )`)
     await tx.execute(sql`
-      DELETE FROM sim.lease
-      WHERE scope IN (
-        SELECT player_id || chr(31) || sim_id
-        FROM sim.config
-        WHERE user_id = ${userId} AND player_id = ${playerId}
+      DELETE FROM event_dedupe
+      WHERE player_id = ${playerId} AND sim_id IN (
+        SELECT sim_id FROM sim WHERE user_id = ${userId} AND player_id = ${playerId}
       )`)
     await tx.execute(sql`
-      DELETE FROM sim.mod_health
-      WHERE player_id = ${playerId}
-        AND scope IN (
-          SELECT player_id || chr(31) || sim_id
-          FROM sim.config
-          WHERE user_id = ${userId} AND player_id = ${playerId}
-        )`)
+      DELETE FROM mod_health
+      WHERE player_id = ${playerId} AND sim_id IN (
+        SELECT sim_id FROM sim WHERE user_id = ${userId} AND player_id = ${playerId}
+      )`)
     await tx.execute(sql`
-      UPDATE sim.scheduled_work SET
+      UPDATE reflection_job SET
         claim_token = NULL, claim_owner = NULL, claim_control_epoch = NULL,
         claim_capture_session_id = NULL, claim_capture_sequence = NULL,
-        claim_expires_at = NULL, updated_at = now()
-      WHERE player_id = ${playerId} AND state = 'pending'`)
+        claim_expires_at = NULL
+      WHERE player_id = ${playerId} AND phase NOT IN ('completed', 'canceled')`)
   })
 }
 
 /** Every row visible to one verified tenant. There is no unscoped storage API. */
 export async function listSims(db: Db, userId: string): Promise<SimConfig[]> {
   const rows = await db.execute(sql`
-    SELECT ${COLUMNS} FROM sim.config WHERE user_id = ${userId} ORDER BY last_seen DESC`)
+    SELECT ${COLUMNS} FROM sim WHERE user_id = ${userId} ORDER BY last_seen DESC`)
   return asRows(rows).map(toConfig)
 }
 
 /** Event/chat paths are lookup-only: only `/v1/household` may create roster rows. */
 export async function getSim(db: Db, userId: string, scope: SimScope): Promise<SimConfig | null> {
   return firstConfig(await db.execute(sql`
-    SELECT ${COLUMNS} FROM sim.config
+    SELECT ${COLUMNS} FROM sim
     WHERE user_id = ${userId} AND player_id = ${scope.playerId} AND sim_id = ${scope.simId}
     LIMIT 1`))
 }
@@ -237,7 +230,8 @@ export async function configureSim(
   // Cast, and keep the value a string the whole way down. Never Number() it — ARCHITECTURE.md §7.
   if ('budgetUsd' in fields) sets.push(sql`budget_usd = ${fields.budgetUsd ?? null}::numeric`)
   if ('params' in fields) sets.push(sql`params = ${toJson(fields.params)}::jsonb`)
-  // Soul is committed by reflection; aspirations remain game-owned.
+  // The soul is a `memory` row committed by reflection, so this route physically cannot write
+  // one; aspirations remain game-owned.
 
   // Test the effective model (new parameter or old column); ::text gives the IS NOT NULL parameter
   // an inferable PostgreSQL type.
@@ -246,11 +240,10 @@ export async function configureSim(
     ? sql`AND status <> ${ENABLED}`
     : sql``
   const update = sql`
-    UPDATE sim.config
+    UPDATE sim
     SET ${sql.join(sets, sql`, `)},
         status = CASE WHEN status = 'unconfigured' AND ${effectiveModel} IS NOT NULL
-                      THEN 'paused' ELSE status END,
-        updated_at = now()
+                      THEN 'paused' ELSE status END
     WHERE user_id = ${userId} AND player_id = ${scope.playerId} AND sim_id = ${scope.simId}
       ${clearGate}
     RETURNING ${COLUMNS}`
@@ -267,7 +260,7 @@ export async function setSimStatus(
 ): Promise<SimConfig | null> {
   return db.transaction(async (tx) => {
     const locked = await tx.execute(sql`
-      SELECT ${COLUMNS} FROM sim.config
+      SELECT ${COLUMNS} FROM sim
       WHERE user_id = ${userId}
         AND player_id = ${scope.playerId} AND sim_id = ${scope.simId}
       FOR UPDATE`)
@@ -275,33 +268,28 @@ export async function setSimStatus(
     if (current === null || (status === ENABLED && current.model === null)) return null
     if (current.status === status) return current
 
-    const key = `${scope.playerId}\u001F${scope.simId}`
-    await tx.execute(sql`DELETE FROM sim.dedupe WHERE scope = ${key}`)
-    await tx.execute(sql`DELETE FROM sim.lease WHERE scope = ${key}`)
     await tx.execute(sql`
-      DELETE FROM sim.ingress_receipt
-      WHERE user_id = ${userId}
-        AND player_id = ${scope.playerId} AND sim_id = ${scope.simId}`)
+      DELETE FROM event_dedupe
+      WHERE player_id = ${scope.playerId} AND sim_id = ${scope.simId}`)
+    // One DELETE, not three: the parked turn and the lease both cascade from the receipt.
     await tx.execute(sql`
-      DELETE FROM sim.pending
-      WHERE user_id = ${userId}
-        AND player_id = ${scope.playerId} AND sim_id = ${scope.simId}`)
+      DELETE FROM mod_request
+      WHERE player_id = ${scope.playerId} AND sim_id = ${scope.simId}`)
     await tx.execute(sql`
-      UPDATE sim.scheduled_work SET
+      UPDATE reflection_job SET
         claim_token = NULL, claim_owner = NULL, claim_control_epoch = NULL,
         claim_capture_session_id = NULL, claim_capture_sequence = NULL,
-        claim_expires_at = NULL, updated_at = now()
+        claim_expires_at = NULL
       WHERE player_id = ${scope.playerId} AND sim_id = ${scope.simId}
-        AND state = 'pending'`)
+        AND phase NOT IN ('completed', 'canceled')`)
 
     return firstConfig(await tx.execute(sql`
-      UPDATE sim.config SET
+      UPDATE sim SET
         control_epoch = control_epoch + 1,
         admitted_capture_session_id = NULL,
         admitted_capture_sequence = NULL,
         admitted_request_id = NULL,
-        status = ${status},
-        updated_at = now()
+        status = ${status}
       WHERE user_id = ${userId}
         AND player_id = ${scope.playerId} AND sim_id = ${scope.simId}
       RETURNING ${COLUMNS}`))
@@ -315,8 +303,8 @@ interface ConfigRow {
   player_id: string
   sim_id: string
   sim_name: string | null
-  household_id: string | null
-  household_name: string | null
+  household_id: string
+  household_name: string
   status: string
   control_epoch: number
   admitted_capture_session_id: string | null
@@ -330,7 +318,6 @@ interface ConfigRow {
   soul_reflection_interval_days: number
   budget_usd: string | null
   params: Record<string, unknown>
-  soul: string | null
   memory_flush_period: number | null
   soul_reflection_period: number | null
   memory_window_start_ticks: number | null
@@ -394,7 +381,6 @@ function toConfig(row: ConfigRow): SimConfig {
       : Number(row.soul_reflection_at_ticks),
     memoryStage: row.memory_stage == null ? null : Number(row.memory_stage),
     stageStartTicks: row.stage_start_ticks == null ? null : Number(row.stage_start_ticks),
-    soul: (row.soul as string | null) ?? null,
     params: row.params,
   }
 }

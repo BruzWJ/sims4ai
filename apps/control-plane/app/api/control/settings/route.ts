@@ -2,7 +2,7 @@
  * Per-user settings, including the provider credential.
  *
  * This exists because without it a Sim can never make a model call: `providerCredential()`
- * reads `sim.user_setting`, and until this route nothing anywhere wrote that row. A user could
+ * reads `user_setting`, and until this route nothing anywhere wrote that row. A user could
  * configure a model, press Start, and every decision would fail for want of a key.
  *
  * Human-authenticated (better-auth session), NOT the mod's API key: this is control-plane
@@ -27,7 +27,7 @@ export async function GET(req: Request): Promise<Response> {
   if (userId === null) return Response.json({ error: 'not signed in' }, { status: 401 })
 
   const rows = await db.execute(sql`
-    SELECT key FROM sim.user_setting
+    SELECT key FROM user_setting
     WHERE user_id = ${userId}
       AND key = 'OPENROUTER_API_KEY'
       AND value IS NOT NULL`)
@@ -55,11 +55,12 @@ export async function POST(req: Request): Promise<Response> {
   }
   const { key, value } = parsed.data
 
+  // One purpose per table: `user_setting` holds the value and nothing about it. There is no
+  // `is_secret` flag because every row here is one, and no `updated_at` because nothing reads it.
   await db.execute(sql`
-    INSERT INTO sim.user_setting (user_id, key, value, is_secret)
-    VALUES (${userId}, ${key}, ${value}, true)
-    ON CONFLICT (user_id, key) DO UPDATE
-      SET value = EXCLUDED.value, is_secret = EXCLUDED.is_secret, updated_at = now()`)
+    INSERT INTO user_setting (user_id, key, value)
+    VALUES (${userId}, ${key}, ${value})
+    ON CONFLICT (user_id, key) DO UPDATE SET value = EXCLUDED.value`)
 
   return Response.json({ key, configured: true })
 }

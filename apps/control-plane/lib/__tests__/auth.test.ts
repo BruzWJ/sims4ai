@@ -34,9 +34,7 @@ describe('auth instance', () => {
    * login, not at boot — if a key is missing. All four must be present and singular; pluralising
    * a key ("users") is the natural mistake and this is what catches it.
    */
-  it('registers every better-auth model under its singular name', async () => {
-    const { authSchema } = await import('../../../../packages/db/index')
-    const authTables = authSchema.authTables
+  it('registers every better-auth model under its singular name', () => {
     // `apikey` is the mod's credential (@better-auth/api-key). It belongs in this list for the
     // same reason as the rest: the drizzle adapter resolves a model as `schema[model]` and throws
     // at runtime — on the first mint — rather than at boot.
@@ -46,26 +44,26 @@ describe('auth instance', () => {
   })
 })
 
-describe('auth schema columns', () => {
+describe('auth relation columns', () => {
   /**
    * The adapter looks columns up by better-auth's own camelCase field name as a JS property key,
    * so these keys are contractual. Renaming `emailVerified` to `email_verified` would typecheck,
    * migrate cleanly, and then fail on the first sign-up.
    */
-  it('exposes better-auth field names as property keys, not snake_case', async () => {
-    const { authSchema } = await import('../../../../packages/db/index')
-    const { user, session, account } = authSchema
+  it('exposes better-auth field names as property keys, not snake_case', () => {
+    const { user, session, account } = authTables
     expect(user.emailVerified.name).toBe('email_verified')
     expect(session.expiresAt.name).toBe('expires_at')
     expect(session.userId.name).toBe('user_id')
     expect(account.accessTokenExpiresAt.name).toBe('access_token_expires_at')
   })
 
-  it('puts identity in the `auth` schema, away from the Arena role (ARCHITECTURE.md §7/§9)', async () => {
-    const { authSchema } = await import('../../../../packages/db/index')
-    const { user, account } = authSchema
-    // Password hashes live on `account`; if either drifts into `sim`/`research` the Arena role's
-    // grant would start covering them.
+  it('keeps identity in its own relations, prefixed away from ours (ARCHITECTURE.md §7)', () => {
+    const { user, account } = authTables
+    // Every table is in `public`, so the prefix is the whole separation: better-auth's `session`
+    // would otherwise sit beside ours. Nothing here is protected by a GRANT — what keeps a
+    // password hash out of the life view is that no query it issues projects this table, which the
+    // row list enforces with a strict column allowlist (lib/life.ts).
     expect(user).toHaveProperty('email')
     expect(account).toHaveProperty('password')
   })
@@ -120,7 +118,7 @@ describe('the mod credential', () => {
   })
 
   it('keys carry their owner on the row', () => {
-    // `referenceId` is the database-owned `auth.user.id`.
+    // `referenceId` is the database-owned `auth_user.id`.
     expect(authTables.apikey).toHaveProperty('referenceId')
   })
 })

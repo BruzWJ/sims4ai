@@ -1,3 +1,11 @@
+/**
+ * `/v1/status` — the fixed wire projection the mod polls.
+ *
+ * Two properties worth a suite: the scope identities cross the boundary EXACTLY as presented, and
+ * the provider chain reports evidence only about the configuration the Sim is living right now.
+ * An attempt against a model the human has since changed away from would otherwise show a green
+ * light for a model that has never answered.
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
@@ -14,17 +22,13 @@ vi.mock('../auth', () => ({
   verifyOwnership: mocks.verifyOwnership,
 }))
 vi.mock('../control', () => ({ getSim: mocks.getSim }))
-vi.mock('../runtime', () => ({
-  getRecorder: () => ({ stats: () => ({
-    queued: 0, written: 0, dropped: 0, failed: 0, pending: 0,
-    running: true, startError: null,
-  }) }),
-}))
-vi.mock('../../../../packages/db/index', () => ({
+// Partial: `runIdentityFor` calls the real `configDigest`, and the digest is exactly what this
+// route compares against — stubbing it would make the comparison meaningless.
+vi.mock('../../../../packages/db/index', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../../packages/db/index')>(),
   db: { execute: mocks.execute },
   llmCallsLastHour: mocks.llmCallsLastHour,
   decisionsThisSession: mocks.decisionsThisSession,
-  scopeKey: ([playerId, simId]: [string, string]) => `${playerId}\u001F${simId}`,
 }))
 
 import { GET } from '../../app/api/v1/status/route'
@@ -43,6 +47,18 @@ const sim = (status: 'unconfigured' | 'paused' | 'enabled', model: string | null
 })
 const runDigest = (value = sim('enabled')) =>
   runIdentityFor(value as never, resolveConfig(value as never)).configDigest
+
+/** One physical attempt, as the route's join over `llm_call` and `run` returns it. */
+const attempt = (over: Record<string, unknown> = {}) => ({
+  provider: 'openrouter',
+  requested_model: 'model-a',
+  run_config_digest: runDigest(),
+  outcome: 'ok',
+  error: null,
+  started_at: new Date('2026-01-02T03:04:04.000Z'),
+  completed_at: new Date('2026-01-02T03:04:05.000Z'),
+  ...over,
+})
 
 async function status(query = 'player_id=player-00000000000000000000000000000001&sim_id=1') {
   const response = await GET(new Request(
@@ -85,9 +101,11 @@ describe('GET /v1/status fixed-wire projection', () => {
     expect(mocks.getSim).not.toHaveBeenCalled()
   })
 
-  it('reports the canonical unconfigured status, provider chain, and recorder health only', async () => {
+  it('reports the canonical unconfigured status and an empty chain, and nothing else', async () => {
     const { response, body } = await status()
     expect(response.status).toBe(200)
+    // No `recording` block: recording is synchronous inside the turn's own transaction, so there
+    // is no queue depth to report and nothing that could disagree with the numbers below.
     expect(body).toEqual({
       chain: [],
       live: {
@@ -96,10 +114,6 @@ describe('GET /v1/status fixed-wire projection', () => {
         model: null,
         max_llm_calls_per_hour: 40,
         scope: { decisions_this_session: 0, llm_calls_last_hour: 0 },
-      },
-      recording: {
-        queued: 0, written: 0, dropped: 0, failed: 0, pending: 0,
-        running: true, startError: null,
       },
     })
     expect(mocks.execute).not.toHaveBeenCalled()
@@ -134,11 +148,7 @@ describe('GET /v1/status fixed-wire projection', () => {
 
   it('reports measured provider success with its timestamp', async () => {
     mocks.getSim.mockResolvedValue(sim('enabled'))
-    mocks.execute.mockResolvedValue([{
-      provider: 'openrouter', requested_model: 'model-a', run_config_digest: runDigest(),
-      outcome: 'ok', error: null,
-      ts: 1_767_323_044, completed_at: 1_767_323_045,
-    }])
+    mocks.execute.mockResolvedValue([attempt()])
     const { body } = await status()
     expect(body['chain']).toEqual([{
       name: 'openrouter',
@@ -150,11 +160,7 @@ describe('GET /v1/status fixed-wire projection', () => {
 
   it('reports the latest measured provider failure rather than healthy-by-configuration', async () => {
     mocks.getSim.mockResolvedValue(sim('enabled'))
-    mocks.execute.mockResolvedValue([{
-      provider: 'openrouter', requested_model: 'model-a', run_config_digest: runDigest(),
-      outcome: 'error', error: 'upstream timeout',
-      ts: 1_767_323_044, completed_at: 1_767_323_045,
-    }])
+    mocks.execute.mockResolvedValue([attempt({ outcome: 'error', error: 'upstream timeout' })])
     const { body } = await status()
     expect(body['chain']).toEqual([expect.objectContaining({
       healthy: false,
@@ -164,11 +170,11 @@ describe('GET /v1/status fixed-wire projection', () => {
 
   it('keeps an in-flight physical attempt non-green without inventing a timeout', async () => {
     mocks.getSim.mockResolvedValue(sim('enabled'))
-    mocks.execute.mockResolvedValue([{
-      provider: 'openrouter', requested_model: 'model-a', run_config_digest: runDigest(),
-      outcome: 'pending', error: null,
-      ts: 1_767_323_045, completed_at: null,
-    }])
+    mocks.execute.mockResolvedValue([attempt({
+      outcome: 'pending',
+      started_at: new Date('2026-01-02T03:04:05.000Z'),
+      completed_at: null,
+    })])
     const { body } = await status()
     expect(body['chain']).toEqual([expect.objectContaining({
       healthy: false,
@@ -179,11 +185,7 @@ describe('GET /v1/status fixed-wire projection', () => {
 
   it('does not report an attempt from a previous model as current evidence', async () => {
     mocks.getSim.mockResolvedValue(sim('enabled'))
-    mocks.execute.mockResolvedValue([{
-      provider: 'openrouter', requested_model: 'model-b', run_config_digest: runDigest(),
-      outcome: 'ok', error: null,
-      ts: 1_767_323_045, completed_at: 1_767_323_046,
-    }])
+    mocks.execute.mockResolvedValue([attempt({ requested_model: 'model-b' })])
     const { body } = await status()
     expect(body['chain']).toEqual([{
       name: 'openrouter',
@@ -195,11 +197,7 @@ describe('GET /v1/status fixed-wire projection', () => {
 
   it('does not report provider evidence from a previous run configuration', async () => {
     mocks.getSim.mockResolvedValue(sim('enabled'))
-    mocks.execute.mockResolvedValue([{
-      provider: 'openrouter', requested_model: 'model-a',
-      run_config_digest: 'f'.repeat(64), outcome: 'ok', error: null,
-      ts: 1_767_323_045, completed_at: 1_767_323_046,
-    }])
+    mocks.execute.mockResolvedValue([attempt({ run_config_digest: 'f'.repeat(64) })])
     const { body } = await status()
     expect(body['chain']).toEqual([{
       name: 'openrouter',

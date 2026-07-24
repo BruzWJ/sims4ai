@@ -9,6 +9,7 @@ from ai_sim_mod import dispatch_coordinator, http_client, life_actions, queued_a
 from .test_tool_executor import (
     _current_fence,
     _drain,
+    _enqueue_result,
     _runtime,
     _sim_info,
     _SimInstance,
@@ -85,11 +86,7 @@ def test_unobservable_push_is_killed_and_cannot_run_its_operation(monkeypatch):
         def push_super_affordance(
                 self, _affordance, _target, _context, **parameters):
             self.pushed = UnobservableInteraction(parameters)
-            return types.SimpleNamespace(
-                test_result=True,
-                execute_result=True,
-                interaction=self.pushed,
-            )
+            return _enqueue_result(True, self.pushed)
 
     sim = UnobservableSim([])
     mutations = []
@@ -105,6 +102,47 @@ def test_unobservable_push_is_killed_and_cannot_run_its_operation(monkeypatch):
     assert mutations == []
     assert sim.pushed.killed is True
     assert queued_actions._OPERATION_KEY not in sim.pushed.interaction_parameters
+
+
+def test_one_resolver_reads_the_queued_interaction_off_the_enqueue_result():
+    """Both push paths share this one reader, so no two call sites can disagree again."""
+    interaction = object()
+    pushed = _enqueue_result(True, interaction)
+
+    # The engine's own accessor and the nested field are two paths to ONE value — which is why
+    # the two push paths could disagree for so long without either looking wrong.
+    assert pushed.interaction is pushed.execute_result.interaction
+    assert queued_actions._pushed_interaction(pushed) is interaction
+
+    # A push that enqueued nothing yields no interaction rather than a stray truthy handle.
+    assert queued_actions._pushed_interaction(_enqueue_result(False)) is None
+    # An object that cannot answer at all degrades to None instead of raising on the sim thread.
+    assert queued_actions._pushed_interaction(types.SimpleNamespace(
+        test_result=True, execute_result=True,
+    )) is None
+
+
+def test_capability_push_without_a_resolvable_interaction_is_never_acted(monkeypatch):
+    _runtime(monkeypatch)
+
+    class OpaqueSim(_SimInstance):
+        def push_super_affordance(self, *_args, **_kwargs):
+            return types.SimpleNamespace(test_result=True, execute_result=True)
+
+    mutations = []
+
+    result = queued_actions.push_capability(
+        OpaqueSim([]),
+        lambda: mutations.append("ran") or {"status": "acted"},
+        False,
+        lambda current: current(),
+    )
+
+    assert result == {
+        "status": "failed",
+        "error": "unobserved capability interaction could not be removed",
+    }
+    assert mutations == []
 
 
 def test_pipeline_exit_clears_an_operation_that_never_ran(monkeypatch):

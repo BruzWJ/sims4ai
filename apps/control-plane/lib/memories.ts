@@ -1,18 +1,20 @@
 /**
- * MEMORY — what the Sim did and what happened, across its life. The time-sensitive counterpart to
- * the soul (personality, not time-sensitive).
+ * MEMORY — everything the Sim has written about its own past and self.
  *
- * Two kinds of row in `sim.memory`, both model-written:
+ * Three kinds of row in `memory`, all model-written:
  *   'period' — one summary of a configured memory window.
  *   'stage'  — one lossy summary of a whole life stage, written on age-up. The compression is the
  *              intended forgetting: small things fade, only what the Sim would still carry remains.
+ *   'soul'   — one revision of the Sim's understanding of itself. Not time-sensitive like the
+ *              other two, so it is never part of the memories block; the CURRENT soul is simply
+ *              the newest valid soul row, which the one ordered scan below yields for free.
  *
  * The current unflushed stream is NOT here — it is RECENT LIFE (lib/recent-life.ts), rebuilt
- * from the durable sim.decision_log every turn. This file is only the compressed older past.
+ * from the durable `decision` journal every turn. This file is only the compressed older past.
  *
  * Mirrors recent-life.ts: query + pure selectors + formatter, side by side. The table is tiny
- * (a small number of periods + ≤6 stages), so every consumer fetches all rows for the Sim and
- * filters in TypeScript — one SQL shape, no fragile array binding.
+ * (a small number of periods + ≤6 stages + the soul's revisions), so every consumer fetches all
+ * rows for the Sim and filters in TypeScript — one SQL shape, no fragile array binding.
  */
 import { sql } from 'drizzle-orm'
 
@@ -27,6 +29,7 @@ interface MemoryBase {
 export type MemoryRow =
   | (MemoryBase & { kind: 'period'; period: number })
   | (MemoryBase & { kind: 'stage'; period: null })
+  | (MemoryBase & { kind: 'soul'; period: null })
 
 /** How the Sim refers to a past stage of its own life — never a game term. */
 export const STAGE_PHRASE: Record<MemoryStage, string> = {
@@ -41,13 +44,13 @@ export const STAGE_PHRASE: Record<MemoryStage, string> = {
 
 const ordOf = (stage: string): number => (MEMORY_STAGES as readonly string[]).indexOf(stage)
 
-/** Every memory row for a Sim, oldest first. */
+/** Every memory row for a Sim, oldest first — soul revisions included. */
 export async function loadMemories(
   db: Db, scope: { playerId: string; simId: string },
 ): Promise<MemoryRow[]> {
   const rows = await db.execute(sql`
     SELECT kind, stage, body, period, abs_ticks
-    FROM sim.memory
+    FROM memory
     WHERE player_id = ${scope.playerId} AND sim_id = ${scope.simId} AND valid = true
     ORDER BY id ASC`)
   return (rows as unknown as {
@@ -57,24 +60,24 @@ export async function loadMemories(
     period: number | null
     abs_ticks: number | string
   }[]).map((r) => {
-    if (r.kind !== 'period' && r.kind !== 'stage') {
-      throw new TypeError(`invalid sim.memory kind: ${r.kind}`)
+    if (r.kind !== 'period' && r.kind !== 'stage' && r.kind !== 'soul') {
+      throw new TypeError(`invalid memory kind: ${r.kind}`)
     }
     if (!(MEMORY_STAGES as readonly string[]).includes(r.stage)) {
-      throw new TypeError(`invalid sim.memory stage: ${r.stage}`)
+      throw new TypeError(`invalid memory stage: ${r.stage}`)
     }
     const stage = r.stage as MemoryStage
     if (typeof r.abs_ticks !== 'number'
         && (typeof r.abs_ticks !== 'string' || !/^\d+$/.test(r.abs_ticks))) {
-      throw new TypeError(`invalid sim.memory abs_ticks: ${r.abs_ticks}`)
+      throw new TypeError(`invalid memory abs_ticks: ${r.abs_ticks}`)
     }
     const absTicks = Number(r.abs_ticks)
     if (!Number.isSafeInteger(absTicks) || absTicks < 0) {
-      throw new TypeError(`invalid sim.memory abs_ticks: ${r.abs_ticks}`)
+      throw new TypeError(`invalid memory abs_ticks: ${r.abs_ticks}`)
     }
-    if (r.kind === 'stage') {
-      if (r.period !== null) throw new TypeError('stage memory must not have a period')
-      return { kind: 'stage', stage, body: r.body, period: null, absTicks }
+    if (r.kind === 'stage' || r.kind === 'soul') {
+      if (r.period !== null) throw new TypeError(`${r.kind} memory must not have a period`)
+      return { kind: r.kind, stage, body: r.body, period: null, absTicks }
     }
     if (typeof r.period !== 'number' || !Number.isSafeInteger(r.period) || r.period <= 0) {
       throw new TypeError(`invalid period memory period: ${r.period}`)
@@ -92,6 +95,15 @@ export const periodMemories = (rows: readonly MemoryRow[]): PeriodMemory[] =>
 export const stageMemories = (rows: readonly MemoryRow[]): StageMemory[] =>
   rows.filter((r): r is StageMemory => r.kind === 'stage')
     .sort((a, b) => ordOf(a.stage) - ordOf(b.stage))
+
+/**
+ * The Sim's current soul, or `''` if it has never reflected.
+ *
+ * The rows arrive in id order, so the newest valid soul revision is the last one — and a save
+ * reload that invalidated a discarded future automatically restores the revision before it.
+ */
+export const currentSoul = (rows: readonly MemoryRow[]): string =>
+  rows.filter((r) => r.kind === 'soul').at(-1)?.body ?? ''
 
 /** This stage's period rows — the raw material a stage summary compresses. */
 export const periodMemoriesForStage = (
@@ -122,12 +134,12 @@ export function currentStageView(
   return [...stages, ...periods]
 }
 
-/** Render memory rows for a prompt. Empty bodies drop out. */
+/** Render memory rows for a prompt. Empty bodies and soul revisions drop out. */
 export function formatMemories(rows: readonly MemoryRow[]): string {
   return rows
     .map((r) => {
       const b = r.body.trim()
-      if (b === '') return null
+      if (b === '' || r.kind === 'soul') return null
       if (r.kind === 'stage') return `When you were ${STAGE_PHRASE[r.stage]}: ${b}`
       return `[period ${r.period}] ${b}`
     })

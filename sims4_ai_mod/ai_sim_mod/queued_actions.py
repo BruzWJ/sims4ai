@@ -189,10 +189,23 @@ def capability_viable(sim, context):
     )
 
 
-def _observe_finish(result, finished):
-    """Attach one self-removing observer to the interaction returned by a push."""
+def _pushed_interaction(pushed):
+    """The interaction EA queued for a push, off the one enqueue result both paths get.
+
+    `aop.test_and_execute(context)` — which `Sim.push_super_affordance` also returns — yields an
+    `EnqueueResult(test_result, execute_result)`. Per the shipped `event_testing.results`, that
+    class exposes an `interaction` PROPERTY delegating to `execute_result.interaction`, so the
+    accessor and the nested field are two paths to ONE value. Reading the accessor is the engine's
+    own idiom; `execute_result` stays purely the success flag the callers gate on before this runs.
+    getattr's default also absorbs the AttributeError the property raises when nothing was queued,
+    so an unresolvable push degrades to None instead of raising on the sim thread.
+    """
+    return getattr(pushed, "interaction", None)
+
+
+def _observe_finish(interaction, finished):
+    """Attach one self-removing observer to the interaction a push queued."""
     try:
-        interaction = getattr(result, "interaction", None)
         register = getattr(interaction, "register_on_finishing_callback", None)
         unregister = getattr(interaction, "unregister_on_finishing_callback", None)
         if interaction is None or not callable(register) or not callable(unregister):
@@ -215,15 +228,17 @@ def _observe_finish(result, finished):
         return False
 
 
-def _observe_native_finish(result, dispatch_id, zone_generation):
+def _observe_native_finish(interaction, dispatch_id, zone_generation):
     """Report one native interaction's authoritative finishing state."""
     try:
         from interactions.interaction_finisher import FinishingType
     except Exception:
         return False
 
-    def _finished(interaction):
-        natural = getattr(interaction, "finishing_type", None) == FinishingType.NATURAL
+    def _finished(finished_interaction):
+        natural = getattr(
+            finished_interaction, "finishing_type", None
+        ) == FinishingType.NATURAL
 
         def _report():
             if natural:
@@ -233,7 +248,7 @@ def _observe_native_finish(result, dispatch_id, zone_generation):
 
         game_thread.submit(_report, generation=zone_generation)
 
-    return _observe_finish(result, _finished)
+    return _observe_finish(interaction, _finished)
 
 
 def _kill(interaction):
@@ -250,9 +265,8 @@ def _kill(interaction):
     )
 
 
-def _disarm_capability(result):
+def _disarm_capability(interaction):
     """Remove the private payload before killing a capability queue element."""
-    interaction = getattr(result, "interaction", None)
     if interaction is None:
         return False
     try:
@@ -266,18 +280,15 @@ def _disarm_capability(result):
     return removed or killed
 
 
-def push_native(
-        sim_info, sim, affordance, target, parameters, dispatch_id, label, preempt,
+def push_exact_aop(
+        sim_info, sim, aop, dispatch_id, label, preempt,
         generation, control_epoch, execute_current, pick=None, group_id=None):
-    """Test and push one discovered game-authored affordance through the Sim."""
-    parameters = dict(parameters)
+    """Execute one retained game-authored AOP without reconstructing its bindings."""
     context = interaction_context(
         sim, preempt, pick=pick, group_id=group_id,
     )
     if context is None:
         return _result("unavailable")
-    if not _exact_test(sim, affordance, target, context, parameters):
-        return _result("gone")
 
     if game_thread.generation() != generation:
         return _result("unavailable")
@@ -286,9 +297,7 @@ def push_native(
         return _result("failed", "dispatch is already registered")
     try:
         pushed = execute_current(
-            lambda: sim.push_super_affordance(
-                affordance, target, context, **parameters
-            )
+            lambda: aop.test_and_execute(context)
         )
     except Exception:
         dispatch_coordinator.abandon(dispatch_id)
@@ -299,9 +308,10 @@ def push_native(
     if not getattr(pushed, "execute_result", False):
         dispatch_coordinator.abandon(dispatch_id)
         return _result("failed")
-    if not _observe_native_finish(pushed, dispatch_id, generation):
+    interaction = _pushed_interaction(pushed)
+    if not _observe_native_finish(interaction, dispatch_id, generation):
         dispatch_coordinator.abandon(dispatch_id)
-        if not _kill(getattr(pushed, "interaction", None)):
+        if not _kill(interaction):
             return _result(
                 "failed",
                 "unobserved queued interaction could not be removed",
@@ -351,19 +361,20 @@ def push_capability(sim, operation, preempt, execute_current):
         return _result("gone")
     if not getattr(pushed, "execute_result", False):
         return _result("failed")
-    if not completion.bind_cancel(lambda: _disarm_capability(pushed)):
-        if not _disarm_capability(pushed):
+    interaction = _pushed_interaction(pushed)
+    if not completion.bind_cancel(lambda: _disarm_capability(interaction)):
+        if not _disarm_capability(interaction):
             return _result(
                 "failed",
                 "unbound capability interaction could not be removed",
             )
         return _result("failed", "capability completion could not be bound")
     if not _observe_finish(
-            pushed,
+            interaction,
             lambda _interaction: completion.settle(
                 _result("failed", "capability finished without an operation result")
             )):
-        if not _disarm_capability(pushed):
+        if not _disarm_capability(interaction):
             return _result(
                 "failed",
                 "unobserved capability interaction could not be removed",

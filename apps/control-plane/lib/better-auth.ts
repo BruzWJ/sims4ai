@@ -15,21 +15,19 @@
  * Both paths land on the SAME id, because a Sim configured by a human in the UI has to be the
  * same Sim the mod's key is allowed to drive:
  *
- *       auth.user.id  ═══  auth.apikey.reference_id  ═══  sim.config.user_id
- *          (canonical)        (written at mint)             (ownership)
+ *       auth_user.id  ═══  auth_api_key.reference_id  ═══  player.user_id  ═══  sim.user_id
+ *          (canonical)          (written at mint)            (ownership)
  *
- * All three columns live in one database, and the middle one is written by the same call that
- * creates the key. There is nothing to keep in step by hand.
- *
- * There is deliberately no FK from `sim.config.user_id` to `auth.user.id`: API-key ownership is
- * established before roster registration, and auth-account retirement is a separate policy.
+ * Every one of those columns lives in one schema and every arrow is a real foreign key, so there
+ * is nothing to keep in step by hand. Retiring an account that still owns a game install is
+ * RESTRICTed rather than cascaded: releasing its players is a deliberate act.
  */
 import { apiKey } from '@better-auth/api-key'
 import { betterAuth } from 'better-auth'
 import { drizzleAdapter } from 'better-auth/adapters/drizzle'
 import { nextCookies } from 'better-auth/next-js'
 
-import { authSchema, db } from '../../../packages/db/index'
+import { authTables, db } from '../../../packages/db/index'
 
 /**
  * REQUIRED, like DATABASE_URL. better-auth falls back to a well-known development default
@@ -50,10 +48,10 @@ if (!authBaseUrl) {
 export const auth = betterAuth({
   appName: 'sims4ai control plane',
 
-  // Same Postgres as everything else. The adapter is handed `authSchema.authTables` explicitly because it
+  // Same Postgres as everything else. The adapter is handed `authTables` explicitly because it
   // otherwise falls back to `db._.fullSchema`, and `db` was built from db/schema.ts, which does
-  // not define these four tables.
-  database: drizzleAdapter(db, { provider: 'pg', schema: authSchema.authTables }),
+  // not define these five tables.
+  database: drizzleAdapter(db, { provider: 'pg', schema: authTables }),
 
   // Signs session tokens. better-auth falls back to a well-known development default when this
   // is unset and THROWS in production — which is the behaviour we want: a hosted deployment must
@@ -77,13 +75,13 @@ export const auth = betterAuth({
   },
 
   plugins: [
-    /** The mod's credential; `apikey.referenceId` is the owning `auth.user.id`. */
+    /** The mod's credential; `apikey.referenceId` is the owning `auth_user.id`. */
     apiKey({
       // No `apiKeyHeaders`. This plugin's own header extraction is unused — `resolveTenant()`
       // reads the one header the mod sends (`X-API-Key`) and calls `verifyApiKey` with the
       // value. Configuring header names here as well listed two MORE names, neither of which the
       // mod sends, so it looked like the source of truth while being dead configuration.
-      // Rate limiting is the SERVER's job here, per Sim, in `sim.config.min_response_interval_s`
+      // Rate limiting is the SERVER's job here, per Sim, in `sim.min_response_interval_s`
       // and `max_llm_calls_per_hour` — both of which are experimental variables recorded in the
       // run identity. A second, invisible limiter at the key layer would silently shape results.
       rateLimit: { enabled: false },

@@ -53,13 +53,6 @@ export const actDispatchSchema = z.strictObject({
 })
 export type ActDispatch = z.infer<typeof actDispatchSchema>
 
-/** The one result vocabulary shared by every owner behind the public `act` contract. */
-export const actResultSchema = z.strictObject({
-  status: z.enum(['acted', 'failed', 'gone', 'unavailable']),
-  error: z.string().max(200).optional(),
-})
-export type ActResult = z.infer<typeof actResultSchema>
-
 export function createActDispatch(
   actionId: string,
   reason: string,
@@ -105,12 +98,61 @@ export function hasAvailableActions(actions: AvailableActions): boolean {
   return actions.dynamic.entries.length > 0 || actions.life.entries.length > 0
 }
 
+/** All a denylist decision reads, and all every enumeration source has in common. */
+interface ScreenableAction {
+  label: string
+  category: string
+}
+
+const BLOCKED_LABEL_RE =
+  /\b(die|death|kill|murder|reset\s*(sim|object)?|delete|motherlode|rosebud|kaching|cheat|debug|set\s*money|money\s*cheat|age\s*up|set\s*age|make\s*(a\s*)?ghost|resurrect|possess|add\s*to\s*(active\s*)?family)\b/i
+const BLOCKED_BRAND_STEMS = [
+  'wicked', 'mccc', 'mccommand', 'mastercontroller', 'nisa', 'sacrificial',
+  'testingcheats', 'cheatcode', 'basemental',
+] as const
+const BLOCKED_CATEGORY_SUBSTR = ['debug', 'cheat', 'admin', 'developer'] as const
+
+export function isBlocked(
+  action: ScreenableAction,
+  extraPatterns: readonly string[] = [],
+): boolean {
+  const text = `${action.label} ${action.category}`.toLowerCase()
+  if (BLOCKED_LABEL_RE.test(text)) return true
+  const compact = text.replace(/[^a-z0-9]/g, '')
+  if (BLOCKED_BRAND_STEMS.some((stem) => compact.includes(stem))) return true
+  if (BLOCKED_CATEGORY_SUBSTR.some((part) => action.category.toLowerCase().includes(part)))
+    return true
+  return extraPatterns.some((pattern) => pattern !== '' && text.includes(pattern.toLowerCase()))
+}
+
+/**
+ * The one denylist choke point: nothing any source enumerated reaches owner policy unscreened.
+ *
+ * Branches are screened by iteration, never by name, so a source added to the wire contract later
+ * is filtered by construction — there is no per-source call to forget.
+ */
+export function screenAvailableActions(
+  available: AvailableActions,
+  blockedPatterns: readonly string[],
+): { screened: AvailableActions; offered: number; blocked: number } {
+  let offered = 0
+  let kept = 0
+  const screened = Object.fromEntries(Object.entries(available).map(([source, branch]) => {
+    const entries = (branch.entries as readonly ScreenableAction[])
+      .filter((entry) => !isBlocked(entry, blockedPatterns))
+    offered += branch.entries.length
+    kept += entries.length
+    return [source, { ...branch, entries }]
+  })) as AvailableActions
+  return { screened, offered, blocked: offered - kept }
+}
+
 /**
  * Preserve owner policy until both branches have been projected to the neutral agent contract.
  *
- * Dynamic actions alone are denylisted, motive-ranked, and eligible for survival fallback. Life
- * actions remain untouched by those policies. Callers receive no owner tag or owner-specific
- * branch to inspect.
+ * Every source is denylisted first. Only motive ranking and survival fallback stay dynamic-owned;
+ * life actions remain untouched by those. Callers receive no owner tag or owner-specific branch
+ * to inspect.
  */
 export function prepareAvailableActions(
   available: AvailableActions,
@@ -118,25 +160,20 @@ export function prepareAvailableActions(
   options: DynamicActionScoreOptions,
   blockedPatterns: readonly string[],
 ): PreparedAvailableActions {
-  const dynamic = prepareDynamicActions(
-    available.dynamic.entries,
-    needs,
-    options,
-    blockedPatterns,
-  )
-  const fallback = bestAction(dynamic.survival, needs, options)
+  const { screened, offered, blocked } = screenAvailableActions(available, blockedPatterns)
+  const fallback = bestAction(screened.dynamic.entries, needs, options)
   return {
     actions: [
-      ...dynamic.actions,
-      ...prepareLifeActions(available.life.entries),
+      ...prepareDynamicActions(screened.dynamic.entries, needs, options),
+      ...prepareLifeActions(screened.life.entries),
     ],
     fallback: fallback === null ? null : actionDescriptor(fallback),
     health: combinedActionHealth(available.dynamic.health, available.life.health),
     unavailableReasons: [available.dynamic.health, available.life.health]
       .filter((ownerHealth) => ownerHealth.status === 'unavailable')
       .flatMap((ownerHealth) => ownerHealth.reasons),
-    offered: dynamic.offered + available.life.entries.length,
-    blocked: dynamic.blocked,
+    offered,
+    blocked,
   }
 }
 

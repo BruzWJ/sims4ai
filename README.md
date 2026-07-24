@@ -27,7 +27,6 @@ bun install
 cp .env.example .env
 bun run db:up        # PostgreSQL 18 in Docker
 bun run db:migrate
-bun run db:provision:arena
 bun run dev          # http://localhost:8765
 ```
 

@@ -1,247 +1,209 @@
-import { randomUUID } from 'node:crypto'
-
+/**
+ * The ledger primitives, against the real database.
+ *
+ * These are the statements the whole request path is built out of, and every property asserted
+ * here is one that only Postgres can hold: an exact per-hour cap under concurrency, an exact
+ * lifetime spend in decimal, exactly-once journalling under concurrent delivery, and the
+ * execution fence that refuses every one of them the moment control moves on.
+ */
 import { sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import postgres from 'postgres'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import type { Db, ExecutionFence } from '../../../../packages/db/index'
+import type { Db, ExecutionFence, LlmCallResult } from '../../../../packages/db/index'
 import {
+  beginLlmCall,
   claim,
+  configDigest,
   consecutiveSameAction,
   ExecutionRevokedError,
-  finishLlmAttempt,
+  finishLlmCall,
+  insertDecision,
   lifetimeSpend,
-  noteDecision,
+  llmCallsLastHour,
   recentActionIds,
   recordModHealth,
-  scopeKey,
-  tryBeginLlmAttempt,
+  resolveRun,
+  runIdentity,
   type Scope,
 } from '../../../../packages/db/index'
-import { configDigest } from '../recording/run'
 import { admittedFence } from './capture-test'
-import { testDbUrl } from './test-db'
+import { resetPlayers, resetUsers, seedSim, testDbUrl } from './test-db'
 
 describe('operational model-call counter (postgres)', () => {
   const client = postgres(testDbUrl(), { max: 4 })
   const db = drizzle(client) as Db
-  const scope: Scope = [`counter-${process.pid}-${Date.now()}`, '1']
-  const researchSimUid = randomUUID()
+  const prefix = `counter-${process.pid}-${Date.now()}`
+  const userId = `${prefix}-owner`
+  const scope: Scope = [`${prefix}-player`, '1']
   let fence: ExecutionFence
-  const attempt = (retryOrdinal = 1, overrides: Record<string, string> = {}) => ({
+  let runId = ''
+
+  const identity = runIdentity({
     provider: 'openrouter',
     model: 'model-a',
-    providerConfigDigest: 'a'.repeat(64),
-    runConfigDigest: configDigest({
-      provider: 'openrouter',
-      model: 'model-a',
-      params: {},
-      codeVersion: null,
-    }),
-    retryOrdinal,
+    params: {},
+    codeVersion: null,
+  })
+  const request = (overrides: Record<string, string> = {}) => ({
+    runId,
+    provider: 'openrouter',
+    requestedModel: 'model-a',
     ...overrides,
   })
-  type CounterRow = {
-    attempt_id: string
-    scope: string
-    ts: number
-  }
-  type ProviderHealthRow = {
-    attempt_id: string
+  const settled = (overrides: Partial<LlmCallResult> = {}): LlmCallResult => ({
+    servedModel: 'openrouter/model-a',
+    generationId: null,
+    finishReason: 'stop',
+    latencyMs: 12,
+    promptTokens: 10,
+    completionTokens: 5,
+    reasoningTokens: 0,
+    cachedPromptTokens: 0,
+    totalTokens: 15,
+    costUsd: null,
+    rawUsage: null,
+    responseText: null,
+    reasoningText: null,
+    ...overrides,
+  })
+
+  interface AttemptRow {
+    id: string
     provider: string
     requested_model: string
-    provider_config_digest: string
-    run_config_digest: string
+    served_model: string | null
     outcome: string
     error: string | null
-    completed_at: number | null
+    cost_usd: string | null
+    completed_at: Date | null
   }
-  const counterRows = async () =>
+  const attempts = async () =>
     (await db.execute(sql`
-    SELECT id::text AS attempt_id, scope, ts
-    FROM sim.llm_call WHERE scope = ${scopeKey(scope)}
-    ORDER BY id`)) as unknown as CounterRow[]
-  const providerHealth = async () =>
-    (await db.execute(sql`
-      SELECT attempt_id::text, provider, requested_model, provider_config_digest,
-             run_config_digest, outcome, error, completed_at
-      FROM sim.provider_attempt
-      WHERE scope = ${scopeKey(scope)}`)) as unknown as ProviderHealthRow[]
+      SELECT id::text, provider, requested_model, served_model, outcome, error,
+             cost_usd, completed_at
+      FROM llm_call
+      WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
+      ORDER BY id`)) as unknown as AttemptRow[]
 
   beforeEach(async () => {
-    await db.execute(sql`
-      INSERT INTO sim.config (user_id, player_id, sim_id, status, model)
-      VALUES ('counter-owner', ${scope[0]}, ${scope[1]}, 'enabled', 'model-a')`)
-    await db.execute(sql`
-      INSERT INTO research.sim (sim_uid, player_id, sim_id)
-      VALUES (${researchSimUid}::uuid, ${scope[0]}, ${scope[1]})`)
-    fence = await admittedFence(db, 'counter-owner', scope, 0)
+    await resetPlayers(db, `${prefix}%`)
+    await seedSim(db, userId, scope, { status: 'enabled', model: 'model-a' })
+    fence = await admittedFence(db, userId, scope, 0)
+    runId = await resolveRun(db, scope, identity)
   })
 
-  afterEach(async () => {
-    await db.execute(sql`
-      DELETE FROM research.llm_call WHERE sim_uid = ${researchSimUid}::uuid`)
-    await db.execute(sql`
-      DELETE FROM research.sim WHERE sim_uid = ${researchSimUid}::uuid`)
-    await db.execute(sql`DELETE FROM sim.provider_attempt WHERE scope = ${scopeKey(scope)}`)
-    await db.execute(sql`DELETE FROM sim.llm_call WHERE scope = ${scopeKey(scope)}`)
-    await db.execute(sql`DELETE FROM sim.decision_log WHERE scope = ${scopeKey(scope)}`)
-    await db.execute(sql`DELETE FROM sim.dedupe WHERE scope = ${scopeKey(scope)}`)
-    await db.execute(sql`DELETE FROM sim.mod_health WHERE scope = ${scopeKey(scope)}`)
-    await db.execute(sql`
-      DELETE FROM sim.ingress_receipt
-      WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}`)
-    await db.execute(sql`
-      DELETE FROM sim.config WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}`)
-    await db.execute(sql`DELETE FROM sim.capture_session WHERE player_id = ${scope[0]}`)
-  })
+  afterEach(async () => { await resetPlayers(db, `${prefix}%`) })
 
   afterAll(async () => {
+    await resetPlayers(db, `${prefix}%`)
+    await resetUsers(db, `${prefix}%`)
     await client.end()
   })
 
   it('admits every physical attempt against the exact cap, including a logical retry', async () => {
-    await expect(tryBeginLlmAttempt(db, fence, 1, attempt())).resolves.toMatch(/^[1-9]\d*$/)
-    await expect(tryBeginLlmAttempt(db, fence, 1, attempt(2))).resolves.toBeNull()
+    await expect(beginLlmCall(db, fence, 1, request())).resolves.toMatch(/^[1-9]\d*$/)
+    // A retry is a second PHYSICAL attempt and must count as one — ARCHITECTURE.md §6/§7.
+    await expect(beginLlmCall(db, fence, 1, request())).resolves.toBeNull()
+    await expect(llmCallsLastHour(db, scope)).resolves.toBe(1)
   })
 
   it('serializes concurrent attempts at the exact cap', async () => {
-    const claims = await Promise.all(Array.from({ length: 8 }, () => tryBeginLlmAttempt(db, fence, 3, attempt())))
+    const claims = await Promise.all(
+      Array.from({ length: 8 }, () => beginLlmCall(db, fence, 3, request())),
+    )
 
     expect(claims.filter(Boolean)).toHaveLength(3)
+    await expect(llmCallsLastHour(db, scope)).resolves.toBe(3)
   })
 
-  it('keeps only timestamp counters and replaces current requested-provider health', async () => {
-    for (const field of ['providerConfigDigest', 'runConfigDigest'] as const) {
-      await expect(tryBeginLlmAttempt(db, fence, 3, attempt(1, { [field]: 'z'.repeat(64) }))).rejects.toThrow()
-    }
-    const first = await tryBeginLlmAttempt(db, fence, 3, attempt(1))
+  it('settles exactly one attempt once, and leaves a newer attempt untouched', async () => {
+    const first = await beginLlmCall(db, fence, 3, request())
     expect(first).toMatch(/^[1-9]\d*$/)
     await expect(
-      finishLlmAttempt(db, scope, first!, { outcome: 'ok' }),
+      finishLlmCall(db, scope, first!, { outcome: 'ok', result: settled() }),
     ).resolves.toBe(true)
+    // The row is no longer `pending`, so a late duplicate settlement changes nothing.
     await expect(
-      finishLlmAttempt(db, scope, first!, {
-        outcome: 'error',
-        error: 'late duplicate',
-      }),
+      finishLlmCall(db, scope, first!, { outcome: 'error', error: 'late duplicate' }),
     ).resolves.toBe(false)
-    expect(await providerHealth()).toEqual([
+
+    const second = await beginLlmCall(db, fence, 3, request({ requestedModel: 'model-b' }))
+    expect(second).toMatch(/^[1-9]\d*$/)
+    await expect(
+      finishLlmCall(db, scope, second!, { outcome: 'error', error: 'upstream timeout' }),
+    ).resolves.toBe(true)
+
+    expect(await attempts()).toEqual([
       expect.objectContaining({
-        attempt_id: first,
+        id: first,
         provider: 'openrouter',
         requested_model: 'model-a',
-        provider_config_digest: 'a'.repeat(64),
+        served_model: 'openrouter/model-a',
         outcome: 'ok',
         error: null,
       }),
-    ])
-
-    const second = await tryBeginLlmAttempt(
-      db,
-      fence,
-      3,
-      attempt(2, {
-        model: 'model-b',
-        providerConfigDigest: 'c'.repeat(64),
-        runConfigDigest: 'd'.repeat(64),
-      }),
-    )
-    expect(second).toMatch(/^[1-9]\d*$/)
-    expect(await counterRows()).toEqual([
-      expect.objectContaining({ attempt_id: first, scope: scopeKey(scope) }),
-      expect.objectContaining({ attempt_id: second, scope: scopeKey(scope) }),
-    ])
-    expect(await providerHealth()).toEqual([
       expect.objectContaining({
-        attempt_id: second,
+        id: second,
         requested_model: 'model-b',
-        provider_config_digest: 'c'.repeat(64),
-        run_config_digest: 'd'.repeat(64),
-        outcome: 'pending',
-        error: null,
-        completed_at: null,
-      }),
-    ])
-    await expect(
-      finishLlmAttempt(db, scope, first!, {
-        outcome: 'error',
-        error: 'superseded completion',
-      }),
-    ).resolves.toBe(true)
-    expect(await providerHealth()).toEqual([
-      expect.objectContaining({ attempt_id: second, outcome: 'pending' }),
-    ])
-
-    await expect(
-      finishLlmAttempt(db, scope, second!, {
-        outcome: 'error',
-        error: 'upstream timeout',
-      }),
-    ).resolves.toBe(true)
-    expect(await providerHealth()).toEqual([
-      expect.objectContaining({
-        attempt_id: second,
+        served_model: null,
         outcome: 'error',
         error: 'upstream timeout',
       }),
     ])
   })
 
-  it('sums research cost across served models and exact-adds unflushed decision costs once', async () => {
-    const flushedA = randomUUID()
-    const flushedB = randomUUID()
-    const unflushed = randomUUID()
-    await db.execute(sql`
-      INSERT INTO research.llm_call
-        (call_uid, ts, run_id, sim_uid, decision_uid, model, cost_usd)
-      VALUES
-        (${randomUUID()}::uuid, now(), ${randomUUID()}::uuid, ${researchSimUid}::uuid,
-         ${flushedA}::uuid, 'served/model-a', 0.002),
-        (${randomUUID()}::uuid, now(), ${randomUUID()}::uuid, ${researchSimUid}::uuid,
-         ${flushedB}::uuid, 'served/model-b', 0.003)`)
+  it('sums exact lifetime spend across served models, in decimal', async () => {
+    for (const [model, cost] of [['served/model-a', '0.002'], ['served/model-b', '0.003']] as const) {
+      const id = await beginLlmCall(db, fence, 8, request())
+      await finishLlmCall(db, scope, id!, {
+        outcome: 'ok',
+        result: settled({ servedModel: model, costUsd: cost }),
+      })
+    }
+    // Exact strings the whole way: 0.002 + 0.003 through a float is 0.005000000000000001.
+    await expect(lifetimeSpend(db, scope)).resolves.toBe('0.005')
 
-    await expect(lifetimeSpend(db, scope, {})).resolves.toBe('0.005')
-    await expect(lifetimeSpend(db, scope, {
-      [flushedA]: '0.002',
-      [unflushed]: '0.004',
-    })).resolves.toBe('0.009')
+    // A failed attempt costs nothing and must not be invented into the total.
+    const failed = await beginLlmCall(db, fence, 8, request())
+    await finishLlmCall(db, scope, failed!, { outcome: 'error', error: 'upstream timeout' })
+    await expect(lifetimeSpend(db, scope)).resolves.toBe('0.005')
   })
 
   it('journals one witnessed-autonomy act idempotently under concurrent delivery', async () => {
     const record = {
-      eventId: 'autonomy-event',
-      source: 'witnessed_autonomy',
+      outcome: 'act' as const,
       idempotencyKey: 'witnessed_autonomy:autonomy-event',
-      trigger: 'a'.repeat(64),
+      causedBy: 'a'.repeat(64),
       actionId: 'a'.repeat(64),
       actionLabel: 'Serve dinner',
-      usedLlm: false,
       absTicks: 123,
       simDay: 4,
       simHour: 18,
     }
-    await Promise.all(Array.from({ length: 8 }, () => noteDecision(db, fence, record)))
+    const ids = await Promise.all(
+      Array.from({ length: 8 }, () => insertDecision(db, fence, runId, record)),
+    )
+    // Exactly one insert wins; every other delivery is a retry, and a retry is a success.
+    expect(ids.filter((id) => id !== null)).toHaveLength(1)
 
     const rows = (await db.execute(sql`
-      SELECT source, idempotency_key, action_id, action_label, used_llm, abs_ticks
-      FROM sim.decision_log
-      WHERE scope = ${scopeKey(scope)}`)) as unknown as {
-      source: string
+      SELECT outcome, idempotency_key, action_id, action_label, abs_ticks::text
+      FROM decision
+      WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}`)) as unknown as {
+      outcome: string
       idempotency_key: string
       action_id: string
       action_label: string
-      used_llm: boolean
       abs_ticks: string
     }[]
     expect(rows).toEqual([
       {
-        source: 'witnessed_autonomy',
+        outcome: 'act',
         idempotency_key: 'witnessed_autonomy:autonomy-event',
         action_id: 'a'.repeat(64),
         action_label: 'Serve dinner',
-        used_llm: false,
         abs_ticks: '123',
       },
     ])
@@ -250,138 +212,131 @@ describe('operational model-call counter (postgres)', () => {
   it('includes life-management actions while keeping reflection outside action history', async () => {
     const eat = 'b'.repeat(64)
     const reward = 'c'.repeat(64)
-    await noteDecision(db, fence, {
-      source: 'act',
-      actionId: eat,
-      actionLabel: 'Eat Leftovers',
+    await insertDecision(db, fence, runId, {
+      outcome: 'act', actionId: eat, actionLabel: 'Eat Leftovers',
     })
-    await noteDecision(db, fence, {
-      source: 'act',
-      actionId: reward,
-      actionLabel: 'Claim Reward',
+    await insertDecision(db, fence, runId, {
+      outcome: 'act', actionId: reward, actionLabel: 'Claim Reward',
       description: 'I claim the reward.',
     })
-    await noteDecision(db, fence, {
-      source: 'reflection_aspiration',
-      trigger: 'reflect',
-    })
-    await noteDecision(db, fence, {
-      source: 'act',
-      actionId: eat,
-      actionLabel: 'Eat Leftovers',
+    // A reflection costs a model call and is a first-class outcome, but it named no action.
+    await insertDecision(db, fence, runId, { outcome: 'reflect', causedBy: 'reflect' })
+    await insertDecision(db, fence, runId, {
+      outcome: 'act', actionId: eat, actionLabel: 'Eat Leftovers',
     })
 
     await expect(recentActionIds(db, scope, 10)).resolves.toEqual([eat, reward, eat])
     await expect(consecutiveSameAction(db, scope, eat)).resolves.toBe(1)
   })
 
-  it('upserts the current operational mod-health snapshot synchronously', async () => {
-    expect(await recordModHealth(
-      db,
-      fence,
-      {
-        zone_generation: 4,
-        healthy: false,
-        components: {},
-        errors: ['state bus missing'],
-      },
-      false,
-      100,
-    )).toBe(true)
-    const newerFence = await admittedFence(db, 'counter-owner', scope, 0, {
+  it('excludes the server\'s own refusals from every clock that paces the Sim', async () => {
+    const acted = 'd'.repeat(64)
+    await insertDecision(db, fence, runId, {
+      outcome: 'act', actionId: acted, actionLabel: 'Read Book',
+    })
+    // A refusal gets a row so the record survives it, and paces nothing — LIVED_OUTCOMES.
+    for (const outcome of ['budget', 'no_lease', 'capacity', 'deadline'] as const) {
+      await insertDecision(db, fence, runId, { outcome, actionId: 'e'.repeat(64) })
+    }
+
+    await expect(recentActionIds(db, scope, 10)).resolves.toEqual([acted])
+    await expect(consecutiveSameAction(db, scope, acted)).resolves.toBe(1)
+  })
+
+  it('upserts the current generation-fenced mod-health snapshot in place', async () => {
+    expect(await recordModHealth(db, fence, runId, {
+      zone_generation: 4, healthy: false, components: {}, errors: ['state bus missing'],
+    }, false)).toBe(true)
+    const newerFence = await admittedFence(db, userId, scope, 0, {
       captureSessionId: fence.captureSessionId,
       captureSequence: '2',
     })
-    expect(await recordModHealth(
-      db,
-      newerFence,
-      {
-        zone_generation: 5,
-        healthy: true,
-        components: {},
-        errors: [],
-      },
-      true,
-      200,
-    )).toBe(true)
-    expect(await recordModHealth(
-      db,
-      fence,
-      {
-        zone_generation: 4,
-        healthy: false,
-        components: {},
-        errors: ['delayed request'],
-      },
-      false,
-      150,
-    )).toBe(false)
+    expect(await recordModHealth(db, newerFence, runId, {
+      zone_generation: 5, healthy: true, components: {}, errors: [],
+    }, true)).toBe(true)
+    // The earlier request is no longer the admitted one, so its delayed report is refused.
+    expect(await recordModHealth(db, fence, runId, {
+      zone_generation: 4, healthy: false, components: {}, errors: ['delayed request'],
+    }, false)).toBe(false)
 
     const rows = (await db.execute(sql`
-      SELECT event_id, zone_generation, healthy, snapshot, abs_ticks
-      FROM sim.mod_health WHERE scope = ${scopeKey(scope)}`)) as unknown as {
-      event_id: string
+      SELECT run_id::text, zone_generation, healthy, snapshot
+      FROM mod_health
+      WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}`)) as unknown as {
+      run_id: string
       zone_generation: number
       healthy: boolean
       snapshot: Record<string, unknown>
-      abs_ticks: string
     }[]
     expect(rows).toEqual([
       {
-        event_id: newerFence.requestId,
+        run_id: runId,
         zone_generation: 5,
         healthy: true,
-        snapshot: {
-          zone_generation: 5,
-          healthy: true,
-          components: {},
-          errors: [],
-        },
-        abs_ticks: '200',
+        snapshot: { zone_generation: 5, healthy: true, components: {}, errors: [] },
       },
     ])
   })
 
-  it('rejects every stale pre-lease mutation after control advances', async () => {
+  it('invalidates the run in the same statement that records an unhealthy runtime', async () => {
+    expect(await recordModHealth(db, fence, runId, {
+      zone_generation: 2, healthy: false, components: {}, errors: ['state bus missing'],
+    }, false)).toBe(true)
+
+    const rows = await db.execute(sql`
+      SELECT valid, invalid_reason FROM run WHERE run_id = ${runId}::uuid`) as {
+      valid: boolean
+      invalid_reason: string | null
+    }[]
+    expect(rows[0]).toEqual({ valid: false, invalid_reason: 'required_mod_runtime_unhealthy' })
+  })
+
+  it('rejects every stale positive mutation after control advances', async () => {
     await db.execute(sql`
-      UPDATE sim.config SET status = 'paused', control_epoch = 1
+      UPDATE sim SET status = 'paused', control_epoch = 1
       WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}`)
 
+    await expect(recordModHealth(db, fence, runId, {
+      zone_generation: 8, healthy: true, components: {}, errors: [],
+    }, true)).resolves.toBe(false)
     await expect(
-      recordModHealth(
-        db,
-        fence,
-        {
-          zone_generation: 8,
-          healthy: true,
-          components: {},
-          errors: [],
-        },
-        true,
-        300,
-      ),
-    ).resolves.toBe(false)
-    await expect(
-      noteDecision(db, fence, {
-        eventId: 'stale-decision',
-        source: 'witnessed_autonomy',
+      insertDecision(db, fence, runId, {
+        outcome: 'act',
         idempotencyKey: 'stale-decision',
+        actionId: 'f'.repeat(64),
       }),
     ).rejects.toBeInstanceOf(ExecutionRevokedError)
-    await expect(tryBeginLlmAttempt(db, fence, 3, attempt())).rejects.toBeInstanceOf(ExecutionRevokedError)
+    await expect(beginLlmCall(db, fence, 3, request()))
+      .rejects.toBeInstanceOf(ExecutionRevokedError)
     await expect(claim(db, 'stale-dedupe', fence)).resolves.toBe('revoked')
 
     const rows = (await db.execute(sql`
       SELECT
-        (SELECT count(*) FROM sim.mod_health WHERE scope = ${scopeKey(scope)})::int AS health,
-        (SELECT count(*) FROM sim.decision_log WHERE scope = ${scopeKey(scope)})::int AS decisions,
-        (SELECT count(*) FROM sim.dedupe WHERE scope = ${scopeKey(scope)})::int AS dedupe,
-        (SELECT count(*) FROM sim.llm_call WHERE scope = ${scopeKey(scope)})::int AS calls`)) as {
+        (SELECT count(*) FROM mod_health
+          WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]})::int AS health,
+        (SELECT count(*) FROM decision
+          WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]})::int AS decisions,
+        (SELECT count(*) FROM event_dedupe
+          WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]})::int AS dedupe,
+        (SELECT count(*) FROM llm_call
+          WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]})::int AS calls`)) as {
       health: number
       decisions: number
       dedupe: number
       calls: number
     }[]
     expect(rows[0]).toEqual({ health: 0, decisions: 0, dedupe: 0, calls: 0 })
+  })
+
+  it('returns the same run for the same configuration and a new one for a new model', async () => {
+    await expect(resolveRun(db, scope, identity)).resolves.toBe(runId)
+    const switched = await resolveRun(db, scope, runIdentity({
+      provider: 'openrouter', model: 'model-b', params: {}, codeVersion: null,
+    }))
+    expect(switched).not.toBe(runId)
+    // Switching back returns to the SAME run: the same configuration is the same condition.
+    await expect(resolveRun(db, scope, identity)).resolves.toBe(runId)
+    expect(configDigest({ provider: 'openrouter', model: 'model-b', params: {}, codeVersion: null }))
+      .toBe(identity.configDigest)
   })
 })

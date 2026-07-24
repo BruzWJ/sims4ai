@@ -4,7 +4,6 @@ import {
   db,
   decisionsThisSession,
   llmCallsLastHour,
-  scopeKey,
   type Scope,
 } from '../../../../../../packages/db/index'
 import { verifyOwnership } from '../../../../lib/auth'
@@ -68,7 +67,9 @@ export async function GET(req: Request): Promise<Response> {
         runConfigDigest,
       )]
 
-  const { getRecorder } = await import('../../../../lib/runtime')
+  // No `recording` block: there is no queue left to report the depth of. Every row this endpoint
+  // reads was written synchronously inside the turn that produced it, so `chain` and `live` ARE
+  // the recording health — a number that disagreed with them could no longer exist.
   return Response.json({
     chain,
     live: {
@@ -81,7 +82,6 @@ export async function GET(req: Request): Promise<Response> {
         llm_calls_last_hour: await llmCallsLastHour(db, scope),
       },
     },
-    recording: getRecorder().stats(),
   })
 }
 
@@ -91,10 +91,19 @@ interface AttemptRow {
   run_config_digest: string
   outcome: 'pending' | 'ok' | 'error'
   error: string | null
-  ts: number | string
-  completed_at: number | string | null
+  started_at: Date | string
+  completed_at: Date | string | null
 }
 
+/**
+ * The newest PHYSICAL attempt this Sim made, and whether it is evidence about the configuration
+ * the Sim is living under right now.
+ *
+ * The attempt row carries the provider and the model that was asked for; the run it belongs to
+ * carries the configuration digest. If any of the three disagrees with the current settings, the
+ * attempt is a fact about a configuration the human has since changed — reporting it would show a
+ * green light for a model that has never answered.
+ */
 async function providerStatus(
   scope: Scope,
   provider: string,
@@ -102,9 +111,12 @@ async function providerStatus(
   runConfigDigest: string,
 ) {
   const rows = await db.execute(sql`
-    SELECT provider, requested_model, run_config_digest, outcome, error, ts, completed_at
-    FROM sim.provider_attempt
-    WHERE scope = ${scopeKey(scope)}
+    SELECT call.provider, call.requested_model, run.config_digest AS run_config_digest,
+           call.outcome, call.error, call.started_at, call.completed_at
+    FROM llm_call AS call
+    JOIN run ON run.run_id = call.run_id
+    WHERE call.player_id = ${scope[0]} AND call.sim_id = ${scope[1]}
+    ORDER BY call.started_at DESC, call.id DESC
     LIMIT 1`) as unknown as AttemptRow[]
   const attempt = rows[0]
   if (attempt === undefined
@@ -126,9 +138,9 @@ async function providerStatus(
       : attempt.outcome === 'pending'
         ? 'provider attempt pending'
         : attempt.error ?? 'provider request failed',
-    observed_at: epochIso(attempt.completed_at ?? attempt.ts),
+    observed_at: iso(attempt.completed_at ?? attempt.started_at),
   }
 }
 
-const epochIso = (value: number | string): string =>
-  new Date(Number(value) * 1000).toISOString()
+const iso = (value: Date | string): string =>
+  value instanceof Date ? value.toISOString() : new Date(value).toISOString()

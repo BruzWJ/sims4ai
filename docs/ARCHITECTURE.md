@@ -88,15 +88,15 @@ interaction and looks at the Sim's queue:
   finishes and the Sim goes idle, the mod's finishing callback emits `queue_idle` tagged `caused_by`
   the action, and *that* is the next decision: *"you finished cleaning the dishes — what now?"*, with a
   fresh menu.
-- **Free again at once** — the pick opened a sub-menu (§3), completed instantly, or **failed** and
-  never started. Then the Sim is idle immediately, so the response carries the next menu and the agent
-  decides again straight away.
+- **Nothing was dispatched** — the pick opened a sub-menu (§3), completed instantly, or **failed** and
+  never started. Nothing occupies the body, so the response carries the next menu and the agent decides
+  again straight away — even if an *earlier* action is still running (§3, one contract).
 
 So the agent can neither **act prematurely** (no menu is ever offered while the Sim is busy) nor
 **stall** (going idle always re-prompts it; the heartbeat is the backstop if a finish is ever missed).
 "Did my action finish?" is answered by the `caused_by` event — the Sim is told what it just completed,
 the instant it is free. The response itself always returns immediately; only the *menu* waits for the
-Sim, so a turn never blocks on game-time. An acted turn that re-prompts is a second real model call; the half-finished turn is parked in `sim.pending` and
+Sim, so a turn never blocks on game-time. An acted turn that re-prompts is a second real model call; the half-finished turn is parked in `parked_turn` and
 resumed by [`agent.ts`](../apps/control-plane/lib/agent.ts). Continuity across a long action lives in
 RECENT LIFE (§5), a compact narrative rebuilt each turn — never a request held open for game-minutes,
 nor an ever-growing message thread — which is what keeps the token cost of a whole life bounded.
@@ -163,9 +163,9 @@ one. So which Sim the player is looking at never decides who is alive.
 
 Each driven Sim is a separate life keyed by `(player_id, sim_id)` (§1, §6 gate 1), with its **own**
 model, budget, tempo, reflection intervals (§5), soul, memory, RECENT LIFE, decision log, lease and
-parked turn. Two Sims share only the household and the world around them; nothing in `sim.*` or
-`research.*` is co-mingled — every gate, lease, budget and record is already scoped to
-`(player_id, sim_id)`, so N household Sims are simply N independent decision loops, and no code path
+parked turn. Two Sims share only the household and the world around them; nothing is co-mingled —
+every gate, lease, budget and record is keyed by `(player_id, sim_id)`, the natural key every table
+declares a real foreign key against (§7), so N household Sims are simply N independent decision loops, and no code path
 treats "the selected Sim" specially.
 
 Enabling is **per Sim, by a human**. On zone load the mod syncs the whole roster (`POST /v1/household`,
@@ -367,23 +367,39 @@ flowchart TD
     DISP --> RSM["/v1/tools/result → resume → record"]
 ```
 
-### One contract — one rule: a menu comes back only when the Sim is free
+### One contract — one rule: a menu comes back when the pick left the Sim free to choose
 
 There is no separate "chained sub-menu" path and "finished, now idle" path. Every agent action is one
 tool call, and the answer obeys a single rule: **the response carries the next menu if and only if the
-Sim is idle after the action.** The model is never handed options for a body that is busy, and is
-always handed them the instant the body is free — so it can neither act prematurely nor stall.
+pick left the Sim free to *choose* again — which is true whenever nothing was dispatched, or the Sim is
+idle.** Only a **dispatched interaction occupies the body**; a pick that started nothing costs the Sim
+no time and leaves it as free to choose as it was a moment earlier.
+
+An earlier version of this rule said "if and only if the Sim is *idle* after the action", justified by
+"picking the parent runs nothing, *so the Sim stays idle*". That premise is false whenever the Sim was
+**already busy** — and §2 explicitly sanctions acting while busy. Under the old rule a social parent
+picked in reaction to a passing neighbour had its leaves built and then thrown away, so the reaction
+could never complete. Keying on *what the pick dispatched* rather than on the body's state fixes it
+without a second path.
 
 That one rule covers every case:
 
-- **A sub-menu opens** (Cook ▶ recipe, Socialize ▶ Compliment). Picking the parent runs *nothing*, so
-  the Sim stays idle — the leaves come straight back as the pick's **result** (`available_actions:
-  [grilled cheese, salad, …]`), and the agent picks again at once.
-- **The action was instant, or failed** and never started. The Sim is idle again immediately, so the
-  next menu comes back the same way, with the outcome recorded so RECENT LIFE (§5) shows a `[failed]`.
-- **A slow action runs** (clean the dishes, cook the meal). The Sim is now **busy**, so the response is
-  a bare acknowledgment with **no menu** — nothing to pick, so the agent waits. When it finishes and
-  the Sim goes idle, `queue_idle(caused_by)` delivers the fresh menu: *"you finished cooking — what now?"*
+- **A sub-menu opens** (Cook ▶ recipe, Socialize ▶ Compliment). Picking the parent dispatches
+  *nothing*, so the leaves come straight back as the pick's **result** (`available_actions:
+  [grilled cheese, salad, …]`) and the agent picks again at once — **whether or not the body is busy**
+  with an earlier action. The leaf is then the act, and if the body *was* busy it preempts (§10).
+- **The pick was instant, or failed / never started.** Nothing occupies the body, so the next menu
+  comes back the same way, with the outcome recorded so RECENT LIFE (§5) shows a `[failed]`.
+- **A slow action runs** (clean the dishes, cook the meal). This is the only case that *dispatched*
+  something, so the response is a bare acknowledgment with **no menu** — nothing to pick, so the agent
+  waits. When it finishes and the Sim goes idle, `queue_idle(caused_by)` delivers the fresh menu:
+  *"you finished cooking — what now?"*
+
+**A drill-down is not an act, and the record must not pretend otherwise.** Opening a sub-menu settles
+on the wire as its own status (`opened`), never as `acted`: nothing ran, so it must not reach
+`decision` as a completed action with the parent's label, and RECENT LIFE (§5) must never
+narrate a meal the Sim did not cook. The Sim's stated intent still survives on the row — it is the
+*outcome* that stays open until a leaf is actually dispatched.
 
 So a "chain" is not a multi-step API; it is `act → (when free) the next options → act`, over and over.
 Whether the next options are a sub-menu that opened, the affordances of a world the action changed, or
@@ -462,9 +478,10 @@ separately in the research record (§7), so realistic forgetting never loses the
 
 **RECENT LIFE — the current window, in full**
 ([`recent-life.ts`](../apps/control-plane/lib/recent-life.ts)). The decisions since the last **memory
-flush** rendered as a first-person chain, rebuilt every turn from **`sim.decision_log`** — the durable
-per-turn record, *not* the batched `research.decision`, because a dropped row here would punch a hole
-indistinguishable from real forgetting. It is not a fixed count; it is the **whole un-flushed window**
+flush** rendered as a first-person chain, rebuilt every turn from **`decision`** — the one durable
+per-turn record (§7), written in the same transaction as the turn itself, so a hole here can only ever
+mean the Sim genuinely did nothing. Refusals are excluded by predicate, never narrated. It is not a
+fixed count; it is the **whole un-flushed window**
 (`memory_flush_interval_days`, below).
 
 - A **deliberated** decision reads in the Sim's own words — "want to make eggs because I'm starving".
@@ -479,7 +496,7 @@ The window is bounded by `abs_ticks`, the monotonic tick count, and **cannot** b
 weekday index that wraps 0..6, which emptied the window every Sunday). When a player loads an earlier
 save the clock goes backwards; the bound is what stops the Sim remembering a future the reload undid.
 
-**PERIOD and STAGE memory — the compressed past** (`sim.memory`, [`memories.ts`](../apps/control-plane/lib/memories.ts)).
+**PERIOD and STAGE memory — the compressed past** (`memory`, [`memories.ts`](../apps/control-plane/lib/memories.ts)).
 The **memory flush** runs on its own per-Sim schedule — `memory_flush_interval_days` (sim-days, default
 **7**, one sim-week). Each time that many sim-days have elapsed since the last flush, a scheduled turn
 — distinct from an ordinary decision — distils the decisions since the last flush into one **period
@@ -494,19 +511,27 @@ interval**, a final period memory then the stage summary. The prompt's MEMORIES 
 two prior stages' summaries + this stage's period notes** — resolution rising toward the present —
 while RECENT LIFE carries the live, un-flushed window.
 
-**SOUL — personality, not time-scaled** (`sim.config.soul`). What the Sim has concluded about itself:
-likes, dislikes, self-understanding. The **soul reflection** runs on **its own** per-Sim schedule —
-`soul_reflection_interval_days` (sim-days, default **7**) — deliberately *independent* of the memory
-flush: the two may share a value, but they are **never hardcoded together**, because a Sim can compress
-its recent days often while its sense of self changes only slowly. Each reflection **amends** the soul,
-never rewrites it, and it is capped so it stays a character sketch, not a diary. The soul is
-**agent-only** — humans see it read-only, and the config PATCH refuses it — and must never contradict
-the game-authored facts on the CHARACTER SHEET; it is an addendum to them.
+**SOUL — personality, not time-scaled** (a `memory` row with `kind='soul'`). What the Sim has
+concluded about itself: likes, dislikes, self-understanding. The **soul reflection** runs on **its own**
+per-Sim schedule — `soul_reflection_interval_days` (sim-days, default **7**) — deliberately
+*independent* of the memory flush: the two may share a value, but they are **never hardcoded
+together**, because a Sim can compress its recent days often while its sense of self changes only
+slowly. Each reflection **amends** the soul, never rewrites it, and it is capped so it stays a
+character sketch, not a diary. The soul is **agent-only** — humans see it read-only, and the config
+PATCH refuses it — and must never contradict the game-authored facts on the CHARACTER SHEET; it is an
+addendum to them.
+
+The soul is **versioned, not overwritten**: each reflection appends a new `soul` row and the current
+soul is simply *the newest valid one*. It therefore lives beside the period and stage memories rather
+than as a column on the Sim, because it is the same kind of thing — something the model wrote about
+its own past, produced by exactly one committed reflection. That also makes a save reload behave
+correctly for free: invalidating a rewound timeline's rows by tick restores the soul the Sim actually
+had at that point, which an overwritten column could never do.
 
 **Two independent schedules, each exactly-once, parallel only when they coincide.** The memory flush
 and the soul reflection are separate scheduled turns on their own intervals, each **exactly-once** via
-a forward-only claim on *its own* period index, so a save-reload or a repeated trigger can never write
-two. When both fall due on the same tick they run as two parallel model calls that never see each
+a forward-only claim on *its own* period index — the reservation is a row in `reflection_job`, one
+live job per lane per Sim (§7) — so a save-reload or a repeated trigger can never write two. When both fall due on the same tick they run as two parallel model calls that never see each
 other's output (`Promise.allSettled`, so one failing cannot sink the other); when their cadences differ
 they simply run apart. The flush call records **what happened this window**; the soul call is fed
 **every period memory so far plus the current window's stream** — the whole remembered life — so its
@@ -518,11 +543,11 @@ of ours).
 ```mermaid
 flowchart TD
     F["memory_flush_interval_days elapsed"] --> FL["memory flush · not a decision turn"]
-    FL --> WM[("sim.memory · period memory")]
+    FL --> WM[("memory · kind=period")]
     R["soul_reflection_interval_days elapsed"] --> RS["soul reflection · not a decision turn"]
-    RS -->|"reads every period memory + the current window"| SM[("sim.config.soul · amended")]
+    RS -->|"reads every period memory + the current window"| SM[("memory · kind=soul · new revision")]
     AU["age-up"] --> SG["stage summary<br/>this stage's period memories · lossy"]
-    SG --> ST[("sim.memory · stage")]
+    SG --> ST[("memory · kind=stage")]
     FL -. run in parallel when both fall due .- RS
 ```
 
@@ -533,7 +558,7 @@ design** — each one below was a real defect once.
 
 | # | Gate | Outcome when it fires |
 |---|---|---|
-| 1 | scope has a real `player_id` + `sim_id` (`"0"` is the mod's no-Sim sentinel) | `no_sim` |
+| 1 | scope has a real `player_id` + `sim_id` | **400 at the parse boundary, nothing recorded** — one strict envelope (§1), so a scopeless event is a malformed request, not a decision outcome |
 | 2 | the key's tenant owns this Sim | **403, nothing recorded** |
 | 3 | `status = enabled` (else a human is playing the Sim) | **no record — left completely alone** |
 | 4 | **tempo** — `min_response_interval_s` (pulse) since the last response; and a heartbeat that arrived while the Sim was not idle | **unrecorded noop — no row** |
@@ -571,28 +596,45 @@ A dedupe key the mod did not supply is derived once, for every event type:
 `${type}:${sim}:${sim_day}:${sim_hour}`. There is no per-type table, because there is no longer any
 such thing as a known event type. It is never keyed on `event_id` — the mod reuses that on retry.
 
-## 7. Storage: one PostgreSQL, three schemas
+## 7. Storage: one PostgreSQL, one schema
 
 [`schema.ts`](../packages/db/schema.ts) is the canonical definition; `packages/db/drizzle/` holds the
 generated migrations, which are never hand-written. Connection is postgres.js through Drizzle
 ([`client.ts`](../packages/db/client.ts)); every query that matters is hand-written SQL.
 
-### `sim.*` — operational (synchronous, exact)
+**One schema, twenty tables, one write mode.** Everything lives in `public` — fifteen tables of ours
+plus better-auth's five (`auth_*`). There is no `sim.*` / `research.*` split, no operational-versus-
+analytical divide, and no surrogate bridge between them. Three rules replace all of it:
 
-**Anything the next prompt or the next gate depends on MUST live here.** The research writer batches
-and may drop; a gate reading a droppable table would let a Sim act at a rate its own record could not
-reproduce.
+- **Identity is the natural key.** A Sim is `(player_id, sim_id)` everywhere, so every table declares
+  **real foreign keys** and every one of them reaches `auth_user` by following them. The old
+  `research.sim` / `sim_uid` bridge existed *only* because one schema could not reference the other;
+  with one schema it is deleted, and with it the `scope` string key (`player_id ‖ U+001F ‖ sim_id`)
+  that stood in for a composite key.
+- **One write mode.** Every table is written **in the same transaction as the operational statements
+  of the same request**, so the record can never disagree with what the Sim actually did.
+- **One time type.** `timestamptz` for every instant, so a TTL is `now() - interval '…'` evaluated by
+  Postgres rather than by whichever process computed it. The game's own clock is separate —
+  `abs_ticks` / `sim_day` / `sim_hour` — and moves **backwards** on a save reload, so it must never
+  order anything.
 
 | Table | Purpose |
 |---|---|
-| `dedupe` | one claim per `(scope, dedupe_key)` so an event and the reconciling heartbeat never double-act |
-| `decision_log` | the pacing clock, loop guard, novelty damping — **and the durable RECENT LIFE record** (§5), because a memory the next prompt depends on cannot live in a droppable table |
-| `memory` | the Sim's model-written **period and life-stage memories** (§5) |
-| `lease` | at most one model decision in flight per Sim |
-| `llm_call` | rate counter for the per-hour budget — **timestamps only** |
-| `pending` | durable parked state, result claims, and replayable settlement receipts for every tool round-trip (survives a server restart and ambiguous response delivery) |
-| `config` | per-Sim identity and settings: model, budget, tempo, the two **independent reflection intervals** (`memory_flush_interval_days`, `soul_reflection_interval_days` — §5), the life-stage clock, and the Sim-written `soul` |
-| `user_setting` | per-user settings — **including that account's provider credential** |
+| `player` | binds one install's `player_id` permanently to the first tenant that presented it (§9) |
+| `sim` | the complete singleton state of one driven Sim: identity, tenancy, the control-epoch fence, the human-chosen model/budget/tempo, and the memory/soul/stage clock — including the two **independent reflection intervals** (§5) |
+| `capture_session` | one zone session per player, **at most one active**, with a monotonic ordinal so a stale session reads as superseded; inactive rows are permanent tombstones |
+| `mod_request` | the exactly-once transport receipt: claim the immutable body, or **replay the exact committed response** — what makes an ambiguous delivery safe rather than double-acted |
+| `parked_turn` | the durable half-finished turn parked across the dispatch/result round trip (§2) |
+| `decision_lease` | at most one model decision in flight per Sim |
+| `event_dedupe` | a TTL'd claim on one `(Sim, dedupe_key)` so an event and the reconciling heartbeat can never both act |
+| `reflection_job` | one **forward-only, exactly-once, reclaimable** reservation per due reflection lane — where §5's claim physically lives |
+| `memory` | everything the model wrote about its own past and self: period summaries, stage summaries, **and the soul** (§5) |
+| `run` | **the unit of comparison** — one Sim under one immutable `(model, config_digest)` |
+| `game_event` | one row per admitted event with the complete replay input: payload, the verbatim action space offered, and the Sim's own observed state at that moment |
+| `decision` | one row per entry in the Sim's timeline — every outcome it lived through and every refusal the server issued, with the narration RECENT LIFE is rebuilt from (§5) |
+| `llm_call` | one row per **physical provider attempt**, from admission against the per-hour cap to its served model, usage and cost |
+| `mod_health` | the latest generation-fenced in-game runtime health per Sim, upserted in place |
+| `user_setting` | per-tenant settings — **including that account's provider credential** |
 
 There is deliberately **no goal table**: a life goal is the game's own aspiration, which the Sim
 steers by calling `set_aspiration` during reflection and the game then tracks natively (§5).
@@ -603,51 +645,46 @@ every statement is an `await`, so two events could both observe "free" and both 
 
 A Sim registers itself `unconfigured` and will not act until a human picks a model and presses start.
 
-### `research.*` — the experimental record (asynchronous, append-only)
-
-Written in batches off the request path by [`recording/`](../apps/control-plane/lib/recording), so a
-slow database can never delay a decision. `emit` is synchronous, non-blocking and non-raising; the
-queue is bounded and drops are counted; a poison record is retried alone rather than costing its
-batch.
-
-| Table | Holds |
-|---|---|
-| `sim` / `run` / `session` | who, under which model+config, in which process |
-| `game_event` | every event received, **before any gate** |
-| `decision` | one row per request outcome, gated ones included |
-| `llm_call` | **one row per model response** — the **served model**, its **token usage** (prompt / completion / total), and the **cost OpenRouter reports for that generation** (stored verbatim), plus latency, raw response, prompt layers |
-| `tool_call` | the dispatched action and what the game reported back |
-| `observation` | needs, mood, career, relationships snapshot |
-| `text_blob` | content-addressed store for repeated text |
+**Recording is on the request path, and that is the trade.** An earlier design wrote the record in
+batches off the request path, "so a slow database can never delay a decision". That property is gone:
+a Postgres stall now stalls the turn. It was also only ever half true — a turn already blocked on
+several synchronous statements before anything was recorded, so the queue protected *the record*, not
+the loop. What the trade buys is worth more than what it cost: the record is **atomic with the
+decision** (it cannot survive a turn that didn't happen, or miss one that did), every fact table has
+**real foreign keys** instead of soft links into a droppable island, and the cumulative budget is
+**exact** rather than lagging a flush interval. Rows can no longer be dropped under load, so there is
+no drop counter to reconcile and no class of "the record and the Sim disagree" bug left to have.
 
 **A run is the unit of comparison**, keyed by `(sim, model, config_digest)` — changing the model *or*
 the configuration opens a new run, so two models are never averaged together. A partial unique index
 enforces at most one open run per key, in the database.
 
-Why the split — and how spend is priced. `sim.llm_call` counts *that* a call happened, synchronously,
-because the per-hour call cap must be exact; it is **timestamps only** and carries no cost.
-`research.llm_call` is the single source of truth for spend: **each model response records its served
-model, its token usage, and the cost OpenRouter reports for that generation** — taken verbatim, not
-recomputed. There is **no per-model price table to maintain**, because OpenRouter already prices each
-generation by the exact model and upstream provider that served it (routing and markup included). That
-is what makes spend **model-dynamic for free**: a Sim whose model is **switched mid-life** has every
-call priced by whatever actually answered it, so its lifetime spend is simply the sum of per-generation
-cost over *all* of that Sim's calls — across every run a model change opened (a run is the comparison
-unit above, but the per-Sim budget spans all of them). The served model and token counts are kept
-alongside — for telemetry, per-model efficiency comparisons, and as a cross-check on the billed number;
-for the rare provider that reports no cost (a self-hosted model), the tokens and model are still
-recorded and there is simply no dollar spend to bill. The cumulative USD budget gate (§6) reads this
-sum from `research.llm_call`, deliberately: it is a slow-moving number that tolerates a flush interval
-of lag, where the exact per-hour call cap — reading `sim.llm_call` — cannot.
+**How spend is priced — one row, both gates.** A single `llm_call` row serves the two questions that
+used to need three tables. It is `INSERT`ed **before** the call under the per-Sim rate mutex, so
+`count(*)` over the last hour is the **exact** per-hour cap; it is `UPDATE`d after with the served
+model, token usage, and **the cost OpenRouter reports for that generation, taken verbatim**, so
+`sum(cost_usd)` for a Sim is its **exact** lifetime spend. There is **no per-model price table to
+maintain**, because OpenRouter already prices each generation by the exact model and upstream provider
+that served it (routing and markup included). That is what makes spend **model-dynamic for free**: a
+Sim whose model is **switched mid-life** has every call priced by whatever actually answered it, and
+its lifetime spend is the sum over *all* its calls, across every run a model change opened. The served
+model and token counts are kept alongside — for telemetry, per-model efficiency comparison, and as a
+cross-check on the billed number; for a provider that reports no cost (a self-hosted model) the tokens
+and model are still recorded and there is simply no dollar spend to bill.
 
-### `auth.*` — tenancy
+### Tenancy
 
-Owned by better-auth ([`auth-schema.ts`](../packages/db/auth-schema.ts)): accounts, sessions, and the
-API keys the mod authenticates with.
+better-auth owns the five `auth_*` tables ([`auth-schema.ts`](../packages/db/auth-schema.ts)):
+accounts, sessions, and the API keys the mod authenticates with. They sit in `public` like everything
+else; only the SQL relation names carry the prefix, and better-auth's own model keys are untouched.
 
-**`research.*` is readable by a read-only Arena role, so it must never hold a credential.** That is
-why provider keys live in `sim.user_setting` and password hashes in `auth.*` — neither schema is
-granted to that role, so a query that would leak them cannot be issued in the first place.
+**The life view is a read-only surface** — the per-Sim timeline (§10, [`lib/life.ts`](../apps/control-plane/lib/life.ts))
+is our own UI reading our own database. It is not an untrusted consumer, so it needs no role, no grant,
+and no separate connection: it is a plain query. Ownership is proved in the SQL of every read — each
+query scopes by the authenticated `user_id`, resolving a Sim by its stable `sim_id` — and the row list
+holds a strict column allowlist that never projects an auth hash or a heavy text column. Credentials are
+protected the way everything else is, by the tenant check on the verified API key (§9), not by a schema
+boundary.
 
 ## 8. What gets recorded
 
@@ -655,8 +692,28 @@ Every request outcome the Sim *lived through*, including the ones that never rea
 "the model chose to do nothing" and "the model was never asked" look identical in the data
 (`DECISION_OUTCOMES` in [`schema.ts`](../packages/db/schema.ts)):
 
-`act` · `drive` · `reflect` · `noop` · `deduped` · `no_sim` · `off_lot` · `fast_forward` · `no_lease`
-· `budget` · `loop_guard` · `no_actions` · `rejected_action` · `error`
+**What the Sim lived through** — `act` · `drive` · `reflect` · `noop` · `deduped` · `off_lot` ·
+`fast_forward` · `loop_guard` · `no_actions` · `rejected_action` · `error`
+
+**The server's own refusals** — `budget` · `no_lease` · `capacity` · `deadline`
+
+The second group is new and the distinction is load-bearing. A refusal gets a row so the record
+survives, but it is **not** something the Sim experienced, so the tempo clock, the loop guard, the
+novelty damper and the memory cursor all exclude it **by predicate** (`LIVED_OUTCOMES` in
+[`ledger.ts`](../packages/db/ledger.ts)). That rule used to live invisibly in *which code path called
+the writer*; now it is a condition anything can check, and a test pins it — a budget refusal must not
+pace the Sim by our own bookkeeping.
+
+Two outcomes are narrower than they look. An act the **engine** chose while the model was thinking is
+recorded as `drive`, not as a separate witnessed-autonomy source — from the record's point of view a
+reflex is a reflex, whoever produced it. And a budget or rate-cap fallback that still *acted* is also
+`drive`, with the cause in `error`, because the Sim did do the thing; only the reason it was chosen
+deterministically differs.
+
+There is deliberately **no `no_sim` outcome**: a scopeless event fails the one strict envelope and is
+refused **400** before any gate (§6 gate 1), so it is a malformed request rather than something the
+Sim lived through. An outcome no code path can emit is worse than no outcome at all — every query
+grouping by it reports a silent, permanent zero.
 
 `reflect` is a first-class outcome, not a noop: the scheduled reflection turn (§5) consolidates memory
 and must be visible in the record as something other than "the model did nothing".
@@ -689,9 +746,9 @@ the game affords, including death, debug, cheat and mod-admin interactions. Two 
 `safeActCalls` also **caps the model to exactly one action per turn**. A body does one thing at a
 time, and nothing downstream can undo a second dispatch: two acts meant the Sim was told to cook and
 to sleep in the same tick and the game resolved that race however it liked, while
-`research.decision` — named after the first call — claimed one action had been taken. The cap lives
+`decision` — named after the first call — claimed one action had been taken. The cap lives
 in that one function precisely because both the first turn and the resumed turn pass through it.
-Nothing is lost from the record: the model's full reply is stored verbatim on `research.llm_call`, so
+Nothing is lost from the record: the model's full reply is stored verbatim on `llm_call.response_text`, so
 "how often does this model try to do several things at once" stays answerable.
 
 **Tenancy comes from the verified API key and never from the request body.** The body's `scope` says
@@ -715,25 +772,27 @@ until a human picks a model and presses start.
 | [`lib/decide.ts`](../apps/control-plane/lib/decide.ts) | the decision path: wire schema, gates, drive layer, model layer |
 | [`lib/actions.ts`](../apps/control-plane/lib/actions.ts) | dynamic action space, denylist, `safeActCalls`, drive-fallback need-utility scoring |
 | [`lib/prompts.ts`](../apps/control-plane/lib/prompts.ts) | the layered prompt |
-| [`lib/recent-life.ts`](../apps/control-plane/lib/recent-life.ts) | RECENT LIFE — the current period's narrated decision chain from `sim.decision_log` |
+| [`lib/recent-life.ts`](../apps/control-plane/lib/recent-life.ts) | RECENT LIFE — the current period's narrated decision chain from `decision` |
 | [`lib/memories.ts`](../apps/control-plane/lib/memories.ts) | the compressed past — period + life-stage memory selectors and rendering |
-| [`lib/agent.ts`](../apps/control-plane/lib/agent.ts) | owns durable `sim.pending` park/resume state, result claims, and settlement receipts |
+| [`lib/agent.ts`](../apps/control-plane/lib/agent.ts) | owns durable `parked_turn` park/resume state, result claims, and settlement receipts |
 | [`lib/llm.ts`](../apps/control-plane/lib/llm.ts) | Vercel AI SDK → OpenRouter; captures the **served model**, **token usage**, and OpenRouter's **reported cost** per response (§7) |
 | [`lib/auth.ts`](../apps/control-plane/lib/auth.ts) | API-key tenancy, ownership claim, provider credentials |
 | [`lib/better-auth.ts`](../apps/control-plane/lib/better-auth.ts) | human sessions + the `@better-auth/api-key` plugin |
 | [`lib/control.ts`](../apps/control-plane/lib/control.ts) | Sim registration, configuration, start/stop |
-| [`lib/recording/`](../apps/control-plane/lib/recording) | [`trace.ts`](../apps/control-plane/lib/recording/trace.ts) per-decision, [`writer.ts`](../apps/control-plane/lib/recording/writer.ts) queue, [`sink.ts`](../apps/control-plane/lib/recording/sink.ts) batched Postgres |
-| [`lib/runtime.ts`](../apps/control-plane/lib/runtime.ts) | lazily owns the process-shared research recorder |
+| [`lib/life.ts`](../apps/control-plane/lib/life.ts) | the read-only Sim-life query layer behind the timeline — ownership proved in SQL, exact-string totals, a strict column allowlist (§7) |
 | [`app/api/v1/`](../apps/control-plane/app/api/v1) | the mod-facing endpoints — deliberately thin |
 | `app/(control)/` | the browser UI — `/sims` and `/settings` |
+| `app/(control)/sims/[householdId]/[simId]/` | the Sim-life timeline — household view, the life page (grid · minimap · turn list · memory rail), and the turn panel |
 
 **Database** (`packages/db/`)
 
 | Path | Role |
 |---|---|
-| [`schema.ts`](../packages/db/schema.ts) | canonical `sim.*` + `research.*` |
-| [`auth-schema.ts`](../packages/db/auth-schema.ts) | `auth.*`, kept away from the Arena role |
-| [`ledger.ts`](../packages/db/ledger.ts) | dedupe, lease, counters, spend — hand-written SQL |
+| [`schema.ts`](../packages/db/schema.ts) | the canonical `public` schema — 20 tables, real foreign keys |
+| [`auth-schema.ts`](../packages/db/auth-schema.ts) | better-auth's five `auth_*` tables, in `public` like everything else |
+| [`ledger.ts`](../packages/db/ledger.ts) | dedupe, lease, counters, spend, and the one per-turn recording transaction — hand-written SQL |
+| [`encoding.ts`](../packages/db/encoding.ts) | `jsonSafe` + `stableStringify` — jsonb safety and the config digest's stable input |
+| [`run.ts`](../packages/db/run.ts) | `configDigest` — what opens a new run (§7) |
 | [`client.ts`](../packages/db/client.ts) | the one pool |
 | `drizzle/` | generated migrations |
 
@@ -759,11 +818,14 @@ Enumeration and execution touch EA's interaction structures, which are not threa
 on the sim thread via `game_thread`. Every action uses `SOURCE_SCRIPT_WITH_USER_INTENT` and
 `QueueInsertStrategy.NEXT`, which arms the engine's post-user-interaction autonomy delay — otherwise
 the game's own autonomy fills the gaps between our decisions and the record cannot tell the two
-apart. Ordinary and resumed actions use `Priority.High`. An admitted external-event act captured
-while the Sim was busy is the one exception: the server-owned dispatch marks it for
-push priority `Critical`, the strictly greater priority required to displace the running `High`
-interaction. Its run priority remains `High`, so another admitted busy-event reaction can preempt
-it later. This disposition is operational context and is never exposed to the model tool.
+apart. Actions run at `Priority.High`. The push priority is not always `High`, and the rule is
+uniform rather than a list of exceptions: **any act dispatched onto a body that is still busy is
+pushed at `Priority.Critical`** — the strictly greater priority required to displace the running
+`High` interaction — **and still *runs* at `High`**, so a later reaction can preempt it in turn. That
+covers both ways a busy body can arise: an admitted external-event act captured while the Sim was
+busy (§2), and a **resumed** act whose body is still occupied — a sub-menu leaf chosen mid-chore is
+exactly this (§3). Everything else pushes at `High`. The disposition is server-owned operational
+context and is **never exposed to the model tool**; the model asks to act, not to interrupt.
 
 ## 11. Cheat commands
 

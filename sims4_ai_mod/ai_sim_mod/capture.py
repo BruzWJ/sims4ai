@@ -36,7 +36,6 @@ _session_id = None
 _active = False
 _sequence = 0
 _published_by_sim = {}
-_identity_by_request = {}
 _reserved_requests = set()
 _publications = []
 _active_publication = None
@@ -173,12 +172,6 @@ def _drain_publications(owner):
                         sequence,
                         publication.request_id,
                     )
-                    _identity_by_request[publication.request_id] = (
-                        publication.sim_id,
-                        publication.generation,
-                        publication.session_id,
-                        sequence,
-                    )
                 publication.identity = identity
                 publication.admitted = committed
                 _reserved_requests.discard(publication.request_id)
@@ -246,7 +239,11 @@ def publish(sim_id, generation, request_id, admit, rejected=None):
     with _STATE:
         if _generation != generation or _session_id is None or not _active:
             raise CaptureUnavailableError("capture session is not active")
-        if request_id in _identity_by_request or request_id in _reserved_requests:
+        if (request_id in _reserved_requests
+                or any(
+                    identity[3] == request_id
+                    for identity in _published_by_sim.values()
+                )):
             raise ValueError("capture request id was reused")
         publication = _Publication(
             sim_id,
@@ -365,7 +362,7 @@ def clear(generation=None):
         _active = False
         _sequence = 0
         _published_by_sim.clear()
-        _identity_by_request.clear()
+        _reserved_requests.clear()
         _STATE.notify_all()
 
     if active_publication is not None:

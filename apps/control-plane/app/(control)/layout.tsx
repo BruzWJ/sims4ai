@@ -1,8 +1,9 @@
 /**
  * Shell for the control plane — the screens a human uses to decide which Sims are alive.
  *
- * `(control)` is a route group, so it adds no URL segment: the pages below are `/sims`, `/arena`
- * and `/settings`.
+ * `(control)` is a route group, so it adds no URL segment: the pages below are `/sims` and
+ * `/settings`. A Sim's life timeline hangs off `/sims`, reached from a Sim row — there is no such
+ * thing as a life without a Sim, so it needs no nav entry of its own.
  *
  * ─── THE AUTH GATE LIVES HERE, NOT ON EACH PAGE ─────────────────────────────
  * Every route under this layout is behind one check. It was previously per-page, and only `/sims`
@@ -19,6 +20,7 @@
  * shell. Base UI's provider only shares open/close timing, so it is safe to scope.
  */
 import { headers } from 'next/headers'
+import Link from 'next/link'
 import { redirect } from 'next/navigation'
 import type { ReactNode } from 'react'
 
@@ -33,7 +35,7 @@ export default async function ControlLayout({
   children: ReactNode
 }): Promise<React.JSX.Element> {
   // UNCONDITIONAL. There is no deployment without accounts: every Sim, API key and provider
-  // credential is scoped to `auth.user.id`. This used to be conditional on `authRequired()`, and
+  // credential is scoped to `auth_user.id`. This used to be conditional on `authRequired()`, and
   // when that was false the page rendered for anyone while every control returned an error —
   // the page gate and the API gate disagreeing about whether the deployment had users.
   const userId = await getSessionUser(
@@ -48,9 +50,8 @@ export default async function ControlLayout({
           <div className="mx-auto flex w-full max-w-6xl items-center gap-3 px-6 py-3">
             <span className="h-7 font-heading text-lg font-medium">Sims4AI</span>
             <nav className="ml-4 flex items-center gap-3 text-xs">
-              <a href="/sims" className="text-muted-foreground hover:text-foreground">Sims</a>
-              <a href="/arena" className="text-muted-foreground hover:text-foreground">Arena</a>
-              <a href="/settings" className="text-muted-foreground hover:text-foreground">Settings</a>
+              <Link href="/sims" className="text-muted-foreground hover:text-foreground">Sims</Link>
+              <Link href="/settings" className="text-muted-foreground hover:text-foreground">Settings</Link>
             </nav>
             <SessionBar />
           </div>

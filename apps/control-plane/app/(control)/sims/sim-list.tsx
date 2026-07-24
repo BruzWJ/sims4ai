@@ -16,6 +16,7 @@
 
 import * as React from 'react'
 import { Combobox as ComboboxPrimitive } from '@base-ui/react/combobox'
+import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import {
   CheckIcon,
@@ -48,14 +49,15 @@ import {
   TableHeader,
   TableRow,
 } from '../../../components/ui/table'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../../components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../../components/ui/tooltip'
+import { householdHref, lifeHref } from '../../../components/life/routes'
 import type { SimConfig, SimStatus } from '../../../lib/control'
 
 /**
  * A row as the server hands it over. Deliberately narrower than `SimConfig`: `userId` is a
- * tenancy fact the browser has no use for, and `params` is arbitrary jsonb. `lastSeenIso` is the
- * page's own augmentation — see the comment on it in page.tsx.
+ * tenancy fact the browser has no use for, and `params` is arbitrary jsonb. `lastSeenIso` and
+ * `modHealth` are the page's own augmentations — see the comments in page.tsx. The soul is no
+ * longer carried here: the life page at /sims/[householdId]/[simId] owns memory now.
  */
 export interface SimRow extends Pick<
   SimConfig,
@@ -71,7 +73,6 @@ export interface SimRow extends Pick<
   | 'minResponseIntervalS'
   | 'memoryFlushIntervalDays'
   | 'soulReflectionIntervalDays'
-  | 'soul'
 > {
   lastSeenIso: string | null
   modHealth: { healthy: boolean; updatedAtIso: string; detail: string | null } | null
@@ -82,20 +83,19 @@ const rowKey = (s: SimRow) => `${s.playerId} ${s.simId}`
 export function groupHouseholds<
   T extends Pick<SimRow, 'playerId' | 'householdId' | 'householdName'>,
 >(sims: T[]) {
-  const by = new Map<string, T[]>()
+  // Household is NOT NULL, so every Sim groups under a named household — there is no
+  // "unknown" bucket. Two households can share a name, so the id is what separates them; the id and
+  // name are captured from the first Sim seen for that id (the id also builds the heading link).
+  const by = new Map<string, { householdId: string; name: string; rows: T[] }>()
   for (const sim of sims) {
-    const key = `${sim.playerId}\u001F${sim.householdId === null ? 'unknown' : `id:${sim.householdId}`}`
-    const rows = by.get(key)
-    if (rows) rows.push(sim)
-    else by.set(key, [sim])
+    const key = `${sim.playerId}\u001Fid:${sim.householdId}`
+    const group = by.get(key)
+    if (group) group.rows.push(sim)
+    else by.set(key, { householdId: sim.householdId, name: sim.householdName, rows: [sim] })
   }
-  return [...by].map(([key, rows]) => ({
-    key,
-    name: rows.find((sim) => sim.householdName !== null)?.householdName ?? null,
-    rows,
-  })).sort((a, b) => (
-    a.name === null ? 1 : b.name === null ? -1 : a.name.localeCompare(b.name) || a.key.localeCompare(b.key)
-  ))
+  return [...by]
+    .map(([key, group]) => ({ key, ...group }))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key))
 }
 
 export function SimList({ sims }: { sims: SimRow[] }) {
@@ -126,9 +126,6 @@ export function SimList({ sims }: { sims: SimRow[] }) {
    *
    * Grouping only — identity is still (player_id, sim_id), so a Sim that moves house or marries
    * out keeps its continuous life and simply appears under a different heading.
-   *
-   * Sims whose household the game cannot name collect under one trailing group rather than
-   * vanishing.
    */
   const households = React.useMemo(() => groupHouseholds(sims), [sims])
 
@@ -139,16 +136,22 @@ export function SimList({ sims }: { sims: SimRow[] }) {
       <div className="flex flex-col gap-6">
       {households.map((household) => (
       <div key={household.key} className="flex flex-col gap-2">
-        {households.length > 1 && (
-          <div className="flex items-baseline gap-2 px-1">
-            <h2 className="text-sm font-medium">
-              {household.name ?? 'Household not reported'}
-            </h2>
-            <span className="text-xs text-muted-foreground">
-              {household.rows.length} {household.rows.length === 1 ? 'Sim' : 'Sims'}
-            </span>
-          </div>
-        )}
+        {/* Always shown now that it is navigational: the heading links to the household page,
+            which earns it a place even when the account has a single family. */}
+        <div className="flex items-baseline gap-2 px-1">
+          <h2 className="text-sm font-medium">
+            <Link
+              href={householdHref(household.householdId)}
+              className="hover:text-primary hover:underline"
+              prefetch={false}
+            >
+              {household.name}
+            </Link>
+          </h2>
+          <span className="text-xs text-muted-foreground">
+            {household.rows.length} {household.rows.length === 1 ? 'Sim' : 'Sims'}
+          </span>
+        </div>
       <div className="overflow-x-auto rounded-xl border">
         <Table>
           <TableHeader>
@@ -166,7 +169,15 @@ export function SimList({ sims }: { sims: SimRow[] }) {
             {household.rows.map((sim) => (
               <TableRow key={rowKey(sim)}>
                 <TableCell>
-                  <div className="font-medium">{sim.simName ?? 'Unnamed Sim'}</div>
+                  <Link
+                    href={lifeHref(sim.householdId, sim.simId)}
+                    className="font-medium hover:text-primary hover:underline"
+                    // Don't prefetch: the life page runs the heavy timeline queries, and a roster of
+                    // Sims should not fire one per link on hover/viewport.
+                    prefetch={false}
+                  >
+                    {sim.simName ?? 'Unnamed Sim'}
+                  </Link>
                   <div className="font-mono text-xs text-muted-foreground">
                     {sim.playerId} · {sim.simId}
                   </div>
@@ -400,8 +411,7 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
   }
 
   const changed = (key: keyof Draft) => draft[key] !== initial[key]
-  const settingsDirty = Object.keys(draft).some((key) => changed(key as keyof Draft))
-  const dirty = settingsDirty
+  const dirty = Object.keys(draft).some((key) => changed(key as keyof Draft))
 
   const budget = draft.budget.trim()
   const budgetValid = budget === '' || DECIMAL.test(budget)
@@ -474,21 +484,9 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
             </DialogDescription>
           </DialogHeader>
 
-          <Tabs defaultValue="settings">
-            <TabsList className="w-full">
-              {/* The dot matters because only one panel is on screen: without it, an edit made on
-                  the other tab is invisible and the "Unsaved changes" line looks like a bug. */}
-              <TabsTrigger value="settings">
-                Model &amp; Budget
-                {settingsDirty && <DirtyDot />}
-              </TabsTrigger>
-              <TabsTrigger value="soul">Soul</TabsTrigger>
-            </TabsList>
-
-            <TabsContent
-              value="settings"
-              className="flex max-h-[60vh] flex-col gap-4 overflow-y-auto py-3"
-            >
+          {/* One panel since the Soul tab moved to the life page, so the dialog is a plain form —
+              no Tabs wrapper. The footer's "Unsaved changes" line is the only dirty indicator. */}
+          <div className="flex max-h-[60vh] flex-col gap-4 overflow-y-auto py-3">
               <div className="flex flex-col gap-2">
                 <Label htmlFor="model">Model</Label>
                 {sim.provider === null || sim.provider === 'openrouter' ? (
@@ -607,28 +605,7 @@ function ConfigDialog({ sim, onClose }: { sim: SimRow; onClose: () => void }) {
                   still will not act until you press Start.
                 </p>
               )}
-            </TabsContent>
-
-            <TabsContent
-              value="soul"
-              className="flex max-h-[60vh] flex-col gap-5 overflow-y-auto py-3"
-            >
-              <p className="rounded-lg bg-muted/50 p-3 text-xs text-muted-foreground">
-                Who this Sim <span className="font-medium text-foreground">understands itself to be</span>.
-                The agent authors and amends every word on its configured reflection cadence; this
-                read-only view never makes the researcher a co-author.
-              </p>
-
-              <SoulField
-                id="soul-self"
-                title="Soul — who it has decided it is"
-                hint="The Sim amends this on its configured reflection cadence. It never restates the traits, likes, aspiration, or career the game supplies — those render live in the character sheet."
-                value={sim.soul ?? ''}
-              />
-
-
-              </TabsContent>
-          </Tabs>
+          </div>
 
           {error !== null && (
             <p
@@ -970,39 +947,6 @@ function catalogFailure(detail: unknown, status: number): ModelCatalogError {
 const DirtyDot = () => (
   <span className="size-1.5 shrink-0 rounded-full bg-primary" aria-label="unsaved changes" />
 )
-
-/** Read-only agent-authored Soul; empty is the honest state before the first reflection. */
-function SoulField({
-  id,
-  title,
-  hint,
-  value,
-}: {
-  id: string
-  title: string
-  hint: string
-  value: string
-}) {
-  return (
-    <div className="flex flex-col gap-2">
-      <Label htmlFor={id}>{title}</Label>
-      <p className="text-xs text-muted-foreground">{hint}</p>
-      {value.trim() === '' ? (
-        <p
-          id={id}
-          className="rounded-lg border border-dashed p-3 text-xs text-muted-foreground italic"
-        >
-          Nothing yet — this Sim has not written anything about itself.
-        </p>
-      ) : (
-        <p id={id} className="rounded-lg border bg-muted/40 p-3 text-sm whitespace-pre-wrap">
-          {value}
-        </p>
-      )}
-    </div>
-  )
-}
-
 
 /* ─── plumbing ─────────────────────────────────────────────────────────────── */
 

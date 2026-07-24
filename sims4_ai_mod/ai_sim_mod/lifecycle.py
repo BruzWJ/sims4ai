@@ -257,16 +257,20 @@ def _sync_household(zone_generation=None, wake_at=None):
         return
     try:
         roster = sim_context.household_roster()
-        hid, hname = sim_context.household_identity()
+        identity = sim_context.household_identity()
         player = player_id.get_player_id()
         capture_session_id = capture.session_id(zone_generation)
     except Exception as e:
         _log.warning("[Sims4AI] household read failed: %s", e)
         driven.clear()
         return
-    if not roster:
+    # Refuse to publish a degraded read rather than send nulls: an absent roster or an unreadable
+    # household is a state to retry, and writing it would overwrite a known household with an empty
+    # one. Mirrors the roster guard; household_id/household_name are NOT NULL downstream.
+    if not roster or identity is None:
         driven.clear()
         return
+    hid, hname = identity
 
     def _run():
         response = None

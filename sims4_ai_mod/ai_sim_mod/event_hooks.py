@@ -26,6 +26,10 @@ _log = logging.getLogger("sims4ai.event_hooks")
 
 # Event types are game-authored rather than registered. Both pacing stores are per Sim.
 _PER_SIM_FLOOR_S = 8.0
+# Urgency is paced, not exempt. Every admitted publication advances the per-Sim watermark and so
+# revokes the turn already in flight; with no floor at all, directed mixers in a group conversation
+# revoke faster than a turn can finish and the Sim is talked at forever without ever acting.
+_URGENT_FLOOR_S = 3.0
 # How far away something can happen and still be noticed, in metres. A Sim cannot react to a
 # conversation two houses over, and enumeration reaches every Sim in the zone.
 _NOTICE_RADIUS_M = 12.0
@@ -232,11 +236,13 @@ def driven():
 def _should_emit(etype, now, sim_key, urgent=False):
     if _SUPPRESSED:
         return False
-    if urgent or etype == "queue_idle":
+    if etype == "queue_idle":
         return True
+    s = _last_emit_by_sim.get(sim_key)
+    if urgent:
+        return s is None or now - s >= _URGENT_FLOOR_S
     if sim_key in _routine_admissions:
         return False
-    s = _last_emit_by_sim.get(sim_key)
     if s is not None and now - s < _PER_SIM_FLOOR_S:
         return False
     last = _last_emit_by_type.get((sim_key, etype))
@@ -334,6 +340,10 @@ def emit(etype, payload=None, sim_info=None, now=None, urgent=False, dedupe_key=
             return False
         if routine:
             _routine_admissions.add(key)
+        elif urgent:
+            # Stamped on admission, not on delivery: two directed mixers landing in the same
+            # instant must not both clear the floor and revoke each other.
+            _last_emit_by_sim[key] = now
     event_id = str(uuid.uuid4())
     lane = "urgent" if urgent else "causal" if etype == "queue_idle" else "routine"
     delivery = _once_delivery(delivered) if etype == "queue_idle" else None

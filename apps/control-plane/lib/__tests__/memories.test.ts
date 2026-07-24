@@ -23,7 +23,7 @@ it('rejects an unknown stored kind instead of mapping it to period', async () =>
   } as unknown as Parameters<typeof loadMemories>[0]
 
   await expect(loadMemories(db, { playerId: 'p', simId: 's' }))
-    .rejects.toThrow('invalid sim.memory kind: weekly')
+    .rejects.toThrow('invalid memory kind: weekly')
 })
 
 it('rejects incomplete or alternate stored memory shapes', async () => {
@@ -34,7 +34,7 @@ it('rejects incomplete or alternate stored memory shapes', async () => {
   await expect(load({
     kind: 'period', stage: 'grownup', body: 'ambiguous', period: 1, abs_ticks: 1,
   }))
-    .rejects.toThrow('invalid sim.memory stage: grownup')
+    .rejects.toThrow('invalid memory stage: grownup')
   await expect(load({
     kind: 'period', stage: 'adult', body: 'ambiguous', period: null, abs_ticks: 1,
   }))
@@ -42,7 +42,7 @@ it('rejects incomplete or alternate stored memory shapes', async () => {
   await expect(load({
     kind: 'stage', stage: 'adult', body: 'ambiguous', period: null, abs_ticks: null,
   }))
-    .rejects.toThrow('invalid sim.memory abs_ticks: null')
+    .rejects.toThrow('invalid memory abs_ticks: null')
 })
 
 describe('formatMemories', () => {

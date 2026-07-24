@@ -11,10 +11,11 @@ import {
   claimIngress,
   completeIngress,
   ingressExecutionFence,
-  noteDecision,
   recordModHealth,
+  recordTurn,
   releaseIngressClaim,
-  scopeKey,
+  resolveRun,
+  runIdentity,
   type Db,
   type IngressRequestIdentity,
 } from '../../../../packages/db/index'
@@ -25,7 +26,7 @@ import {
   setSimStatus,
 } from '../control'
 import { admittedFence } from './capture-test'
-import { testDbUrl } from './test-db'
+import { resetPlayers, resetUsers, seedPlayer, testDbUrl } from './test-db'
 
 describe('durable ingress receipts (postgres)', () => {
   const client = postgres(testDbUrl(), { max: 6 })
@@ -33,10 +34,12 @@ describe('durable ingress receipts (postgres)', () => {
   const prefix = `ingress-${process.pid}-${Date.now()}`
   const userId = `${prefix}-user`
   const playerId = `${prefix}-player`
-  const simId = 'sim-1'
+  const simId = '1'
   const scope = [playerId, simId] as const
+  const roster = { simName: null, householdId: 'household-1', householdName: 'Goth' }
   let captureSessionId = ''
   let nextSequence = 0
+  let runId = ''
 
   const identity = (
     kind: 'event' | 'chat',
@@ -67,29 +70,33 @@ describe('durable ingress receipts (postgres)', () => {
     return result
   }
 
+  /** Enable one roster member. Only `/v1/household` may create the row, so registration first. */
+  const enable = async (id: string) => {
+    await registerSim(db, userId, { playerId, simId: id }, roster)
+    await db.execute(sql`
+      UPDATE sim SET model = 'model-a', status = 'enabled'
+      WHERE player_id = ${playerId} AND sim_id = ${id}`)
+  }
+
   beforeEach(async () => {
+    await resetPlayers(db, `${prefix}%`)
+    await seedPlayer(db, userId, playerId)
     captureSessionId = randomUUID()
     nextSequence = 0
-    await registerSim(db, userId, { playerId, simId })
-    await db.execute(sql`
-      UPDATE sim.config SET model = 'model-a', status = 'enabled'
-      WHERE player_id = ${playerId} AND sim_id = ${simId}`)
+    await enable(simId)
     await registerCaptureSession(db, userId, playerId, captureSessionId)
+    runId = await resolveRun(db, scope, runIdentity({
+      provider: 'openrouter', model: 'model-a', params: {}, codeVersion: null,
+    }))
   })
 
-  afterEach(async () => {
-    await db.execute(sql`DELETE FROM sim.pending WHERE user_id = ${userId}`)
-    await db.execute(sql`DELETE FROM sim.scheduled_work WHERE player_id = ${playerId}`)
-    await db.execute(sql`DELETE FROM sim.ingress_receipt WHERE user_id = ${userId}`)
-    await db.execute(sql`DELETE FROM sim.decision_log WHERE scope = ${scopeKey(scope)}`)
-    await db.execute(sql`DELETE FROM sim.dedupe WHERE scope = ${scopeKey(scope)}`)
-    await db.execute(sql`DELETE FROM sim.lease WHERE scope = ${scopeKey(scope)}`)
-    await db.execute(sql`DELETE FROM sim.mod_health WHERE scope = ${scopeKey(scope)}`)
-    await db.execute(sql`DELETE FROM sim.config WHERE player_id = ${playerId}`)
-    await db.execute(sql`DELETE FROM sim.capture_session WHERE user_id = ${userId}`)
-  })
+  afterEach(async () => { await resetPlayers(db, `${prefix}%`) })
 
-  afterAll(async () => { await client.end() })
+  afterAll(async () => {
+    await resetPlayers(db, `${prefix}%`)
+    await resetUsers(db, `${prefix}%`)
+    await client.end()
+  })
 
   it('retains completed receipts until status collection but replays only the current request', async () => {
     const requests = [identity('event'), identity('chat')]
@@ -110,14 +117,14 @@ describe('durable ingress receipts (postgres)', () => {
       await expect(claimIngress(db, request)).resolves.toEqual({ kind: 'superseded' })
     }
     const retained = await db.execute(sql`
-      SELECT request_id FROM sim.ingress_receipt
-      WHERE user_id = ${userId}`) as { request_id: string }[]
+      SELECT request_id FROM mod_request
+      WHERE player_id = ${playerId}`) as { request_id: string }[]
     expect(retained).toHaveLength(3)
 
     await setSimStatus(db, userId, { playerId, simId }, 'paused')
     const rows = await db.execute(sql`
-      SELECT count(*)::int AS n FROM sim.ingress_receipt
-      WHERE user_id = ${userId}`) as { n: number }[]
+      SELECT count(*)::int AS n FROM mod_request
+      WHERE player_id = ${playerId}`) as { n: number }[]
     expect(Number(rows[0]?.n)).toBe(0)
   })
 
@@ -129,8 +136,8 @@ describe('durable ingress receipts (postgres)', () => {
     await expect(claimIngress(db, delayed)).resolves.toEqual({ kind: 'superseded' })
     await expect(claimIngress(db, current)).resolves.toEqual({ kind: 'busy' })
     const rows = await db.execute(sql`
-      SELECT request_id FROM sim.ingress_receipt
-      WHERE user_id = ${userId}`) as { request_id: string }[]
+      SELECT request_id FROM mod_request
+      WHERE player_id = ${playerId}`) as { request_id: string }[]
     expect(rows.map((row) => row.request_id)).toEqual([current.requestId])
   })
 
@@ -153,58 +160,62 @@ describe('durable ingress receipts (postgres)', () => {
     expect(await recordModHealth(
       db,
       fence,
+      runId,
       { zone_generation: 1, healthy: true },
       true,
-      null,
     )).toBe(true)
+    // The parked turn hangs off the receipt: tenant, Sim, epoch and capture position are all one
+    // foreign key away, so it carries only the turn.
     await db.execute(sql`
-      INSERT INTO sim.pending
-        (request_id, user_id, player_id, sim_id, control_epoch,
-         capture_session_id, capture_sequence, state_json)
-      VALUES (${randomUUID()}, ${userId}, ${playerId}, ${simId}, 0,
-              ${captureSessionId}::uuid, 1, '{}')`)
+      INSERT INTO parked_turn (request_id, state_json)
+      VALUES (${fence.requestId}, '{}')`)
     await db.execute(sql`
-      INSERT INTO sim.scheduled_work
-        (player_id, sim_id, lane, kind, phase,
+      INSERT INTO reflection_job
+        (player_id, sim_id, lane, phase,
          window_start_ticks, window_end_ticks, input_start_ticks,
          input_start_decision_id, input_end_decision_id,
          claim_token, claim_owner, claim_control_epoch,
          claim_capture_session_id, claim_capture_sequence, claim_expires_at)
-      VALUES (${playerId}, ${simId}, 'memory', 'memory_period', 'generate',
+      VALUES (${playerId}, ${simId}, 'memory', 'generate',
               0, 1, 0, 0, 0, ${randomUUID()}::uuid, ${fence.requestId}, 0,
-              ${captureSessionId}::uuid, 1, 100)`)
+              ${captureSessionId}::uuid, 1, now() + interval '1 hour')`)
 
     const nextSessionId = randomUUID()
     await registerCaptureSession(db, userId, playerId, nextSessionId)
 
     const counts = await db.execute(sql`
       SELECT
-        (SELECT count(*)::int FROM sim.ingress_receipt WHERE player_id = ${playerId}) AS ingress,
-        (SELECT count(*)::int FROM sim.pending WHERE player_id = ${playerId}) AS pending,
-        (SELECT count(*)::int FROM sim.dedupe WHERE scope = ${scopeKey(scope)}) AS dedupe,
-        (SELECT count(*)::int FROM sim.lease WHERE scope = ${scopeKey(scope)}) AS lease,
-        (SELECT count(*)::int FROM sim.mod_health WHERE scope = ${scopeKey(scope)}) AS health`) as {
+        (SELECT count(*)::int FROM mod_request WHERE player_id = ${playerId}) AS ingress,
+        (SELECT count(*)::int FROM parked_turn) AS parked,
+        (SELECT count(*)::int FROM event_dedupe
+          WHERE player_id = ${playerId} AND sim_id = ${simId}) AS dedupe,
+        (SELECT count(*)::int FROM decision_lease
+          WHERE player_id = ${playerId} AND sim_id = ${simId}) AS lease,
+        (SELECT count(*)::int FROM mod_health
+          WHERE player_id = ${playerId} AND sim_id = ${simId}) AS health`) as {
       ingress: number
-      pending: number
+      parked: number
       dedupe: number
       lease: number
       health: number
     }[]
-    expect(counts[0]).toEqual({ ingress: 0, pending: 0, dedupe: 0, lease: 0, health: 0 })
+    // The parked turn and the lease are collected for free: both CASCADE from the receipt.
+    expect(counts[0]).toEqual({ ingress: 0, parked: 0, dedupe: 0, lease: 0, health: 0 })
     const config = await db.execute(sql`
       SELECT admitted_capture_session_id, admitted_capture_sequence, admitted_request_id
-      FROM sim.config WHERE player_id = ${playerId} AND sim_id = ${simId}`)
+      FROM sim WHERE player_id = ${playerId} AND sim_id = ${simId}`)
     expect(config[0]).toEqual({
       admitted_capture_session_id: null,
       admitted_capture_sequence: null,
       admitted_request_id: null,
     })
+    // The durable job itself is epoch-neutral: only the ATTEMPT's claim is released.
     const work = await db.execute(sql`
-      SELECT state, claim_token, claim_owner, claim_control_epoch,
+      SELECT phase, claim_token, claim_owner, claim_control_epoch,
              claim_capture_session_id, claim_capture_sequence, claim_expires_at
-      FROM sim.scheduled_work WHERE player_id = ${playerId}`)
+      FROM reflection_job WHERE player_id = ${playerId}`)
     expect(work[0]).toEqual({
-      state: 'pending',
+      phase: 'generate',
       claim_token: null,
       claim_owner: null,
       claim_control_epoch: null,
@@ -213,7 +224,7 @@ describe('durable ingress receipts (postgres)', () => {
       claim_expires_at: null,
     })
     const sessions = await db.execute(sql`
-      SELECT session_id::text, active FROM sim.capture_session
+      SELECT session_id::text, active FROM capture_session
       WHERE player_id = ${playerId} ORDER BY ordinal`) as {
       session_id: string
       active: boolean
@@ -255,14 +266,15 @@ describe('durable ingress receipts (postgres)', () => {
   })
 
   it('does not create ingress state without an exact enabled scope and registered session', async () => {
-    await db.execute(sql`
-      DELETE FROM sim.config WHERE player_id = ${playerId} AND sim_id = ${simId}`)
+    await resetPlayers(db, `${prefix}%`)
+    await seedPlayer(db, userId, playerId)
+    await registerCaptureSession(db, userId, playerId, captureSessionId)
     const request = identity('event')
 
     await expect(claimIngress(db, request)).resolves.toEqual({ kind: 'revoked' })
     const rows = await db.execute(sql`
-      SELECT count(*)::int AS n FROM sim.ingress_receipt
-      WHERE user_id = ${userId} AND request_id = ${request.requestId}`) as { n: number }[]
+      SELECT count(*)::int AS n FROM mod_request
+      WHERE player_id = ${playerId} AND request_id = ${request.requestId}`) as { n: number }[]
     expect(Number(rows[0]?.n)).toBe(0)
   })
 
@@ -302,11 +314,8 @@ describe('durable ingress receipts (postgres)', () => {
   })
 
   it('rejects one request id reused by another Sim and ingress kind', async () => {
-    const otherSimId = 'sim-2'
-    await registerSim(db, userId, { playerId, simId: otherSimId })
-    await db.execute(sql`
-      UPDATE sim.config SET model = 'model-a', status = 'enabled'
-      WHERE player_id = ${playerId} AND sim_id = ${otherSimId}`)
+    const otherSimId = '2'
+    await enable(otherSimId)
     const requestId = randomUUID()
 
     await expect(claimIngress(db, identity('event', {
@@ -339,9 +348,9 @@ describe('durable ingress receipts (postgres)', () => {
 
     expect(await completeIngress(db, first.claim, response)).toBe(false)
     const rows = await db.execute(sql`
-      SELECT response_json FROM sim.ingress_receipt
-      WHERE user_id = ${userId} AND player_id = ${playerId}
-        AND sim_id = ${simId} AND request_id = ${first.claim.requestId}`) as {
+      SELECT response_json FROM mod_request
+      WHERE player_id = ${playerId} AND sim_id = ${simId}
+        AND request_id = ${first.claim.requestId}`) as {
       response_json: string | null
     }[]
     expect(rows[0]?.response_json).toBeNull()
@@ -357,7 +366,7 @@ describe('durable ingress receipts (postgres)', () => {
     await expect(claimIngress(db, request)).resolves.toEqual({ kind: 'busy' })
   })
 
-  it('atomically commits one operational journal row with its exact response receipt', async () => {
+  it('atomically commits one turn with its exact response receipt', async () => {
     const request = identity('event')
     const claimed = await owned(request)
     const fence = ingressExecutionFence(claimed.claim)
@@ -367,18 +376,22 @@ describe('durable ingress receipts (postgres)', () => {
       provider: 'openrouter',
     }
 
-    await noteDecision(db, fence, {
-      eventId: request.requestId,
-      dispatchId: randomUUID(),
-      source: 'act',
-      idempotencyKey: `turn:${request.requestId}`,
-      usedLlm: true,
+    await recordTurn(db, fence, {
+      runId,
+      decisions: [{
+        outcome: 'act',
+        dispatchId: randomUUID(),
+        idempotencyKey: `turn:${request.requestId}`,
+        actionId: 'a'.repeat(64),
+        actionLabel: 'Serve dinner',
+      }],
     }, { claim: claimed.claim, response })
 
     await expect(claimIngress(db, request)).resolves.toEqual({ kind: 'replay', response })
     const rows = await db.execute(sql`
-      SELECT count(*)::int AS n FROM sim.decision_log
-      WHERE scope = ${scopeKey(scope)} AND event_id = ${request.requestId}`) as { n: number }[]
+      SELECT count(*)::int AS n FROM decision
+      WHERE player_id = ${playerId} AND sim_id = ${simId}
+        AND request_id = ${request.requestId}`) as { n: number }[]
     expect(Number(rows[0]?.n)).toBe(1)
   })
 

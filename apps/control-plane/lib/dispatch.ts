@@ -63,6 +63,14 @@ export const wireToolCallSchema = z.discriminatedUnion('name', [
 
 export type WireToolCall = z.infer<typeof wireToolCallSchema>
 
+/** The neutral settlement vocabulary shared by every dispatched tool. */
+export const wireToolResultSchema = z.strictObject({
+  // `opened` dispatched nothing — it drilled into the pick's own choices, which come back with it.
+  status: z.enum(['acted', 'opened', 'failed', 'gone', 'unavailable']),
+  error: z.string().max(200).optional(),
+})
+export type WireToolResult = z.infer<typeof wireToolResultSchema>
+
 /** A turn may carry reflection work beside one body choice, but never two body mutations. */
 export function hasAtMostOneBodyCall(calls: readonly { name: string }[]): boolean {
   return calls.filter((call) => call.name === 'act').length <= 1
@@ -82,7 +90,6 @@ export const wireToolCallsSchema = z
   )
 
 export const wireDecisionSchema = z.enum([
-  'no_sim',
   'noop',
   'off_lot',
   'deduped',

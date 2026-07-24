@@ -52,7 +52,7 @@ export async function resolveTenant(req: Request): Promise<Tenant | null> {
     const res = await auth.api.verifyApiKey({ body: { key } })
     if (!res.valid || !res.key) return null
 
-    // `referenceId` is `auth.user.id`; the plugin stores the owner on the key row in this database.
+    // `referenceId` is `auth_user.id`; the plugin stores the owner on the key row in this database.
     const userId = res.key.referenceId
     if (!userId) return null
     return { userId, keyId: res.key.id }
@@ -79,7 +79,7 @@ export async function verifyOwnership(
   db: Db, tenant: Tenant, playerId: string,
 ): Promise<OwnershipResult> {
   const rows = await db.execute(sql`
-    SELECT user_id FROM sim.player_owner
+    SELECT user_id FROM player
     WHERE player_id = ${playerId}
     LIMIT 1`)
   const owner = (rows[0] as { user_id: string } | undefined)?.user_id
@@ -100,10 +100,10 @@ export async function claimOwnership(
   db: Db, tenant: Tenant, playerId: string,
 ): Promise<OwnershipResult> {
   const rows = await db.execute(sql`
-    INSERT INTO sim.player_owner (player_id, user_id)
+    INSERT INTO player (player_id, user_id)
     VALUES (${playerId}, ${tenant.userId})
-    ON CONFLICT (player_id) DO UPDATE SET user_id = sim.player_owner.user_id
-      WHERE sim.player_owner.user_id = EXCLUDED.user_id
+    ON CONFLICT (player_id) DO UPDATE SET user_id = player.user_id
+      WHERE player.user_id = EXCLUDED.user_id
     RETURNING 1`)
   return rows.length > 0
     ? { ok: true }
@@ -120,7 +120,7 @@ export async function providerCredential(
   db: Db, tenant: Tenant, key = 'OPENROUTER_API_KEY',
 ): Promise<string | null> {
   const rows = await db.execute(sql`
-    SELECT value FROM sim.user_setting
+    SELECT value FROM user_setting
     WHERE user_id = ${tenant.userId} AND key = ${key} LIMIT 1`)
   const row = rows[0] as { value: string | null } | undefined
   // NO env fallback for a tenant. Falling back would hand the OPERATOR's credential to any

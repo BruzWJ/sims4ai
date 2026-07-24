@@ -2,7 +2,6 @@ import { db } from '../../../../../../../packages/db/index'
 import { defaultResumePorts, resumeTurn, toolResultEnvelopeSchema } from '../../../../../lib/agent'
 import { modJson, readModJsonRequest } from '../../../../../lib/mod-http'
 import { createRequestDeadline } from '../../../../../lib/request-deadline'
-import { getRecorder } from '../../../../../lib/runtime'
 import { wireUuidSchema } from '../../../../../lib/wire'
 
 export const dynamic = 'force-dynamic'
@@ -58,7 +57,6 @@ export async function POST(req: Request): Promise<Response> {
       { control_epoch: controlEpoch, results, idle_state: idleState },
       {
       ports: defaultResumePorts(db, tenant),
-      recorder: getRecorder(),
       tenant,
       deadline,
     },

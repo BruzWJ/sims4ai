@@ -13,15 +13,13 @@ import {
 import type { DecideResult } from './decide'
 import { verifyOwnership, type Tenant } from './auth'
 import { createWireResponse } from './dispatch'
-import { BufferedRecorder } from './recording/buffered'
-import { getRecorder } from './runtime'
 
 interface IngressRequest extends Omit<IngressRequestIdentity, 'requestHash' | 'userId'> {
   tenant: Tenant
   rawText: string
 }
 
-type IngressHandler = (claim: IngressClaim, recorder: BufferedRecorder) => Promise<DecideResult>
+type IngressHandler = (claim: IngressClaim) => Promise<DecideResult>
 
 /** Own the complete durable ingress lifecycle around one already-validated request. */
 export async function handleIngressRequest(
@@ -70,14 +68,13 @@ export async function handleIngressRequest(
   }
   if (ingress.kind !== 'claimed') return claimError(ingress.kind, request.requestId)
 
-  const recorder = new BufferedRecorder(getRecorder())
   let result: DecideResult
   try {
-    result = await handle(ingress.claim, recorder)
+    result = await handle(ingress.claim)
   } catch (error) {
     return failIngress(db, ingress.claim, error)
   }
-  return finishIngress(db, ingress.claim, result, recorder)
+  return finishIngress(db, ingress.claim, result)
 }
 
 function ingressResponse(response: IngressResponse): Response {
@@ -114,11 +111,14 @@ function claimError(
   })
 }
 
+/**
+ * The receipt is normally settled inside the turn's own transaction, atomically with the record
+ * of what the Sim did. This is the backstop for the paths that record nothing at all.
+ */
 async function finishIngress(
   db: Db,
   claim: IngressClaim,
   result: DecideResult,
-  recorder: BufferedRecorder,
 ): Promise<Response> {
   const retryable = 'error' in result.body && result.body.error.retryable === true
   if (retryable) {
@@ -155,7 +155,6 @@ async function finishIngress(
     }
     return technicalError('INGRESS_PROCESSING_ERROR', claim.requestId, error)
   }
-  recorder.flush()
   return ingressResponse(response)
 }
 

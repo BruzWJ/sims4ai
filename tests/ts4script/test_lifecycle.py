@@ -256,8 +256,27 @@ def test_household_response_must_echo_the_exact_capture_session(monkeypatch):
 def test_household_contract_failure_clears_stale_enabled_projection(monkeypatch):
     monkeypatch.setattr(lifecycle.game_thread, "generation", lambda: 12)
     monkeypatch.setattr(lifecycle.sim_context, "household_roster", lambda: None)
-    monkeypatch.setattr(lifecycle.sim_context, "household_identity", lambda: (None, None))
+    monkeypatch.setattr(lifecycle.sim_context, "household_identity", lambda: None)
     monkeypatch.setattr(lifecycle.player_id, "get_player_id", lambda: "player")
+    cleared = []
+    monkeypatch.setattr(lifecycle.driven, "clear", lambda: cleared.append(True))
+    posted = []
+    monkeypatch.setattr(lifecycle.http_client, "post_household", lambda body: posted.append(body))
+
+    lifecycle._sync_household(zone_generation=12)
+
+    assert cleared == [True]
+    assert posted == []
+
+
+def test_household_identity_failure_refuses_to_publish_nulls(monkeypatch):
+    """household_id/household_name are NOT NULL: an unreadable household is a state to retry, so even
+    with a good roster the sync clears the projection and sends nothing rather than blanking it."""
+    monkeypatch.setattr(lifecycle.game_thread, "generation", lambda: 12)
+    monkeypatch.setattr(lifecycle.sim_context, "household_roster", lambda: [{"sim_id": "1"}])
+    monkeypatch.setattr(lifecycle.sim_context, "household_identity", lambda: None)
+    monkeypatch.setattr(lifecycle.player_id, "get_player_id", lambda: "player")
+    lifecycle.capture.begin(12)
     cleared = []
     monkeypatch.setattr(lifecycle.driven, "clear", lambda: cleared.append(True))
     posted = []

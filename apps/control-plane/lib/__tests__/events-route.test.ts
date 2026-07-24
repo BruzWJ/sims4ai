@@ -18,8 +18,6 @@ vi.mock('../ingress', () => ({
 }))
 
 import { POST } from '../../app/api/v1/events/route'
-import { BufferedRecorder } from '../recording/buffered'
-import { NullRecorder } from '../recording/writer'
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -27,22 +25,21 @@ beforeEach(() => {
   mocks.defaultPorts.mockReturnValue({
     getSim: async () => null,
   })
+  // The handler takes ONE argument now: recording is synchronous inside the turn's own
+  // transaction, so there is no recorder to hand down the ingress path.
   mocks.handleIngressRequest.mockImplementation(async (_db, _request, handle) => {
-    const result = await handle(
-      {
-        kind: 'event',
-        userId: 'user-1',
-        playerId: 'player-00000000000000000000000000000001',
-        simId: '1',
-        requestId: '00000000-0000-4000-8000-000000000401',
-        requestHash: 'hash',
-        captureSessionId: GAME_EVENT.capture_session_id,
-        captureSequence: GAME_EVENT.capture_sequence,
-        controlEpoch: GAME_EVENT.control_epoch,
-        token: 'token',
-      },
-      new BufferedRecorder(new NullRecorder()),
-    )
+    const result = await handle({
+      kind: 'event',
+      userId: 'user-1',
+      playerId: 'player-00000000000000000000000000000001',
+      simId: '1',
+      requestId: '00000000-0000-4000-8000-000000000401',
+      requestHash: 'hash',
+      captureSessionId: GAME_EVENT.capture_session_id,
+      captureSequence: GAME_EVENT.capture_sequence,
+      controlEpoch: GAME_EVENT.control_epoch,
+      token: 'token',
+    })
     return Response.json(result.body, { status: result.status })
   })
 })
@@ -79,7 +76,9 @@ describe('POST /v1/events current mod contract', () => {
     )
   })
 
-  it('terminates the paired no-Sim sentinel without creating Sim-scoped ingress state', async () => {
+  it('refuses a scopeless event as malformed rather than as something a Sim lived', async () => {
+    // There is no `no_sim` outcome and no second envelope: an event with no Sim fails the one
+    // strict schema and is refused 400 before any gate. ARCHITECTURE.md §8.
     const response = await POST(
       new Request('http://localhost/v1/events', {
         method: 'POST',
@@ -92,12 +91,8 @@ describe('POST /v1/events current mod contract', () => {
       }),
     )
 
-    expect(response.status).toBe(200)
-    expect(await response.json()).toMatchObject({
-      request_id: GAME_EVENT.event_id,
-      decision: 'no_sim',
-      tool_calls: [],
-    })
+    expect(response.status).toBe(400)
+    expect(await response.json()).toMatchObject({ error: { code: 'INVALID_EVENT' } })
     expect(mocks.defaultPorts).not.toHaveBeenCalled()
     expect(mocks.handleIngressRequest).not.toHaveBeenCalled()
   })

@@ -36,9 +36,54 @@ class MakeEspressoSuperInteraction:   # real affordances are tuned classes; __na
     guid64 = 1001
 
 
+class _EnqueueResult:
+    """EA's EnqueueResult, modelled from the shipped `event_testing.results` bytecode.
+
+    It carries `(test_result, execute_result)` and exposes the queued interaction through an
+    `interaction` PROPERTY that delegates to `execute_result.interaction` — so the nested field
+    and the accessor are two paths to one value, not two shapes. Reading the accessor is the
+    engine's own idiom (`AffordanceObjectPair.test_and_execute` returns this object).
+    """
+    __slots__ = ('execute_result', 'test_result')
+
+    def __init__(self, test_result, execute_result):
+        self.test_result = test_result
+        self.execute_result = execute_result
+
+    def __bool__(self):
+        return bool(self.test_result and self.execute_result)
+
+    @property
+    def interaction(self):
+        return self.execute_result.interaction
+
+
+class _ExecuteResult:
+    """EA's ExecuteResult: truthy on `result`, and where the interaction actually lives."""
+    __slots__ = ('interaction', 'result')
+
+    def __init__(self, result, interaction=None):
+        self.result = result
+        self.interaction = interaction
+
+    def __bool__(self):
+        return bool(self.result)
+
+
+def _enqueue_result(test_result, interaction=None):
+    """The one EnqueueResult EA returns from both aop.test_and_execute and
+    Sim.push_super_affordance; the doubles must never disagree about its shape."""
+    return _EnqueueResult(
+        test_result,
+        _ExecuteResult(True, interaction) if test_result else _ExecuteResult(False),
+    )
+
+
 class _AOP:
     """The exact public AffordanceObjectPair fields used by the target EA build."""
-    def __init__(self, aff, target, *, parameters=None):
+    def __init__(
+            self, aff, target, *, parameters=None,
+            super_affordance=None, super_interaction=None):
         if not hasattr(aff, "potential_pie_menu_sub_interactions_gen"):
             aff.potential_pie_menu_sub_interactions_gen = classmethod(
                 lambda _cls, _target, _context, _scoring_gsi_handler=None, **_kwargs: (),
@@ -46,7 +91,22 @@ class _AOP:
         aff.allow_user_directed = True
         self.affordance = aff
         self.target = target
+        self.super_affordance = aff if super_affordance is None else super_affordance
+        self.super_interaction = super_interaction
         self.interaction_parameters = parameters or {}
+
+    def test(self, context):
+        if (self.super_interaction is not None
+                and type(getattr(self.super_interaction, "id", None)) is not int):
+            return False
+        return context.sim._test_aop(self, context)
+
+    def test_and_execute(self, context):
+        test_result = self.test(context)
+        return _enqueue_result(
+            test_result,
+            context.sim._enqueue_aop(self, context) if test_result else None,
+        )
 
 
 class _SimInstance:
@@ -57,6 +117,7 @@ class _SimInstance:
         self._pushed = pushed
         self._tests = list(tests or (True,))
         self.test_calls = []
+        self.executed_aops = []
         self.queued = []
 
     def _test_aop(self, aop, ctx):
@@ -66,10 +127,26 @@ class _SimInstance:
         return self._tests.pop(0) if len(self._tests) > 1 else self._tests[0]
 
     def _execute_aop(self, aop, ctx):
+        self.executed_aops.append(aop)
         self._pushed.append((
             aop.affordance, aop.target, ctx, dict(aop.interaction_parameters),
         ))
-        return types.SimpleNamespace()
+
+    def _enqueue_aop(self, aop, context):
+        self._execute_aop(aop, context)
+        base = sys.modules[
+            "interactions.base.super_interaction"
+        ].SuperInteraction
+        interaction = base(aop, context)
+        interaction.aop = aop
+        interaction.affordance = aop.affordance
+        interaction.target = aop.target
+        interaction.context = context
+        interaction.interaction_parameters = dict(aop.interaction_parameters)
+        interaction.super_interaction = aop.super_interaction
+        self.queue.append(interaction)
+        self.queued.append(interaction)
+        return interaction
 
     def test_super_affordance(self, affordance, target, context, **parameters):
         aop = types.SimpleNamespace(
@@ -87,9 +164,7 @@ class _SimInstance:
         )
         test_result = self._test_aop(aop, context)
         if not test_result:
-            return types.SimpleNamespace(
-                test_result=False, execute_result=False, interaction=None,
-            )
+            return _enqueue_result(False)
         self._execute_aop(aop, context)
         base = sys.modules[
             "interactions.base.super_interaction"
@@ -102,10 +177,9 @@ class _SimInstance:
             affordance(None, context, **parameters)
             if is_capability else base(None, context)
         )
+        self.queue.append(interaction)
         self.queued.append(interaction)
-        return types.SimpleNamespace(
-            test_result=True, execute_result=True, interaction=interaction,
-        )
+        return _enqueue_result(True, interaction)
 
     def potential_phone_interactions(self, ctx):
         return iter(())
@@ -304,10 +378,7 @@ def _execute_batch(
         request_id=request_id,
         **capture_identity,
     )
-    if (not batch["body_deferred"] and not any(
-            isinstance(result, queued_actions.DeferredResult)
-            for result in batch["results"].values())):
-        batch.pop("body_deferred")
+    if batch["active"] is None:
         return batch
 
     deadline = time.monotonic() + 2.0
@@ -319,7 +390,6 @@ def _execute_batch(
                 capture_identity["capture_session_id"],
                 capture_identity["capture_sequence"],
                 request_id):
-            batch.pop("body_deferred")
             return batch
         time.sleep(0.001)
     raise AssertionError("tool execution did not cross the fake game queue")
@@ -337,7 +407,8 @@ def _enable_response_loop(te, sim_info, control_epoch=7):
     return control_epoch
 
 
-def _run_response_loop(te, response, request_id, **kwargs):
+def _run_response_loop(
+        te, response, request_id, drain_interactions=True, **kwargs):
     if "capture_session_id" not in kwargs:
         kwargs.update(_publish(
             te,
@@ -364,13 +435,48 @@ def _run_response_loop(te, response, request_id, **kwargs):
     deadline = time.monotonic() + 3.0
     while not completed.is_set() and time.monotonic() < deadline:
         te.game_thread._drain()
-        _drain(sim_info)
+        if drain_interactions:
+            _drain(sim_info)
         completed.wait(0.001)
     worker.join(0.1)
     assert completed.is_set(), "response settlement did not complete"
     if "error" in outcome:
         raise outcome["error"]
     return outcome["value"]
+
+
+def _completed_batch(calls, results=None, idle_state=None):
+    return {
+        "calls": list(calls),
+        "results": (
+            {call["id"]: {"status": "acted"} for call in calls}
+            if results is None else results
+        ),
+        "cursor": len(calls),
+        "active": None,
+        "idle_state": idle_state,
+    }
+
+
+def _pending_batch(calls, deferred):
+    return {
+        "calls": list(calls),
+        "results": {},
+        "cursor": 0,
+        "active": (calls[0], deferred),
+        "idle_state": None,
+    }
+
+
+def _empty_idle_state(info):
+    health = {"status": "ready", "reasons": []}
+    return {
+        "sim_context": {"sim_id": str(info.sim_id)},
+        "available_actions": {
+            "dynamic": {"entries": [], "health": health},
+            "life": {"entries": [], "health": dict(health)},
+        },
+    }
 
 
 def _submit_deferred_batch(
@@ -380,11 +486,7 @@ def _submit_deferred_batch(
     monkeypatch.setattr(
         te,
         "_start_validated_batch",
-        lambda calls, **_kwargs: started.set() or {
-            "results": {calls[0]["id"]: deferred},
-            "idle_state": None,
-            "body_deferred": True,
-        },
+        lambda calls, **_kwargs: started.set() or _pending_batch(calls, deferred),
     )
     capture_identity = (
         _publish(te, sim_info, generation, response["request_id"])
@@ -450,6 +552,8 @@ def _drain(sim_info):
     for interaction in tuple(getattr(sim, "queued", ())):
         interaction.run()
         sim.queued.remove(interaction)
+        if interaction in sim.queue:
+            sim.queue.remove(interaction)
 
 
 def _snapshot(aa, sim_info, fresh=False, sources=None):
@@ -517,10 +621,10 @@ def test_dispatch_contract_rejects_invalid_batches_before_execution(monkeypatch)
     ]
     mismatched = _wire_response(request_id, [_body_call(first)])
     mismatched["decision"] = "noop"
-    no_sim = _wire_response(request_id, [])
-    no_sim["decision"] = "no_sim"
-    assert te._validate_response(no_sim, request_id) is no_sim
-    no_sim["tool_calls"] = [_body_call(first)]
+    gated = _wire_response(request_id, [])
+    gated["decision"] = "off_lot"
+    assert te._validate_response(gated, request_id) is gated
+    gated["tool_calls"] = [_body_call(first)]
     bad_first = _body_call(first)
     bad_first["args"].pop("action_id")
     cases = [
@@ -542,7 +646,7 @@ def test_dispatch_contract_rejects_invalid_batches_before_execution(monkeypatch)
             _body_call(first), aspiration(second, "creative"),
         ]), "non-body tool after the body tool"),
         (lambda: te._validate_response(mismatched, request_id), "decision"),
-        (lambda: te._validate_response(no_sim, request_id), "decision"),
+        (lambda: te._validate_response(gated, request_id), "decision"),
         (lambda: te._validate_tool_calls([bad_first, _body_call(second)]),
          "invalid act arguments"),
     ]
@@ -583,8 +687,11 @@ def test_batch_reproves_epoch_before_owner_execution(monkeypatch):
     assert executed == []
 
 
-def test_non_body_deferred_evidence_does_not_defer_the_body_idle_snapshot(
-        monkeypatch):
+@pytest.mark.parametrize("aspiration_status", [
+    "acted", "failed", "gone", "unavailable", None,
+])
+def test_mixed_batch_settles_aspiration_before_starting_the_body(
+        monkeypatch, aspiration_status):
     aa, te, gt = _runtime(monkeypatch)
     info = _sim_info(_SimInstance([]))
     control_epoch = _enable_response_loop(te, info)
@@ -592,30 +699,22 @@ def test_non_body_deferred_evidence_does_not_defer_the_body_idle_snapshot(
     aspiration_id = "00000000-0000-4000-8000-000000000216"
     body_id = "00000000-0000-4000-8000-000000000217"
     deferred = queued_actions.DeferredResult(gt.generation())
-    idle_state = {
-        "sim_context": {"sim_id": str(info.sim_id)},
-        "available_actions": {
-            "dynamic": {
-                "entries": [],
-                "health": {"status": "ready", "reasons": []},
-            },
-            "life": {
-                "entries": [],
-                "health": {"status": "ready", "reasons": []},
-            },
-        },
-    }
+    canceled = []
+    if aspiration_status is None:
+        assert deferred.bind_cancel(lambda: canceled.append(True) or True)
+    idle_state = _empty_idle_state(info)
+    order = []
     monkeypatch.setattr(te.aspiration_tool, "prepare", lambda *_args: object())
     monkeypatch.setattr(
         te.aspiration_tool,
         "execute",
-        lambda *_args: deferred,
+        lambda *_args: order.append("aspiration") or deferred,
     )
     monkeypatch.setattr(aa, "prepare", lambda *_args: object())
     monkeypatch.setattr(
         aa,
         "execute",
-        lambda *_args: {"status": "acted"},
+        lambda *_args: order.append("body") or {"status": "acted"},
     )
     monkeypatch.setattr(
         te.sim_context, "queue_state", lambda _info: {"is_idle": True},
@@ -643,35 +742,43 @@ def test_non_body_deferred_evidence_does_not_defer_the_body_idle_snapshot(
         request_id,
     )
 
-    assert batch["body_deferred"] is False
-    assert batch["idle_state"] == idle_state
-    monkeypatch.setattr(
-        te.sim_context,
-        "queue_state",
-        lambda _info: pytest.fail(
-            "a non-body capability triggered a second body-idle wait"
-        ),
-    )
-    assert not te._poll_validated_batch(
-        batch,
-        info,
-        gt.generation(),
-        control_epoch,
-        capture_identity["capture_session_id"],
-        capture_identity["capture_sequence"],
-        request_id,
-    )
-    deferred.settle({"status": "acted"})
-    assert te._poll_validated_batch(
-        batch,
-        info,
-        gt.generation(),
-        control_epoch,
-        capture_identity["capture_session_id"],
-        capture_identity["capture_sequence"],
-        request_id,
-    )
-    assert batch["results"][aspiration_id] == {"status": "acted"}
+    def poll():
+        return te._poll_validated_batch(
+            batch,
+            info,
+            gt.generation(),
+            control_epoch,
+            capture_identity["capture_session_id"],
+            capture_identity["capture_sequence"],
+            request_id,
+        )
+
+    assert order == ["aspiration"]
+    assert batch["results"] == {}
+    assert batch["idle_state"] is None
+    if aspiration_status is None:
+        _publish(
+            te,
+            info,
+            gt.generation(),
+            "00000000-0000-4000-8000-000000000229",
+        )
+        assert poll()
+    else:
+        assert not poll()
+        deferred.settle({"status": aspiration_status})
+        assert poll()
+    if aspiration_status is None:
+        assert order == ["aspiration"]
+        assert canceled == [True]
+        assert batch["results"][aspiration_id]["status"] == "unavailable"
+        assert batch["results"][body_id]["status"] == "unavailable"
+        assert batch["idle_state"] is None
+    else:
+        assert order == ["aspiration", "body"]
+        assert batch["results"][aspiration_id] == {"status": aspiration_status}
+        assert batch["results"][body_id] == {"status": "acted"}
+        assert batch["idle_state"] == idle_state
 
 
 def test_decision_snapshot_materializes_shared_live_sources_once(monkeypatch):
@@ -828,54 +935,78 @@ def test_act_reports_gone_when_revalidation_fails(monkeypatch):
 
 
 def test_describe_is_the_same_derivation_the_action_menu_uses(monkeypatch):
-    """The menu and observed interaction must share one exact description."""
+    """Menu, event, and execution retain the exact mixer-parent AOP."""
     sim = _SimInstance([])
     parameters = {"recipe_id": 314}
 
-    class PetTheDinosaurSuperInteraction:
+    class MixerLeaf:
         guid64 = 99123
+
+    class ParentAffordance:
+        guid64 = 99124
 
     class Dinosaur:
         id = 42
 
+        def __init__(self):
+            self.parents = (
+                types.SimpleNamespace(id=701),
+                types.SimpleNamespace(id=702),
+            )
+            self.aops = tuple(
+                _AOP(
+                    MixerLeaf,
+                    self,
+                    parameters=parameters,
+                    super_affordance=ParentAffordance,
+                    super_interaction=parent,
+                )
+                for parent in self.parents
+            )
+
         def potential_interactions(self, context):
             self.context = context
-            self.aop = _AOP(
-                PetTheDinosaurSuperInteraction,
-                self,
-                parameters=parameters,
-            )
-            return iter((self.aop,))
+            return iter(self.aops)
 
     obj = Dinosaur()
-    aa, _te, _gt = _runtime(monkeypatch, objects=[obj])
-
-    from_menu = _entries(_snapshot(aa, _sim_info(sim)), "dynamic")[0]
-    directly = dynamic_actions.describe(
-        PetTheDinosaurSuperInteraction,
-        obj,
-        parameters,
-        obj.context,
-    )
+    _aa, _te, _gt = _runtime(monkeypatch, objects=[obj])
+    info = _sim_info(sim)
+    actions, resolvers, health = _owner_snapshot(dynamic_actions, info)
+    first, second = obj.aops
+    first_id = dynamic_actions.describe(first, obj.context)["id"]
+    second_id = dynamic_actions.describe(second, obj.context)["id"]
     executed = dynamic_actions.describe_executed(types.SimpleNamespace(
-        aop=obj.aop,
-        affordance=PetTheDinosaurSuperInteraction,
+        aop=first,
+        affordance=MixerLeaf,
         target=obj,
         context=obj.context,
         interaction_parameters=dict(parameters),
     ))
 
-    assert directly == from_menu
-    assert executed == from_menu
-    assert from_menu["label"] == "Pet The Dinosaur"
-    assert from_menu["target"] == "Dinosaur"
+    assert health["status"] == "ready"
+    assert {action["id"] for action in actions} == {first_id, second_id}
+    assert executed == next(action for action in actions if action["id"] == first_id)
+    assert _execute_owned_action(
+        dynamic_actions,
+        info,
+        resolvers[first_id],
+        "00000000-0000-4000-8000-000000000224",
+    ) == {"status": "acted"}
+    assert sim.executed_aops == [first]
     assert dynamic_actions.describe_executed(types.SimpleNamespace(
-        aop=obj.aop,
-        affordance=PetTheDinosaurSuperInteraction,
+        aop=first,
+        affordance=MixerLeaf,
         target=obj,
         context=obj.context,
         interaction_parameters={"recipe_id": 315},
     )) is None
+    obj.parents[1].id = None
+    assert _execute_owned_action(
+        dynamic_actions,
+        info,
+        resolvers[second_id],
+        "00000000-0000-4000-8000-000000000225",
+    ) == {"status": "gone"}
 
 
 def _stub_aspiration_manager(monkeypatch, tracks):
@@ -1037,7 +1168,7 @@ def test_submenu_uses_immediate_dispatch_scoped_idle_continuations(monkeypatch):
         for action in _entries(opened["idle_state"], "dynamic")
     }
 
-    assert opened["results"] == {dispatch_id: {"status": "acted"}}
+    assert opened["results"] == {dispatch_id: {"status": "opened"}}
     assert set(leaves) == {"Cook soup", "Cook cake"}
     assert sim._pushed == []
     assert dispatch_id not in aa._receipt_callbacks
@@ -1076,6 +1207,105 @@ def test_submenu_uses_immediate_dispatch_scoped_idle_continuations(monkeypatch):
         for action in _entries(failed["idle_state"], "dynamic")
     )
     assert failed_id not in aa._receipt_callbacks
+
+
+def test_a_pick_that_dispatched_nothing_answers_a_busy_body_with_its_choices(monkeypatch):
+    """The next choices come back whenever the pick left the Sim free to choose again.
+
+    A reaction to a passive event is picked while the Sim is mid-interaction, and every social
+    reaction is a sub-interaction leaf: if a drill-down waited for an idle body its menu would be
+    destroyed unread. Only a pick that actually queued an interaction owns the body.
+    """
+    class Compliment:
+        guid64 = 2401
+
+    class Socialize:
+        guid64 = 2400
+
+        @classmethod
+        def potential_pie_menu_sub_interactions_gen(
+                cls, target, context, _gsi=None, **parameters):
+            return ((_AOP(Compliment, target), object()),)
+
+    class Bella:
+        id = 2402
+
+        def potential_interactions(self, _context):
+            return iter((_AOP(Socialize, self),))
+
+    bella = Bella()
+    sim = _SimInstance([])
+    aa, te, _gt = _runtime(monkeypatch, objects=[bella])
+    monkeypatch.setattr(
+        te.sim_context, "queue_state", lambda _info: {"is_idle": False},
+    )
+    monkeypatch.setattr(
+        te.decision_snapshot,
+        "capture",
+        lambda info, fresh=False, continuation_id=None: {
+            "sim_context": {"sim_id": str(info.sim_id)},
+            **aa.snapshot(
+                info,
+                sim_context.capture_decision_sources(info),
+                fresh=fresh,
+                continuation_id=continuation_id,
+            ),
+        },
+    )
+    info = _sim_info(sim)
+    parent = _entries(_snapshot(aa, info), "dynamic")[0]
+    assert parent["label"] == "Socialize"
+
+    opened_id = "00000000-0000-4000-8000-000000000231"
+    opened = _execute_batch(te, [{
+        "id": opened_id,
+        "name": "act",
+        "args": {
+            "action_id": parent["id"],
+            "reason": "Bella is right there",
+            "preempt": True,
+        },
+    }], info, request_id="00000000-0000-4000-8000-000000000031")
+
+    assert opened["results"] == {opened_id: {"status": "opened"}}
+    leaves = _entries(opened["idle_state"], "dynamic")
+    assert [leaf["label"] for leaf in leaves] == ["Compliment"]
+    assert sim._pushed == []
+    assert dynamic_actions._continuations == {}
+    assert opened_id not in aa._receipt_callbacks
+
+    # The leaf IS the act: it queues an interaction, so it owns the busy body and carries no menu.
+    leaf_id = "00000000-0000-4000-8000-000000000232"
+    leaf = _execute_batch(te, [{
+        "id": leaf_id,
+        "name": "act",
+        "args": {
+            "action_id": leaves[0]["id"],
+            "reason": "say something nice",
+            "preempt": True,
+        },
+    }], info, request_id="00000000-0000-4000-8000-000000000032")
+
+    assert leaf["results"] == {leaf_id: {"status": "acted"}}
+    assert leaf["idle_state"] is None
+    assert sim._pushed[0][0:2] == (Compliment, bella)
+
+    # A pick that never started is the same case: nothing was dispatched, so the menu returns.
+    missing_id = "00000000-0000-4000-8000-000000000233"
+    missing = _execute_batch(te, [{
+        "id": missing_id,
+        "name": "act",
+        "args": {
+            "action_id": _MISSING_WIRE_ID,
+            "reason": "reach for something gone",
+            "preempt": True,
+        },
+    }], info, request_id="00000000-0000-4000-8000-000000000033")
+
+    assert missing["results"] == {missing_id: {"status": "unavailable"}}
+    assert [
+        action["label"] for action in _entries(missing["idle_state"], "dynamic")
+    ] == ["Socialize"]
 
 
 def test_nested_submenus_reuse_the_ordinary_immediate_result_path(monkeypatch):
@@ -1759,7 +1989,8 @@ def test_snapshot_keeps_distant_mapped_object_navigation_beyond_nearby_scan_cap(
     monkeypatch.setattr(
         dynamic_actions, "_MAX_OBJECTS", 1
     )  # only one object survives the cap
-    identity = dynamic_actions._choice_identity(Poke, far, {})
+    far_aop = _AOP(Poke, far)
+    identity = dynamic_actions._aop_identity(far_aop)
     far_navigation_id = dynamic_actions._stable_id(
         "navigate",
         dynamic_actions._canonical_json(["object:2", identity]),
@@ -1780,10 +2011,7 @@ def test_snapshot_keeps_distant_mapped_object_navigation_beyond_nearby_scan_cap(
             },
                 {
                     "kind": "navigate",
-                    "target": far,
-                    "affordance": Poke,
-                    "parameters": {},
-                    "identity": identity,
+                    "aop": far_aop,
                     "pick": types.SimpleNamespace(target=far),
                     "group_id": 1,
                     "label": "Go to Far Object",
@@ -1794,14 +2022,14 @@ def test_snapshot_keeps_distant_mapped_object_navigation_beyond_nearby_scan_cap(
         dynamic_actions, _sim_info(sim), sources=sources
     )
     scanned = {
-        getattr(c["target"], "id", None)
+        getattr(c["aop"].target, "id", None)
         for c in sim_cache.values()
         if c.get("kind") == "affordance"
     }
     assert 1 in scanned          # the NEAR object was scanned despite being second in manager order
     assert 2 not in scanned      # the far one was dropped by the cap
     assert any(item["id"] == far_navigation_id for item in actions)
-    assert sim_cache[far_navigation_id]["target"] is far
+    assert sim_cache[far_navigation_id]["aop"].target is far
     assert health["status"] == "partial"
     assert "nearby_object_cap" in health["reasons"]
 
@@ -1938,16 +2166,17 @@ def test_response_loop_batches_in_order_and_keeps_dispatch_failures_independent(
 
 def test_context_failure_preserves_one_acted_result_through_ambiguous_delivery(
         monkeypatch):
-    aa, te, gt = _runtime(monkeypatch)
-    executed = []
+    class Eat:
+        guid64 = 5010
+
+    food = types.SimpleNamespace(id=5011)
+    food.aop = _AOP(Eat, food)
+    food.potential_interactions = lambda _context: iter((food.aop,))
+    sim = _SimInstance([])
+    aa, te, gt = _runtime(monkeypatch, objects=[food])
+    info = _sim_info(sim)
+    action = _entries(_snapshot(aa, info), "dynamic")[0]
     posted = []
-    monkeypatch.setattr(aa, "prepare", lambda *_args: {"kind": "exact"})
-    monkeypatch.setattr(
-        aa, "execute",
-        lambda _info, _resolver, _dispatch, _args, _generation, _control_epoch,
-        _execute_current:
-        executed.append("eat") or {"status": "acted"},
-    )
     monkeypatch.setattr(
         te.decision_snapshot, "capture",
         lambda _info, fresh=False, continuation_id=None:
@@ -1963,7 +2192,6 @@ def test_context_failure_preserves_one_acted_result_through_ambiguous_delivery(
 
     monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
     monkeypatch.setattr(te.http_client, "retry_delay", lambda _attempt: 0.0)
-    info = _sim_info(_SimInstance([]))
     control_epoch = _enable_response_loop(te, info)
 
     _run_response_loop(te, _wire_response(
@@ -1973,22 +2201,25 @@ def test_context_failure_preserves_one_acted_result_through_ambiguous_delivery(
                 "id": "00000000-0000-4000-8000-000000000201",
                 "name": "act",
                 "args": {
-                    "action_id": _EAT_WIRE_ID,
+                    "action_id": action["id"],
                     "reason": "hungry",
                     "preempt": False,
                 },
             },
         ],
     ), "00000000-0000-4000-8000-000000000403", sim_info=info,
-        generation=gt.generation(), control_epoch=control_epoch)
+        generation=gt.generation(), control_epoch=control_epoch,
+        drain_interactions=False)
 
-    assert executed == ["eat"]
     assert posted == [posted[0]] * 3
     body = json.loads(posted[0].decode("utf-8"))
     assert body["results"] == {
         "00000000-0000-4000-8000-000000000201": {"status": "acted"},
     }
     assert body["control_epoch"] == control_epoch
+    assert sim.queued and sim.queued[0].finishing_type is None
+    assert sim.executed_aops == [food.aop]
+    _drain(info)
 
 
 def test_response_loop_rejects_a_second_body_without_fresh_idle_state(monkeypatch):
@@ -1998,11 +2229,7 @@ def test_response_loop_rejects_a_second_body_without_fresh_idle_state(monkeypatc
     second_id = "00000000-0000-4000-8000-000000000202"
     executed = []
     monkeypatch.setattr(te, "_start_validated_batch", lambda calls, **_kwargs: (
-        executed.append(calls) or {
-            "results": {calls[0]["id"]: {"status": "acted"}},
-            "idle_state": None,
-            "body_deferred": False,
-        }
+        executed.append(calls) or _completed_batch(calls)
     ))
     monkeypatch.setattr(te.http_client, "post_tools_result", lambda _body: _wire_response(
         request_id,
@@ -2034,19 +2261,7 @@ def test_coordinator_waits_for_authoritative_capability_then_captures_idle(
     dispatch_id = "00000000-0000-4000-8000-000000000201"
     deferred = queued_actions.DeferredResult(gt.generation())
     posted = []
-    idle_state = {
-        "sim_context": {"sim_id": str(info.sim_id)},
-        "available_actions": {
-            "dynamic": {
-                "entries": [],
-                "health": {"status": "ready", "reasons": []},
-            },
-            "life": {
-                "entries": [],
-                "health": {"status": "ready", "reasons": []},
-            },
-        },
-    }
+    idle_state = _empty_idle_state(info)
 
     monkeypatch.setattr(
         te.sim_context, "queue_state", lambda _info: {"is_idle": True},
@@ -2120,11 +2335,7 @@ def test_settlement_retains_stale_evidence_but_only_one_minimal_tombstone(
 
     def start(calls, **_kwargs):
         started.append(calls[0]["id"])
-        return {
-            "results": {calls[0]["id"]: {"status": "acted"}},
-            "idle_state": None,
-            "body_deferred": False,
-        }
+        return _completed_batch(calls)
 
     def post(frozen):
         request = json.loads(frozen.decode("utf-8"))["request_id"]
@@ -2302,11 +2513,7 @@ def test_reverse_delivery_is_rejected_by_the_tool_settlement_coordinator(
         "_start_validated_batch",
         lambda calls, **_kwargs: (
             started.append(calls[0]["id"])
-            or {
-                "results": {calls[0]["id"]: deferred},
-                "idle_state": None,
-                "body_deferred": True,
-            }
+            or _pending_batch(calls, deferred)
         ),
     )
     newer = te.submit_response(
@@ -2342,80 +2549,26 @@ def test_reverse_delivery_is_rejected_by_the_tool_settlement_coordinator(
     te.clear_runtime_state()
 
 
-def test_executed_result_settles_after_a_newer_capture_is_published(monkeypatch):
+@pytest.mark.parametrize("mode", [
+    "terminal", "continuation", "server-revoked",
+])
+def test_executed_result_is_receipted_once_across_stale_boundaries(
+        monkeypatch, mode):
     _aa, te, gt = _runtime(monkeypatch)
     info = _sim_info(_SimInstance([]))
     control_epoch = _enable_response_loop(te, info)
     request_id = "00000000-0000-4000-8000-000000000421"
     dispatch_id = "00000000-0000-4000-8000-000000000422"
-    entered = threading.Event()
-    release = threading.Event()
-    receipts = []
-    posted = []
-    monkeypatch.setattr(
-        te,
-        "_start_validated_batch",
-        lambda calls, **_kwargs: {
-            "results": {calls[0]["id"]: {"status": "acted"}},
-            "idle_state": None,
-            "body_deferred": False,
-        },
-    )
-    monkeypatch.setattr(
-        te.available_actions,
-        "after_receipt",
-        lambda dispatch, idle: receipts.append((dispatch, idle)),
-    )
-
-    def post_tools_result(frozen):
-        posted.append(json.loads(frozen.decode("utf-8")))
-        entered.set()
-        assert release.wait(1)
-        return _wire_response(request_id, [])
-
-    monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
-    identity = _publish(te, info, gt.generation(), request_id)
-    handle = te.submit_response(
-        _wire_response(request_id, [_body_call(dispatch_id)]),
-        request_id,
-        sim_info=info,
-        generation=gt.generation(),
-        control_epoch=control_epoch,
-        **identity,
-    )
-    assert entered.wait(1)
-    _publish(
-        te,
-        info,
-        gt.generation(),
-        "00000000-0000-4000-8000-000000000423",
-    )
-    release.set()
-
-    assert handle.wait()["tool_calls"] == []
-    assert posted[0]["results"] == {dispatch_id: {"status": "acted"}}
-    assert receipts == [(dispatch_id, False)]
-
-
-def test_superseded_settlement_receipts_result_but_never_runs_next_hop(monkeypatch):
-    _aa, te, gt = _runtime(monkeypatch)
-    info = _sim_info(_SimInstance([]))
-    control_epoch = _enable_response_loop(te, info)
-    request_id = "00000000-0000-4000-8000-000000000431"
-    dispatch_id = "00000000-0000-4000-8000-000000000432"
-    next_id = "00000000-0000-4000-8000-000000000433"
+    next_id = "00000000-0000-4000-8000-000000000423"
     entered = threading.Event()
     release = threading.Event()
     batches = []
     receipts = []
+    posted = []
 
     def start(calls, **_kwargs):
         batches.append(calls)
-        return {
-            "results": {calls[0]["id"]: {"status": "acted"}},
-            "idle_state": None,
-            "body_deferred": False,
-        }
+        return _completed_batch(calls)
 
     monkeypatch.setattr(te, "_start_validated_batch", start)
     monkeypatch.setattr(
@@ -2424,66 +2577,19 @@ def test_superseded_settlement_receipts_result_but_never_runs_next_hop(monkeypat
         lambda dispatch, idle: receipts.append((dispatch, idle)),
     )
 
-    def post_tools_result(_frozen):
+    def post_tools_result(frozen):
+        posted.append(json.loads(frozen.decode("utf-8")))
+        if mode == "server-revoked":
+            raise te.http_client.ControlPlaneError(
+                "request is stale",
+                code="CONTROL_REVOKED",
+                retryable=False,
+            )
         entered.set()
         assert release.wait(1)
-        return _wire_response(request_id, [_body_call(next_id)])
-
-    monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
-    identity = _publish(te, info, gt.generation(), request_id)
-    handle = te.submit_response(
-        _wire_response(request_id, [_body_call(dispatch_id)]),
-        request_id,
-        sim_info=info,
-        generation=gt.generation(),
-        control_epoch=control_epoch,
-        **identity,
-    )
-    assert entered.wait(1)
-    _publish(
-        te,
-        info,
-        gt.generation(),
-        "00000000-0000-4000-8000-000000000434",
-    )
-    release.set()
-
-    with pytest.raises(te.http_client.ControlPlaneError) as stale:
-        handle.wait()
-    assert stale.value.code == "CONTROL_REVOKED"
-    assert len(batches) == 1
-    assert receipts == [(dispatch_id, False)]
-
-
-def test_server_stale_result_is_terminal_after_dynamic_receipt(monkeypatch):
-    _aa, te, gt = _runtime(monkeypatch)
-    info = _sim_info(_SimInstance([]))
-    control_epoch = _enable_response_loop(te, info)
-    request_id = "00000000-0000-4000-8000-000000000435"
-    dispatch_id = "00000000-0000-4000-8000-000000000436"
-    receipts = []
-    attempts = []
-    monkeypatch.setattr(
-        te,
-        "_start_validated_batch",
-        lambda calls, **_kwargs: {
-            "results": {calls[0]["id"]: {"status": "acted"}},
-            "idle_state": None,
-            "body_deferred": False,
-        },
-    )
-    monkeypatch.setattr(
-        te.available_actions,
-        "after_receipt",
-        lambda dispatch, idle: receipts.append((dispatch, idle)),
-    )
-
-    def post_tools_result(frozen):
-        attempts.append(frozen)
-        raise te.http_client.ControlPlaneError(
-            "request is stale",
-            code="CONTROL_REVOKED",
-            retryable=False,
+        return _wire_response(
+            request_id,
+            [] if mode == "terminal" else [_body_call(next_id)],
         )
 
     monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
@@ -2496,59 +2602,26 @@ def test_server_stale_result_is_terminal_after_dynamic_receipt(monkeypatch):
         control_epoch=control_epoch,
         **identity,
     )
+    if mode != "server-revoked":
+        assert entered.wait(1)
+        _publish(
+            te,
+            info,
+            gt.generation(),
+            "00000000-0000-4000-8000-000000000424",
+        )
+        release.set()
 
-    with pytest.raises(te.http_client.ControlPlaneError) as stale:
-        handle.wait()
-    assert stale.value.code == "CONTROL_REVOKED"
-    assert len(attempts) == 1
+    if mode == "terminal":
+        assert handle.wait()["tool_calls"] == []
+    else:
+        with pytest.raises(te.http_client.ControlPlaneError) as stale:
+            handle.wait()
+        assert stale.value.code == "CONTROL_REVOKED"
+    assert posted[0]["results"] == {dispatch_id: {"status": "acted"}}
+    assert len(posted) == 1
+    assert len(batches) == 1
     assert receipts == [(dispatch_id, False)]
-
-
-def test_same_epoch_supersession_cancels_unrun_capability_and_settles_evidence(
-        monkeypatch):
-    _aa, te, gt = _runtime(monkeypatch)
-    info = _sim_info(_SimInstance([]))
-    control_epoch = _enable_response_loop(te, info)
-    request_id = "00000000-0000-4000-8000-000000000441"
-    dispatch_id = "00000000-0000-4000-8000-000000000442"
-    deferred = queued_actions.DeferredResult(gt.generation())
-    canceled = []
-    posted = []
-    assert deferred.bind_cancel(lambda: canceled.append(True) or True)
-
-    def post_tools_result(frozen):
-        posted.append(json.loads(frozen.decode("utf-8")))
-        return _wire_response(request_id, [])
-
-    monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
-    handle = _submit_deferred_batch(
-        monkeypatch,
-        te,
-        _wire_response(request_id, [_body_call(dispatch_id)]),
-        info,
-        gt.generation(),
-        control_epoch,
-        deferred,
-    )
-    _publish(
-        te,
-        info,
-        gt.generation(),
-        "00000000-0000-4000-8000-000000000443",
-    )
-
-    deadline = time.monotonic() + 1.0
-    while not handle.done.is_set() and time.monotonic() < deadline:
-        gt._drain()
-        time.sleep(0.001)
-    assert handle.wait()["tool_calls"] == []
-    assert canceled == [True]
-    assert posted[0]["results"] == {
-        dispatch_id: {
-            "status": "unavailable",
-            "error": "control execution revoked",
-        },
-    }
 
 
 def test_aspiration_superseded_after_enqueue_does_not_mutate_but_settles(

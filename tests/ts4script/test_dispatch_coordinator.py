@@ -21,9 +21,8 @@ class _Queue:
 
 
 class _Info:
-    sim_id = 7
-
-    def __init__(self, queue=None):
+    def __init__(self, queue=None, sim_id=7):
+        self.sim_id = sim_id
         self._sim = type("Sim", (), {"queue": queue or _Queue()})()
 
     def get_sim_instance(self):
@@ -93,7 +92,8 @@ def test_finish_before_ack_is_suppressed_when_result_contains_immediate_menu(mon
     assert emitted == []
 
 
-def test_finish_during_post_waits_for_busy_ack_then_wakes_once(monkeypatch):
+def test_earlier_unacknowledged_dispatch_blocks_a_ready_same_sim_successor(
+        monkeypatch):
     emitted = _capture(monkeypatch)
     info = _Info()
     cook_id, read_id = _dispatch_id(102), _dispatch_id(116)
@@ -102,17 +102,18 @@ def test_finish_during_post_waits_for_busy_ack_then_wakes_once(monkeypatch):
 
     coordinator.finished(cook_id)
     coordinator.acknowledge(read_id, has_idle_state=False)
+    coordinator.finished(read_id)
+    _ready(_dispatch_id(119), _Info(sim_id=8), "Write")
     _tick()
-    assert emitted == []
+    assert [(item[0].sim_id, item[2]) for item in emitted] == [(8, "Write")]
     coordinator.acknowledge(cook_id, has_idle_state=False)
     coordinator.acknowledge(cook_id, has_idle_state=False)
     coordinator.finished(cook_id)
-    coordinator.finished(read_id)
     _tick()
 
-    assert [item[2] for item in emitted] == ["Cook", "Read"]
+    assert [item[2] for item in emitted] == ["Write", "Cook"]
     _tick()
-    assert len(emitted) == 2
+    assert [item[2] for item in emitted] == ["Write", "Cook", "Read"]
 
 def test_stale_zone_closes_without_waking(monkeypatch):
     state = {"generation": 4}
@@ -215,13 +216,16 @@ def test_failed_event_scheduling_retries_and_removes_only_after_success(monkeypa
 
     monkeypatch.setattr(event_hooks, "emit_queue_idle", schedule)
     dispatch_id = _dispatch_id(113)
+    successor_id = _dispatch_id(121)
     info = _ready(dispatch_id, label="Shower")
+    _ready(successor_id, info, label="Dress")
     _tick()
-    assert len(attempts) == 1
-
+    _tick()
     _tick()
 
-    assert len(attempts) == 2
+    assert [attempt["caused_by_label"] for attempt in attempts] == [
+        "Shower", "Shower", "Dress",
+    ]
     assert coordinator.register(
         dispatch_id, info, "Shower again", 4, _CONTROL_EPOCH,
     ) is True
@@ -229,15 +233,22 @@ def test_failed_event_scheduling_retries_and_removes_only_after_success(monkeypa
 
 def test_delivery_is_owned_until_callback_and_a_failed_callback_retries(monkeypatch):
     callbacks = []
+    labels = []
     monkeypatch.setattr(coordinator.game_thread, "generation", lambda: 4)
     from ai_sim_mod import event_hooks
     monkeypatch.setattr(
         event_hooks,
         "emit_queue_idle",
-        lambda **kwargs: callbacks.append(kwargs["delivered"]) or True,
+        lambda **kwargs: (
+            labels.append(kwargs["caused_by_label"])
+            or callbacks.append(kwargs["delivered"])
+            or True
+        ),
     )
     dispatch_id = _dispatch_id(118)
+    successor_id = _dispatch_id(123)
     info = _ready(dispatch_id, label="Read")
+    _ready(successor_id, info, label="Sleep")
 
     _tick()
     _tick()
@@ -248,10 +259,14 @@ def test_delivery_is_owned_until_callback_and_a_failed_callback_retries(monkeypa
 
     callbacks[0](False)
     _tick()
-
     assert len(callbacks) == 2
-    coordinator.clear(zone_generation=4)
+    assert labels == ["Read", "Read"]
     callbacks[1](True)
+    _tick()
+    assert labels == ["Read", "Read", "Sleep"]
+
+    coordinator.clear(zone_generation=4)
+    callbacks[2](True)
 
     assert coordinator.register(
         dispatch_id, info, "Read again", 4, _CONTROL_EPOCH,

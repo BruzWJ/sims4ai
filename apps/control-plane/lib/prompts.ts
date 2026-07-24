@@ -157,7 +157,7 @@ export function recentLifeLayer(text = ''): string {
 export type ModelEventTarget = { kind: 'you' } | { kind: 'named'; name: string }
 
 /** The only action-result states the current mod can report. */
-export type ModelActionStatus = 'acted' | 'failed' | 'gone' | 'unavailable'
+export type ModelActionStatus = 'acted' | 'opened' | 'failed' | 'gone' | 'unavailable'
 
 /** Semantic events exclude transport and mechanical attribution from the Sim's awareness. */
 export type ModelFacingEvent =
@@ -202,6 +202,9 @@ const bodyResultSentence = (
   switch (event.status) {
     case 'acted':
       return `You finished ${label} — what now?`
+    // Nothing ran: the pick only narrowed to its own ways of being done.
+    case 'opened':
+      return `You have not started ${label} yet — decide exactly how.`
     case 'failed':
       return `${label} did not work — what now?`
     case 'gone':

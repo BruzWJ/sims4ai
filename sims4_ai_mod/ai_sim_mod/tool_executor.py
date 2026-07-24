@@ -17,7 +17,7 @@ from . import (
 
 _RESPONSE_KEYS = {"request_id", "reply", "provider", "tool_calls", "decision"}
 _DECISIONS = {
-    "no_sim", "noop", "off_lot", "deduped", "act", "loop_capped", "error", "busy",
+    "noop", "off_lot", "deduped", "act", "loop_capped", "error", "busy",
 }
 _TOOL_OWNERS = {
     owner.TOOL_NAME: owner
@@ -134,13 +134,13 @@ def _validate_response(response, request_id):
     return response
 
 
-def _start_validated_batch(
-        calls, sim_info, generation, control_epoch, capture_session_id,
+def _capture_executor(
+        sim_info, generation, control_epoch, capture_session_id,
         capture_sequence, request_id):
-    """Execute once on the Sim thread and return its possibly-pending exact results."""
+    """Return the exact current-request mutation fence used by every tool owner."""
     sim_key = sim_context.wire_sim_id(sim_info)
 
-    def _execute_current(operation):
+    def execute_current(operation):
         def _run():
             _require_execution_current(
                 sim_info, generation, control_epoch, capture_session_id,
@@ -159,167 +159,206 @@ def _start_validated_batch(
         except capture.CaptureUnavailableError:
             raise _control_revoked() from None
 
-    def _execute_batch():
-        prepared = {}
-        for call in calls:
-            try:
-                _require_current(
-                    sim_info, generation, control_epoch, capture_session_id,
-                    capture_sequence, request_id,
-                )
-                prepared[call["id"]] = _TOOL_OWNERS[call["name"]].prepare(
-                    sim_info, call["args"]
-                )
-            except Exception as e:
-                prepared[call["id"]] = e
+    return execute_current
 
-        results = {}
-        has_body_call = False
-        body_deferred = False
-        for call in calls:
-            dispatch_id = call["id"]
-            try:
-                resolver = prepared[dispatch_id]
-                if isinstance(resolver, Exception):
-                    raise resolver
-                owner = _TOOL_OWNERS[call["name"]]
-                _require_current(
-                    sim_info, generation, control_epoch, capture_session_id,
-                    capture_sequence, request_id,
-                )
-                native = owner.execute(
-                    sim_info,
-                    resolver,
-                    dispatch_id,
-                    call["args"],
-                    generation,
-                    control_epoch,
-                    _execute_current,
-                )
-                if isinstance(native, queued_actions.DeferredResult):
-                    results[dispatch_id] = native
-                    if owner.IS_BODY:
-                        body_deferred = True
-                else:
-                    results[dispatch_id] = dict(native)
-            except http_client.ControlPlaneError as e:
-                if e.code == "CONTROL_REVOKED":
-                    raise
-                results[dispatch_id] = {"status": "failed", "error": str(e)[:200]}
-            except Exception as e:
-                results[dispatch_id] = {"status": "failed", "error": str(e)[:200]}
-            if _TOOL_OWNERS[call["name"]].IS_BODY:
-                has_body_call = True
 
-        idle_state = None
-        if has_body_call and not body_deferred:
-            body_dispatch_id = next(
-                call["id"] for call in calls
-                if _TOOL_OWNERS[call["name"]].IS_BODY
-            )
-            try:
-                if sim_info is not None and sim_context.queue_state(sim_info)["is_idle"]:
-                    idle_state = decision_snapshot.capture(
-                        sim_info,
-                        fresh=True,
-                        continuation_id=body_dispatch_id,
-                    )
-            except Exception:
-                idle_state = None
-            finally:
-                available_actions.discard_continuation(
-                    sim_info,
-                    body_dispatch_id,
-                )
-        return {
-            "results": results,
-            "idle_state": idle_state,
-            "body_deferred": body_deferred,
-        }
+def _start_validated_batch(
+        calls, sim_info, generation, control_epoch, capture_session_id,
+        capture_sequence, request_id):
+    """Start calls in declared order until the one active call is deferred."""
+    batch = {
+        "calls": list(calls),
+        "cursor": 0,
+        "results": {},
+        "active": None,
+        "idle_state": None,
+    }
+    execute_current = _capture_executor(
+        sim_info, generation, control_epoch, capture_session_id,
+        capture_sequence, request_id,
+    )
 
-    def _run():
-        return _execute_current(_execute_batch)
+    def _start_batch():
+        _advance_validated_batch(
+            batch,
+            sim_info,
+            generation,
+            control_epoch,
+            capture_session_id,
+            capture_sequence,
+            request_id,
+            execute_current,
+        )
+        return batch
 
-    ok, results = game_thread.run_on_sim_thread_sync(
-        _run, timeout=8.0, generation=generation
+    ok, outcome = game_thread.run_on_sim_thread_sync(
+        lambda: execute_current(_start_batch),
+        timeout=8.0,
+        generation=generation,
     )
     if ok:
-        return results
-    if (isinstance(results, http_client.ControlPlaneError)
-            and results.code == "CONTROL_REVOKED"):
-        raise results
-    return {
-        "results": {
-            call["id"]: {"status": "failed", "error": str(results)[:200]}
-            for call in calls
-        },
-        "idle_state": None,
-        "body_deferred": False,
+        return outcome
+    if (isinstance(outcome, http_client.ControlPlaneError)
+            and outcome.code == "CONTROL_REVOKED"):
+        raise outcome
+    batch["results"] = {
+        call["id"]: {"status": "failed", "error": str(outcome)[:200]}
+        for call in calls
     }
+    batch["cursor"] = len(calls)
+    return batch
+
+
+def _capture_next_choices(batch, sim_info, dispatch_id):
+    """Carry the next choices whenever the pick left the Sim free to choose again."""
+    result = batch["results"].get(dispatch_id) or {}
+    try:
+        # Only a dispatched interaction occupies the body. Anything else — a sub-menu
+        # opened, an instant or failed pick — leaves the Sim free to choose at once,
+        # even while an earlier action is still running.
+        if (result.get("status") != "acted"
+                or sim_context.queue_state(sim_info)["is_idle"]):
+            batch["idle_state"] = decision_snapshot.capture(
+                sim_info,
+                fresh=True,
+                continuation_id=dispatch_id,
+            )
+    except Exception:
+        batch["idle_state"] = None
+    finally:
+        available_actions.discard_continuation(sim_info, dispatch_id)
+
+
+def _advance_validated_batch(
+        batch, sim_info, generation, control_epoch, capture_session_id,
+        capture_sequence, request_id, execute_current):
+    """Run synchronous calls serially and stop at the one active deferred call."""
+    while batch["active"] is None and batch["cursor"] < len(batch["calls"]):
+        call = batch["calls"][batch["cursor"]]
+        dispatch_id = call["id"]
+        owner = _TOOL_OWNERS[call["name"]]
+        try:
+            _require_current(
+                sim_info, generation, control_epoch, capture_session_id,
+                capture_sequence, request_id,
+            )
+            resolver = owner.prepare(sim_info, call["args"])
+            _require_current(sim_info, generation, control_epoch, capture_session_id,
+                             capture_sequence, request_id)
+            result = owner.execute(
+                sim_info,
+                resolver,
+                dispatch_id,
+                call["args"],
+                generation,
+                control_epoch,
+                execute_current,
+            )
+            if isinstance(result, queued_actions.DeferredResult):
+                batch["active"] = (call, result)
+                return
+            batch["results"][dispatch_id] = dict(result)
+        except Exception as error:
+            if getattr(error, "code", None) == "CONTROL_REVOKED":
+                raise
+            batch["results"][dispatch_id] = {
+                "status": "failed",
+                "error": str(error)[:200],
+            }
+        batch["cursor"] += 1
+        if owner.IS_BODY:
+            _capture_next_choices(batch, sim_info, dispatch_id)
 
 
 def _poll_validated_batch(
         batch, sim_info, generation, control_epoch, capture_session_id,
         capture_sequence, request_id):
-    """Advance one authoritative batch without waiting on a capability or queue drain."""
+    """Advance the one active call; never start a later call before it settles."""
     _require_execution_current(
-        sim_info,
-        generation,
-        control_epoch,
-        capture_session_id,
+        sim_info, generation, control_epoch, capture_session_id,
     )
-    pending = [
-        result for result in batch["results"].values()
-        if isinstance(result, queued_actions.DeferredResult)
-    ]
-    if not capture.is_current_request(
-            sim_context.wire_sim_id(sim_info),
+    sim_key = sim_context.wire_sim_id(sim_info)
+
+    def request_is_current():
+        return capture.is_current_request(
+            sim_key,
             generation,
             capture_session_id,
             capture_sequence,
-            request_id):
-        def _cancel():
-            for result in pending:
-                result.cancel("control execution revoked")
+            request_id,
+        )
 
-        if pending:
+    def _mark_unstarted_unavailable(start):
+        for call in batch["calls"][start:]:
+            batch["results"][call["id"]] = {
+                "status": "unavailable", "error": "control execution revoked",
+            }
+        batch["cursor"] = len(batch["calls"])
+
+    if not request_is_current() and batch["cursor"] < len(batch["calls"]):
+        active = batch["active"]
+        if active is not None:
             game_thread.run_on_sim_thread_sync(
-                _cancel, timeout=8.0, generation=generation,
+                lambda: active[1].cancel("control execution revoked"),
+                timeout=8.0,
+                generation=generation,
             )
-        batch["body_deferred"] = False
+        _mark_unstarted_unavailable(
+            batch["cursor"] + (1 if active is not None else 0)
+        )
 
-    unresolved = False
-    for dispatch_id, result in tuple(batch["results"].items()):
-        if not isinstance(result, queued_actions.DeferredResult):
-            continue
-        settled = result.poll()
+    active = batch["active"]
+    if active is not None:
+        settled = active[1].poll()
         if settled is None:
-            unresolved = True
-        else:
-            batch["results"][dispatch_id] = settled
-    if unresolved:
-        return False
+            return False
+        if batch["cursor"] >= len(batch["calls"]):
+            batch["results"][active[0]["id"]] = settled
+            batch["active"] = None
+            return True
 
-    if not batch["body_deferred"]:
-        return True
-    if ((generation is not None and game_thread.generation() != generation)
-            or not driven.is_current(sim_info, control_epoch)):
-        return True
-    ok, captured = game_thread.run_on_sim_thread_sync(
-        lambda: (
-            decision_snapshot.capture(sim_info, fresh=True)
-            if sim_context.queue_state(sim_info)["is_idle"]
-            else None
-        ),
-        timeout=8.0,
-        generation=generation,
-    )
-    if not ok:
-        return True
-    if captured is None:
-        return False
-    batch["idle_state"] = captured
-    return True
+        def _settle_and_advance():
+            call = active[0]
+            batch["results"][call["id"]] = settled
+            batch["active"] = None
+            batch["cursor"] += 1
+            if not request_is_current():
+                _mark_unstarted_unavailable(batch["cursor"])
+                return
+            if _TOOL_OWNERS[call["name"]].IS_BODY:
+                _capture_next_choices(batch, sim_info, call["id"])
+            execute_current = _capture_executor(
+                sim_info, generation, control_epoch, capture_session_id,
+                capture_sequence, request_id,
+            )
+            try:
+                execute_current(lambda: _advance_validated_batch(
+                    batch,
+                    sim_info,
+                    generation,
+                    control_epoch,
+                    capture_session_id,
+                    capture_sequence,
+                    request_id,
+                    execute_current,
+                ))
+            except http_client.ControlPlaneError as error:
+                if error.code != "CONTROL_REVOKED":
+                    raise
+                _mark_unstarted_unavailable(batch["cursor"])
+
+        ok, outcome = game_thread.run_on_sim_thread_sync(
+            _settle_and_advance,
+            timeout=8.0,
+            generation=generation,
+        )
+        if not ok:
+            if (isinstance(outcome, http_client.ControlPlaneError)
+                    and outcome.code == "CONTROL_REVOKED"):
+                raise outcome
+            raise RuntimeError(str(outcome))
+
+    return batch["active"] is None and batch["cursor"] >= len(batch["calls"])
 
 
 class _Settlement:
@@ -587,7 +626,10 @@ class _SettlementCoordinator:
             result_body = {
                 "request_id": state.current["request_id"],
                 "control_epoch": state.control_epoch,
-                "results": state.batch["results"],
+                "results": {
+                    call["id"]: state.batch["results"][call["id"]]
+                    for call in state.batch["calls"]
+                },
                 "idle_state": state.batch["idle_state"],
             }
             state.frozen_result = http_client.freeze_body(result_body)
@@ -673,16 +715,12 @@ class _SettlementCoordinator:
         batch = state.batch
         if batch is None:
             return
-        pending = [
-            result for result in batch["results"].values()
-            if isinstance(result, queued_actions.DeferredResult)
-        ]
-        if not pending:
+        active = batch["active"]
+        if active is None:
             return
 
         def _cancel():
-            for result in pending:
-                result.cancel("control execution revoked")
+            active[1].cancel("control execution revoked")
 
         game_thread.run_on_sim_thread_sync(
             _cancel, timeout=8.0, generation=state.generation,
@@ -696,11 +734,7 @@ class _SettlementCoordinator:
     @staticmethod
     def _abandon_receipts(state):
         for call in state.current["tool_calls"]:
-            abandon = getattr(
-                _TOOL_OWNERS[call["name"]], "abandon_receipt", None,
-            )
-            if callable(abandon):
-                abandon(call["id"])
+            _TOOL_OWNERS[call["name"]].abandon_receipt(call["id"])
 
     def stop(self):
         with self._lock:

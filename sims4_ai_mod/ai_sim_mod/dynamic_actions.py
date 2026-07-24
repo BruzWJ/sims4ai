@@ -16,10 +16,6 @@ _DEFAULT_LIMIT = 40
 _continuations = {}
 
 
-class MenuOpened(dict):
-    """An immediate body result that opened a native menu without dispatching."""
-
-
 def after_receipt(dispatch_id, has_idle_state):
     """A result receipt belongs only to this owner's registered native dispatch."""
     dispatch_coordinator.acknowledge(
@@ -33,11 +29,8 @@ def abandon_receipt(dispatch_id):
 
 
 def tracks_receipt(result):
-    return (
-        isinstance(result, dict)
-        and not isinstance(result, MenuOpened)
-        and result.get("status") == "acted"
-    )
+    """Only a dispatched interaction owns a receipt; "opened" ran nothing."""
+    return isinstance(result, dict) and result.get("status") == "acted"
 
 
 def _stable_id(kind, ident):
@@ -123,7 +116,7 @@ def _canonical_json(value):
 
 
 def _aop_parameters(aop):
-    """A lossless kwargs snapshot, or None when the AOP cannot be pushed exactly."""
+    """A lossless kwargs snapshot, or None when the AOP cannot be retained exactly."""
     try:
         parameters = dict(aop.interaction_parameters)
     except Exception:
@@ -137,14 +130,28 @@ def _aop_parameters(aop):
     return parameters
 
 
-def _choice_identity(affordance, target, parameters):
-    """Canonicalize exactly the arguments later supplied to ``push_super_affordance``."""
-    affordance_guid = _sc.tuning_guid(affordance)
-    target_ident = _persistent_ident(target)
-    if affordance_guid is None or target_ident is None:
-        return None
+def _aop_identity(aop):
+    """Mirror the engine AOP equivalence contract with stable live identities."""
     try:
-        return [affordance_guid, target_ident, _canonical(parameters)]
+        cls = type(aop)
+        module = cls.__module__
+        name = getattr(cls, "__qualname__", None) or cls.__name__
+        affordance_guid = _sc.tuning_guid(aop.affordance)
+        target_ident = _persistent_ident(aop.target)
+        parameters = _aop_parameters(aop)
+        if (not isinstance(module, str) or not module
+                or not isinstance(name, str) or not name
+                or affordance_guid is None or target_ident is None
+                or parameters is None):
+            return None
+        return [
+            [module, name],
+            affordance_guid,
+            target_ident,
+            _canonical(parameters),
+            _canonical(aop.super_affordance),
+            _canonical(aop.super_interaction),
+        ]
     except Exception:
         return None
 
@@ -190,13 +197,18 @@ def _label_for(affordance, target, parameters, context):
     return name.title() if name else "Do something"
 
 
-def describe(affordance, target, parameters, context):
-    """Derive the shared game-authored vocabulary for offered and witnessed affordances."""
-    if context is None or not isinstance(parameters, dict):
-        raise ValueError("affordance description requires exact parameters and context")
-    identity = _choice_identity(affordance, target, parameters)
+def describe(aop, context):
+    """Derive one descriptor from the exact offered or witnessed engine AOP."""
+    if context is None:
+        raise ValueError("affordance description requires an exact context")
+    identity = _aop_identity(aop)
     if identity is None:
         raise ValueError("affordance description has no canonical identity")
+    affordance = aop.affordance
+    target = aop.target
+    parameters = _aop_parameters(aop)
+    if parameters is None:
+        raise ValueError("affordance description has no canonical parameters")
     return {
         "id": _stable_id(
             "affordance",
@@ -226,7 +238,7 @@ def describe_executed(interaction):
                 or _canonical_json(aop_parameters)
                 != _canonical_json(interaction_parameters)):
             return None
-        return describe(affordance, target, aop_parameters, context)
+        return describe(aop, context)
     except Exception:
         return None
 
@@ -293,7 +305,7 @@ def _phone_pairs(sim, context, scan_state=None):
 
 
 def _terrain_navigation_choice(sim, destination, scan_state=None):
-    """Discover a terrain choice, then test the extracted push contract through the Sim."""
+    """Discover and retain one exact engine-authored terrain AOP."""
     try:
         import services
         from objects.terrain import TerrainPoint
@@ -326,12 +338,7 @@ def _terrain_navigation_choice(sim, destination, scan_state=None):
             target, terrain_context
         )
         exact_target = getattr(aop, "target", None)
-        affordance = getattr(aop, "affordance", None)
-        parameters = _aop_parameters(aop)
-        identity = (
-            None if parameters is None
-            else _choice_identity(affordance, exact_target, parameters)
-        )
+        identity = _aop_identity(aop)
         context = queued_actions.interaction_context(
             sim, False, pick=pick, group_id=group_id,
         )
@@ -339,8 +346,7 @@ def _terrain_navigation_choice(sim, destination, scan_state=None):
             _mark_incomplete(scan_state, "navigation_aop_unavailable")
             return None
         try:
-            if not sim.test_super_affordance(
-                    affordance, exact_target, context, **parameters):
+            if not aop.test(context):
                 return None
         except Exception:
             _mark_incomplete(scan_state, "navigation_affordance_test_failed")
@@ -358,10 +364,7 @@ def _terrain_navigation_choice(sim, destination, scan_state=None):
         }
         resolver = {
             "kind": "navigate",
-            "target": exact_target,
-            "affordance": affordance,
-            "parameters": parameters,
-            "identity": identity,
+            "aop": aop,
             "pick": pick,
             "group_id": group_id,
             "label": label,
@@ -417,7 +420,7 @@ def _gather(sources, limit):
                 or target is not getattr(aop, "target", None)):
             _mark_incomplete(state, "affordance_binding_changed")
             return
-        pair = _prepare_choice(sim, context, aop, state)
+        pair = _prepare_choice(context, aop, state)
         if pair is None:
             return
         entry, resolver = pair
@@ -525,9 +528,13 @@ def _result(status, error=None):
     return result
 
 
-def _submenu(sim, prepared, context):
+def _submenu(prepared, context):
     """Expand one revalidated parent into its exact immediate native children."""
-    affordance = prepared["affordance"]
+    aop = prepared["aop"]
+    affordance = aop.affordance
+    parameters = _aop_parameters(aop)
+    if parameters is None:
+        raise ValueError("pie menu parent parameters are unavailable")
     generator = getattr(
         affordance, "potential_pie_menu_sub_interactions_gen", None,
     )
@@ -535,10 +542,10 @@ def _submenu(sim, prepared, context):
         return None
     try:
         potentials = tuple(generator(
-            prepared["target"],
+            aop.target,
             context,
             None,
-            **prepared["parameters"]
+            **parameters
         ) or ())
     except Exception as error:
         raise ValueError("pie menu expansion failed: %s" % error) from None
@@ -551,7 +558,7 @@ def _submenu(sim, prepared, context):
     for potential in potentials:
         try:
             leaf, _score = potential
-            pair = _prepare_choice(sim, context, leaf, state)
+            pair = _prepare_choice(context, leaf, state)
         except Exception:
             _mark_incomplete(state, "pie_menu_entry_unavailable")
             continue
@@ -573,41 +580,32 @@ def _submenu(sim, prepared, context):
     }
 
 
-def _prepare_choice(sim, context, aop, scan_state):
+def _prepare_choice(context, aop, scan_state):
     """Bind and re-test one exact AOP for a snapshot or submenu continuation."""
     if aop is None:
         _mark_incomplete(scan_state, "exact_aop_contract_unavailable")
         return None
     try:
         affordance = aop.affordance
-        target = aop.target
         if not affordance.allow_user_directed:
             return None
     except Exception:
         _mark_incomplete(scan_state, "allow_user_directed_unavailable")
         return None
-    parameters = _aop_parameters(aop)
-    identity = (
-        None if parameters is None
-        else _choice_identity(affordance, target, parameters)
-    )
-    if identity is None:
-        _mark_incomplete(scan_state, "affordance_identity_unencodable")
-        return None
     try:
-        if not sim.test_super_affordance(
-                affordance, target, context, **parameters):
+        if not aop.test(context):
             return None
     except Exception:
         _mark_incomplete(scan_state, "affordance_test_failed")
         return None
-    entry = describe(affordance, target, parameters, context)
+    try:
+        entry = describe(aop, context)
+    except ValueError:
+        _mark_incomplete(scan_state, "affordance_identity_unencodable")
+        return None
     return entry, {
         "kind": "affordance",
-        "target": target,
-        "affordance": affordance,
-        "parameters": parameters,
-        "identity": identity,
+        "aop": aop,
         "label": entry["label"],
     }
 
@@ -640,43 +638,34 @@ def execute(
     if sim is None:
         return _result("unavailable")
     kind = prepared.get("kind")
+    aop = prepared.get("aop")
     if kind == "navigate":
         pick = prepared.get("pick")
         group_id = prepared.get("group_id")
         if (pick is None or group_id is None
-                or getattr(pick, "target", None) is not prepared.get("target")):
+                or aop is None
+                or getattr(pick, "target", None) is not getattr(aop, "target", None)):
             return _result("gone")
     elif kind != "affordance":
         return _result("failed", "unknown dynamic action kind")
-    if _choice_identity(
-            prepared.get("affordance"),
-            prepared.get("target"),
-            prepared.get("parameters"),
-    ) != prepared.get("identity"):
-        return _result("gone")
     if kind == "affordance":
         context = queued_actions.interaction_context(sim, args["preempt"])
         if context is None:
             return _result("unavailable")
         try:
-            if not sim.test_super_affordance(
-                    prepared["affordance"],
-                    prepared["target"],
-                    context,
-                    **prepared["parameters"]):
+            if not aop.test(context):
                 return _result("gone")
-            continuation = _submenu(sim, prepared, context)
+            continuation = _submenu(prepared, context)
         except Exception as error:
             return _result("failed", error)
         if continuation is not None:
+            # Nothing was dispatched: the drill-down is a choice, not an act.
             _register_continuation(sim_info, dispatch_id, continuation)
-            return MenuOpened(status="acted")
-    return queued_actions.push_native(
+            return _result("opened")
+    return queued_actions.push_exact_aop(
         sim_info,
         sim,
-        prepared["affordance"],
-        prepared["target"],
-        prepared["parameters"],
+        aop,
         dispatch_id,
         prepared["label"],
         args["preempt"],

@@ -50,3 +50,7 @@ def execute(
 
 def after_receipt(_dispatch_id, _has_idle_state):
     pass
+
+
+def abandon_receipt(_dispatch_id):
+    pass

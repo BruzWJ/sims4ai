@@ -6,7 +6,6 @@ export const CALL_META: CallMeta = {
   generationId: 'generation-1',
   finishReason: 'stop',
   latencyMs: 10,
-  attempt: 1,
   usage: {
     promptTokens: 10,
     completionTokens: 4,
@@ -22,7 +21,6 @@ export const CALL_META: CallMeta = {
 export const reply = (over: Partial<GenerateResult> = {}): GenerateResult => ({
   text: 'I let this moment pass.',
   toolCalls: [],
-  rawResponse: { id: 'raw-1' },
   meta: CALL_META,
   ...over,
 })

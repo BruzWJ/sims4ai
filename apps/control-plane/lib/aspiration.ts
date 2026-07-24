@@ -11,12 +11,6 @@ export const setAspirationDispatchSchema = z.strictObject({
 })
 export type SetAspirationDispatch = z.infer<typeof setAspirationDispatchSchema>
 
-/** Every exact result shape the current reflection-only aspiration executor can produce. */
-export const setAspirationResultSchema = z.strictObject({
-  status: z.enum(['acted', 'failed']),
-  error: z.string().max(200).optional(),
-})
-
 export function createSetAspirationDispatch(aspiration: string): SetAspirationDispatch {
   return {
     id: randomUUID(),

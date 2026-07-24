@@ -3,7 +3,7 @@
  *
  * Installed mods close the connection after 25 seconds. Generative work therefore stops at
  * 20 seconds, preserving five seconds for survival fallback, durable settlement, and JSON
- * serialization. The absolute deadline is deliberately never persisted in `sim.pending`: every
+ * serialization. The absolute deadline is deliberately never persisted in `parked_turn`: every
  * result request gets a fresh transport window.
  */
 export const REQUEST_GENERATION_BUDGET_MS = 20_000

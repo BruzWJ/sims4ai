@@ -22,9 +22,11 @@ import { APICallError, generateText, jsonSchema } from 'ai'
 import type { JSONSchema7, ToolSet } from 'ai'
 import { createHash } from 'node:crypto'
 
-import type {
-  ProviderAttemptIdentity,
-  ProviderAttemptSettlement,
+import {
+  stableStringify,
+  type LlmCallRequest,
+  type LlmCallResult,
+  type LlmCallSettlement,
 } from '../../../packages/db/index'
 
 export interface TokenUsage {
@@ -44,8 +46,6 @@ export interface CallMeta {
   generationId: string | null
   finishReason: string | null
   latencyMs: number
-  /** Which attempt produced this reply; retries count. 1 on a first-try success. */
-  attempt: number
   usage: TokenUsage
   /** Exact decimal string. NEVER parse this into a number. ARCHITECTURE.md §7-§8. */
   costUsd: string | null
@@ -57,8 +57,6 @@ export interface CallMeta {
 export interface GenerateResult {
   text: string | null
   toolCalls: { id?: string; name?: string; args?: Record<string, unknown> }[]
-  /** Provider response body exactly as received, excluding transport headers and credentials. */
-  rawResponse?: Record<string, unknown> | null
   meta: CallMeta
 }
 
@@ -69,18 +67,19 @@ export interface ProviderConfig {
   baseUrl?: string
 }
 
+/** What this layer knows about an attempt; the run and the job it belongs to are the caller's. */
+export type LlmCallAttempt = Pick<LlmCallRequest, 'provider' | 'requestedModel' | 'promptText'>
+
 export interface GenerateOptions {
   system: string
   messages: { role: 'user' | 'assistant'; content: string }[]
   tools?: unknown
   maxTokens?: number
   timeoutMs: number
-  /** Exact run configuration whose behavior this physical request measures. */
-  runConfigDigest: string
   /** Exact physical-attempt gate, invoked immediately before every provider request. */
-  beginAttempt: (attempt: ProviderAttemptIdentity) => Promise<string | null>
+  beginAttempt: (attempt: LlmCallAttempt) => Promise<string | null>
   /** Persist the physical provider outcome before interpreting the returned generation. */
-  finishAttempt: (attemptId: string, settlement: ProviderAttemptSettlement) => Promise<void>
+  finishAttempt: (attemptId: string, settlement: LlmCallSettlement) => Promise<void>
 }
 
 export class LlmCapacityExhaustedError extends Error {
@@ -225,20 +224,6 @@ export function providerCacheKey(cfg: ProviderConfig): string {
   return `${cfg.provider}|${cfg.model}|${cfg.baseUrl ?? DEFAULT_BASE_URL}|${keyHash}`
 }
 
-/** Stable provider identity including the credential, without persisting the credential itself. */
-export function providerConfigDigest(cfg: ProviderConfig): string {
-  const hash = createHash('sha256')
-  for (const value of [
-    cfg.provider,
-    cfg.model,
-    cfg.baseUrl ?? DEFAULT_BASE_URL,
-    cfg.apiKey,
-  ]) {
-    hash.update(String(value.length)).update(':').update(value)
-  }
-  return hash.digest('hex')
-}
-
 /** Resolve (and memoise) the language model for one Sim's provider config. */
 export function getModel(cfg: ProviderConfig): CachedModel {
   const key = providerCacheKey(cfg)
@@ -335,7 +320,9 @@ export async function generate(
   const model = getModel(cfg)
   const tools = toToolSet(opts.tools)
   const abortSignal = AbortSignal.timeout(opts.timeoutMs)
-  const providerDigest = providerConfigDigest(cfg)
+  // The exact generation input, verbatim and once. The rendered prompt, the layer manifest and
+  // the message array were three views of one thing; this is the one that survives.
+  const promptText = stableStringify({ system: opts.system, messages: opts.messages })
 
   let lastErr: unknown
   let attemptsStarted = 0
@@ -343,10 +330,8 @@ export async function generate(
     abortSignal.throwIfAborted()
     const attemptId = await opts.beginAttempt({
       provider: cfg.provider,
-      model: cfg.model,
-      providerConfigDigest: providerDigest,
-      runConfigDigest: opts.runConfigDigest,
-      retryOrdinal: attempt,
+      requestedModel: cfg.model,
+      promptText,
     })
     if (attemptId === null) {
       throw new LlmCapacityExhaustedError(attemptsStarted, lastErr)
@@ -364,8 +349,8 @@ export async function generate(
         system: opts.system,
         messages: opts.messages,
         maxOutputTokens: opts.maxTokens ?? DEFAULT_MAX_TOKENS,
-        // Retries are ours, not the SDK's, so `attempt` in the record is a real number rather
-        // than an invisible 1 that hid two silent retries behind it.
+        // Retries are ours, not the SDK's, so each one is its own recorded `llm_call` row rather
+        // than an invisible retry folded into a single record.
         maxRetries: 0,
         abortSignal,
         ...(tools === undefined ? {} : { tools }),
@@ -380,8 +365,8 @@ export async function generate(
       await abortableSleep(250 * 2 ** (attempt - 1), abortSignal)
       continue
     }
-    const built = buildResult(cfg, result, performance.now() - started, attempt)
-    await opts.finishAttempt(attemptId, { outcome: 'ok' })
+    const built = buildResult(cfg, result, performance.now() - started)
+    await opts.finishAttempt(attemptId, { outcome: 'ok', result: llmCallResult(built) })
     return built
   }
   throw lastErr ?? abortSignal.reason
@@ -399,11 +384,36 @@ interface GenerateTextLike {
   response?: { id?: string; modelId?: string; body?: unknown } | undefined
 }
 
+/**
+ * Project one reply onto the settlement the ledger stores.
+ *
+ * `responseText` is the WHOLE serialised reply, not `.text` (D6): a tool-call reply has no
+ * `.text`, so storing that alone records `null` exactly when the model chose to act, which is the
+ * most interesting output there is.
+ */
+function llmCallResult(reply: GenerateResult): LlmCallResult {
+  const { meta } = reply
+  return {
+    servedModel: meta.model,
+    generationId: meta.generationId,
+    finishReason: meta.finishReason,
+    latencyMs: meta.latencyMs,
+    promptTokens: meta.usage.promptTokens,
+    completionTokens: meta.usage.completionTokens,
+    reasoningTokens: meta.usage.reasoningTokens,
+    cachedPromptTokens: meta.usage.cachedPromptTokens,
+    totalTokens: meta.usage.totalTokens,
+    costUsd: meta.costUsd,
+    rawUsage: meta.rawUsage,
+    responseText: stableStringify({ text: reply.text, tool_calls: reply.toolCalls }),
+    reasoningText: meta.reasoningText,
+  }
+}
+
 export function buildResult(
   cfg: ProviderConfig,
   result: GenerateTextLike,
   wallMs: number,
-  attempt: number,
 ): GenerateResult {
   const body = asRecord(result.response?.body)
 
@@ -429,7 +439,6 @@ export function buildResult(
       name: tc.toolName ?? '',
       args: asRecord(tc.input) ?? {},
     })),
-    rawResponse: body,
     meta: {
       provider: cfg.provider,
       // §G: what the provider ACTUALLY served. OpenRouter silently reroutes to a variant or a
@@ -442,7 +451,6 @@ export function buildResult(
       // The provider's own word where it gave one; the SDK's unified value otherwise.
       finishReason: nonEmpty(result.rawFinishReason) ?? nonEmpty(result.finishReason),
       latencyMs: wallMs,
-      attempt,
       usage,
       costUsd,
       reasoningText: reasoningText === '' ? null : reasoningText,

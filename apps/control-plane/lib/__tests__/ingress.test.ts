@@ -4,13 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Db, IngressClaim } from '../../../../packages/db/index'
 import type { DecideResult } from '../decide'
-import { NullRecorder } from '../recording/writer'
 
 const mocks = vi.hoisted(() => ({
   claimIngress: vi.fn(),
   completeIngress: vi.fn(),
   releaseIngressClaim: vi.fn(),
-  getRecorder: vi.fn(),
   verifyOwnership: vi.fn(),
 }))
 
@@ -19,11 +17,9 @@ vi.mock('../../../../packages/db/index', () => ({
   completeIngress: mocks.completeIngress,
   releaseIngressClaim: mocks.releaseIngressClaim,
 }))
-vi.mock('../runtime', () => ({ getRecorder: mocks.getRecorder }))
 vi.mock('../auth', () => ({ verifyOwnership: mocks.verifyOwnership }))
 
 import { handleIngressRequest } from '../ingress'
-import { BufferedRecorder } from '../recording/buffered'
 
 const db = {} as Db
 const rawText = '{"event":true}'
@@ -68,7 +64,6 @@ const success: DecideResult = {
 
 beforeEach(() => {
   vi.resetAllMocks()
-  mocks.getRecorder.mockReturnValue(new NullRecorder())
   mocks.verifyOwnership.mockResolvedValue({ ok: true })
   mocks.claimIngress.mockResolvedValue({ kind: 'claimed', claim })
   mocks.completeIngress.mockResolvedValue(true)
@@ -79,7 +74,7 @@ afterEach(() => vi.restoreAllMocks())
 
 describe('handleIngressRequest', () => {
   it.each(['event', 'chat'] as const)(
-    'rejects a non-owner %s before ingress or recording exists',
+    'rejects a non-owner %s before any ingress state exists',
     async (kind) => {
       mocks.verifyOwnership.mockResolvedValue({ ok: false, reason: 'owned_by_another_tenant' })
       const handle = vi.fn()
@@ -94,14 +89,13 @@ describe('handleIngressRequest', () => {
         },
       })
       expect(mocks.claimIngress).not.toHaveBeenCalled()
-      expect(mocks.getRecorder).not.toHaveBeenCalled()
       expect(handle).not.toHaveBeenCalled()
       expect(mocks.completeIngress).not.toHaveBeenCalled()
       expect(mocks.releaseIngressClaim).not.toHaveBeenCalled()
     },
   )
 
-  it('keeps an unavailable ownership lookup outside ingress and recording', async () => {
+  it('keeps an unavailable ownership lookup outside ingress entirely', async () => {
     mocks.verifyOwnership.mockRejectedValue(new Error('ownership database unavailable'))
 
     const response = await handleIngressRequest(db, request, vi.fn())
@@ -111,15 +105,10 @@ describe('handleIngressRequest', () => {
       error: { code: 'OWNERSHIP_UNAVAILABLE', retryable: true },
     })
     expect(mocks.claimIngress).not.toHaveBeenCalled()
-    expect(mocks.getRecorder).not.toHaveBeenCalled()
   })
 
-  it('claims the exact bytes, runs one buffered decision, settles it, and then flushes', async () => {
-    const flush = vi.spyOn(BufferedRecorder.prototype, 'flush')
-    const handle = vi.fn(async (_claim, recorder) => {
-      expect(recorder).toBeInstanceOf(BufferedRecorder)
-      return success
-    })
+  it('claims the exact bytes, runs one decision, and settles it', async () => {
+    const handle = vi.fn(async () => success)
 
     const response = await handleIngressRequest(db, request, handle)
 
@@ -127,13 +116,16 @@ describe('handleIngressRequest', () => {
       ...identity,
       requestHash: claim.requestHash,
     })
-    expect(handle).toHaveBeenCalledWith(claim, expect.any(BufferedRecorder))
+    // The claim is the whole handler contract now: the turn records itself, inside its own
+    // transaction, so there is nothing else to hand down.
+    expect(handle).toHaveBeenCalledWith(claim)
+    // This settlement is the BACKSTOP — a turn that recorded something already settled its own
+    // receipt atomically with the record, and `completeIngress` is idempotent for those.
     expect(mocks.completeIngress).toHaveBeenCalledWith(db, claim, {
       responseText: JSON.stringify(success.body),
       status: 200,
       provider: 'drive',
     })
-    expect(flush).toHaveBeenCalledOnce()
     expect(await response.json()).toEqual(success.body)
     expect(response.headers.get('X-Sims4AI-Provider')).toBe('drive')
   })
@@ -155,7 +147,6 @@ describe('handleIngressRequest', () => {
   })
 
   it('suppresses stale positive response bytes with a terminal no-tool response', async () => {
-    const flush = vi.spyOn(BufferedRecorder.prototype, 'flush')
     mocks.completeIngress.mockResolvedValue(false)
 
     const response = await handleIngressRequest(db, request, vi.fn(async () => success))
@@ -168,7 +159,6 @@ describe('handleIngressRequest', () => {
       decision: 'noop',
     })
     expect(mocks.releaseIngressClaim).toHaveBeenCalledWith(db, claim)
-    expect(flush).not.toHaveBeenCalled()
   })
 
   it.each(['revoked', 'superseded'] as const)(
