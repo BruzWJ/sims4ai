@@ -9,7 +9,6 @@
   "scripts": {
     "generate": "drizzle-kit generate",
     "migrate": "drizzle-kit migrate",
-    "push": "drizzle-kit push",
     "studio": "drizzle-kit studio --port ${SIMS4AI_STUDIO_PORT:-4983}"
   },
   "dependencies": {
