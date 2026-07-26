@@ -37,6 +37,11 @@ class ControlPlaneError(ControlPlaneClientError):
     code = "CONTROL_PLANE_ERROR"
 
 
+def invalid_response(message):
+    """Refuse a response this client cannot read. One raiser, so one code reaches the caller."""
+    raise ControlPlaneError(message, code="INVALID_RESPONSE")
+
+
 # Event/chat retries span the server's 20-second generation budget. Tool-result delivery has no
 # finite attempt cap: execution already happened, so abandoning that captured envelope would strand
 # the parked turn and make the game/server disagree about whether the action was acknowledged.
@@ -106,8 +111,9 @@ def _request(method, path, data=None, timeout=None):
         headers["Content-Type"] = "application/json"
     if path != "/v1/health":
         headers["X-API-Key"] = _read_api_key()
+    # The autonomy paths, and only these: they are the ones worth retrying, and the ones a
+    # retry must not outlive — so one condition governs both the deadline and the retry.
     bounded = path in ("/v1/events", "/v1/chat")
-    retryable_path = bounded
     request_timeout = timeout if timeout is not None else config.TIMEOUT_S
     deadline = time.monotonic() + request_timeout if bounded else None
     last_transport = None
@@ -142,7 +148,7 @@ def _request(method, path, data=None, timeout=None):
             retryable = error.code >= 500 or (
                 isinstance(err, dict) and bool(err.get("retryable"))
             )
-            if (retryable_path and retryable
+            if (bounded and retryable
                     and attempt < len(_RETRY_DELAYS_S)
                     and _retry_sleep(attempt, deadline)):
                 attempt += 1
@@ -153,7 +159,7 @@ def _request(method, path, data=None, timeout=None):
         except (IncompleteRead, UnicodeDecodeError, json.JSONDecodeError,
                 URLError, TimeoutError, OSError) as error:
             last_transport = error
-            if (retryable_path and attempt < len(_RETRY_DELAYS_S)
+            if (bounded and attempt < len(_RETRY_DELAYS_S)
                     and _retry_sleep(attempt, deadline)):
                 attempt += 1
                 continue
@@ -167,7 +173,7 @@ def _request(method, path, data=None, timeout=None):
             if code == "AUTH_KEY_MISMATCH":
                 raise AuthKeyMismatchError(message, hint=hint)
             retryable = err.get("retryable") is True
-            if (retryable and retryable_path
+            if (retryable and bounded
                     and attempt < len(_RETRY_DELAYS_S)
                     and _retry_sleep(attempt, deadline)):
                 attempt += 1

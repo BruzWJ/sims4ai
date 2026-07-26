@@ -18,9 +18,9 @@ loadRootEnv()
  * Doing it per-file was not enough and shipped a bug: the suites that opened their own `postgres()`
  * connection honoured `SIMS4AI_TEST_DATABASE_URL`, but several tests reach for the app's own
  * singleton (`await import('packages/db/index')`), and that reads `DATABASE_URL` — so those writes
- * landed in the real database no matter what the test file believed. That is how `soul-test` and
- * `soul-test-2` appeared in the control plane as Sims the user never created, and how 45 orphan
- * rows accumulated in `research.decision`.
+ * landed in the real database no matter what the test file believed. That is how test Sims once
+ * appeared in the control plane as Sims the user never created, alongside dozens of orphan
+ * decision rows.
  *
  * Swapping the variable itself means there is no second connection string to get wrong: every
  * client in the process, however it is constructed, resolves to the test database.

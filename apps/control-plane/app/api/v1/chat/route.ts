@@ -5,6 +5,7 @@ import {
   decideEvent,
   defaultPorts,
   modHealthSchema,
+  tempoRefusal,
   type DecidePorts,
   type OperationalGameEvent,
 } from '../../../../lib/decide'
@@ -101,5 +102,8 @@ export async function POST(req: Request): Promise<Response> {
         deadline,
         ingress: claim,
       }),
+    // The intrusive thought is a raw world event like any other: §6 gate 4 paces it above the
+    // claim, so a refused thought cannot supersede an in-flight act chain either.
+    () => tempoRefusal(event, tenant, (ports ??= defaultPorts(db))),
   )
 }

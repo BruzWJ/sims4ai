@@ -24,9 +24,9 @@ class DeferredResult:
                 or value.get("status") not in (
                     "acted", "failed", "gone", "unavailable",
                 )):
-            value = _result("failed", "capability returned an invalid result")
+            value = result("failed", "capability returned an invalid result")
         else:
-            value = _result(value["status"], value.get("error"))
+            value = result(value["status"], value.get("error"))
         with self._lock:
             if self._value is not None:
                 return False
@@ -44,7 +44,7 @@ class DeferredResult:
     def poll(self):
         """Return the authoritative result if settled; never wait for it."""
         if game_thread.generation() != self.zone_generation:
-            self.settle(_result("unavailable", "zone generation ended"))
+            self.settle(result("unavailable", "zone generation ended"))
         with self._lock:
             return None if self._value is None else dict(self._value)
 
@@ -56,7 +56,7 @@ class DeferredResult:
             cancel = self._cancel
         if not callable(cancel) or not cancel():
             return False
-        return self.settle(_result("unavailable", message))
+        return self.settle(result("unavailable", message))
 
 
 class _CapabilityPayload:
@@ -65,11 +65,12 @@ class _CapabilityPayload:
         self.completion = completion
 
 
-def _result(status, error=None):
-    result = {"status": status}
+def result(status, error=None):
+    """The one owner-result envelope: a status, and a truncated reason only when there is one."""
+    envelope = {"status": status}
     if error is not None:
-        result["error"] = str(error)[:200]
-    return result
+        envelope["error"] = str(error)[:200]
+    return envelope
 
 
 def interaction_context(sim, preempt, pick=None, group_id=None):
@@ -134,12 +135,14 @@ def _capability_interaction():
                 try:
                     outcome = payload.operation()
                 except Exception as exc:
-                    outcome = _result("failed", exc)
+                    outcome = result("failed", exc)
                 payload.completion.settle(outcome)
                 return (
                     isinstance(outcome, dict)
                     and outcome.get("status") == "acted"
                 )
+                # NOT dead code: the unreachable yield is what makes this a GENERATOR, which is
+                # the engine's contract for _run_interaction_gen — EA iterates it on the timeline.
                 if False:
                     yield None
 
@@ -147,7 +150,7 @@ def _capability_interaction():
                 payload = self._clear_operation()
                 if isinstance(payload, _CapabilityPayload):
                     payload.completion.settle(
-                        _result("failed", "capability exited before execution")
+                        result("failed", "capability exited before execution")
                     )
                 return super()._exited_pipeline(*args, **kwargs)
 
@@ -166,14 +169,6 @@ def _capability_interaction():
     return _CAPABILITY_INTERACTION
 
 
-def is_capability_affordance(affordance):
-    """Identify only this module's private transport affordance."""
-    return (
-        _CAPABILITY_INTERACTION is not None
-        and affordance is _CAPABILITY_INTERACTION
-    )
-
-
 def capability_viable(sim, context):
     """Test the exact queued capability envelope before its owner advertises an action."""
     affordance = _capability_interaction()
@@ -185,7 +180,7 @@ def capability_viable(sim, context):
         affordance,
         None,
         context,
-        {_OPERATION_KEY: _CapabilityPayload(lambda: _result("acted"), completion)},
+        {_OPERATION_KEY: _CapabilityPayload(lambda: result("acted"), completion)},
     )
 
 
@@ -288,13 +283,13 @@ def push_exact_aop(
         sim, preempt, pick=pick, group_id=group_id,
     )
     if context is None:
-        return _result("unavailable")
+        return result("unavailable")
 
     if game_thread.generation() != generation:
-        return _result("unavailable")
+        return result("unavailable")
     if not dispatch_coordinator.register(
             dispatch_id, sim_info, label, generation, control_epoch):
-        return _result("failed", "dispatch is already registered")
+        return result("failed", "dispatch is already registered")
     try:
         pushed = execute_current(
             lambda: aop.test_and_execute(context)
@@ -304,20 +299,20 @@ def push_exact_aop(
         raise
     if not getattr(pushed, "test_result", False):
         dispatch_coordinator.abandon(dispatch_id)
-        return _result("gone")
+        return result("gone")
     if not getattr(pushed, "execute_result", False):
         dispatch_coordinator.abandon(dispatch_id)
-        return _result("failed")
+        return result("failed")
     interaction = _pushed_interaction(pushed)
     if not _observe_native_finish(interaction, dispatch_id, generation):
         dispatch_coordinator.abandon(dispatch_id)
         if not _kill(interaction):
-            return _result(
+            return result(
                 "failed",
                 "unobserved queued interaction could not be removed",
             )
-        return _result("failed", "queued interaction has no completion boundary")
-    return _result("acted")
+        return result("failed", "queued interaction has no completion boundary")
+    return result("acted")
 
 
 def push_capability(sim, operation, preempt, execute_current):
@@ -325,20 +320,20 @@ def push_capability(sim, operation, preempt, execute_current):
     affordance = _capability_interaction()
     if (affordance is None or not callable(operation)
             or not callable(execute_current)):
-        return _result("unavailable")
+        return result("unavailable")
     zone_generation = game_thread.generation()
     if zone_generation is None:
-        return _result("unavailable")
+        return result("unavailable")
     completion = DeferredResult(zone_generation)
     context = interaction_context(sim, preempt)
     if context is None:
-        return _result("unavailable")
+        return result("unavailable")
     def _authorized_operation():
         try:
             return execute_current(operation)
         except Exception as exc:
             if getattr(exc, "code", None) == "CONTROL_REVOKED":
-                return _result("unavailable", "control execution revoked")
+                return result("unavailable", "control execution revoked")
             raise
 
     parameters = {
@@ -348,38 +343,35 @@ def push_capability(sim, operation, preempt, execute_current):
         ),
     }
     if not _exact_test(sim, affordance, None, context, parameters):
-        return _result("gone")
-    try:
-        pushed = execute_current(
-            lambda: sim.push_super_affordance(
-                affordance, None, context, **parameters
-            )
+        return result("gone")
+    pushed = execute_current(
+        lambda: sim.push_super_affordance(
+            affordance, None, context, **parameters
         )
-    except Exception:
-        raise
+    )
     if not getattr(pushed, "test_result", False):
-        return _result("gone")
+        return result("gone")
     if not getattr(pushed, "execute_result", False):
-        return _result("failed")
+        return result("failed")
     interaction = _pushed_interaction(pushed)
     if not completion.bind_cancel(lambda: _disarm_capability(interaction)):
         if not _disarm_capability(interaction):
-            return _result(
+            return result(
                 "failed",
                 "unbound capability interaction could not be removed",
             )
-        return _result("failed", "capability completion could not be bound")
+        return result("failed", "capability completion could not be bound")
     if not _observe_finish(
             interaction,
             lambda _interaction: completion.settle(
-                _result("failed", "capability finished without an operation result")
+                result("failed", "capability finished without an operation result")
             )):
         if not _disarm_capability(interaction):
-            return _result(
+            return result(
                 "failed",
                 "unobserved capability interaction could not be removed",
             )
-        return _result(
+        return result(
             "failed",
             "capability interaction has no completion boundary",
         )

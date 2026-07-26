@@ -10,12 +10,14 @@
  */
 import * as React from 'react'
 
+import { SIM_DAY_TICKS, SIM_HOUR_TICKS } from '../../../../packages/db/clock'
+
 /**
- * One sim-day / sim-hour in absolute game ticks. Duplicated deliberately-local, as in life.ts.
- * Written as `BigInt(...)` rather than the `n` literal because tsconfig targets ES2017.
+ * The BigInt view of the one clock owner. Tick arithmetic here must stay lossless past 2^53, and
+ * `BigInt(...)` rather than the `n` literal because tsconfig targets ES2017.
  */
-export const SIM_DAY_TICKS = BigInt(2_160_000)
-export const SIM_HOUR_TICKS = BigInt(90_000)
+const DAY = BigInt(SIM_DAY_TICKS)
+const HOUR = BigInt(SIM_HOUR_TICKS)
 
 /** 0..6 weekday index, per `game_event.sim_day` / `decision.sim_day`. NEVER an ordering key. */
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const
@@ -63,17 +65,12 @@ export function ticksSpan(deltaTicks: bigint): string {
   const zero = BigInt(0)
   const sign = deltaTicks < zero ? '−' : '+'
   const abs = deltaTicks < zero ? -deltaTicks : deltaTicks
-  const days = abs / SIM_DAY_TICKS
-  const hours = (abs % SIM_DAY_TICKS) / SIM_HOUR_TICKS
+  const days = abs / DAY
+  const hours = (abs % DAY) / HOUR
   const parts: string[] = []
   if (days > zero) parts.push(`${days}d`)
   parts.push(`${hours}h`)
   return `${sign}${parts.join(' ')}`
-}
-
-/** `div(absTicks, one day)` as a plain number — the L0 calendar cell. Days stay well under 2^53. */
-export function dayOrdinal(absTicks: string): string {
-  return (BigInt(absTicks) / SIM_DAY_TICKS).toString()
 }
 
 /** A compact absolute UTC stamp — `2026-07-23 14:05 UTC`. Deterministic, hydration-safe. */

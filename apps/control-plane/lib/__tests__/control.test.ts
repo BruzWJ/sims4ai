@@ -5,7 +5,7 @@ import postgres from 'postgres'
 import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 
 import type { Db } from '../../../../packages/db/index'
-import { groupHouseholds } from '../../app/(control)/sims/sim-list'
+import { groupHouseholds } from '../../components/sims/households'
 import {
   configureSim,
   getSim,
@@ -17,17 +17,41 @@ import { resetPlayers, resetUsers, seedPlayer, testDbUrl } from './test-db'
 
 const url = testDbUrl()
 describe('household grouping', () => {
+  const member = (playerId: string, householdId: string, simName: string | null) =>
+    ({ playerId, simId: `${playerId}-${simName ?? 'x'}`, simName, householdId, householdName: 'Goth' })
+
   it('keeps same-name households with different IDs separate', () => {
     // Household is NOT NULL, so there is no "unnamed" bucket; the id is what separates two families
     // that happen to share a name.
     const groups = groupHouseholds([
-      { playerId: 'p', householdId: 'house-a', householdName: 'Goth' },
-      { playerId: 'p', householdId: 'house-b', householdName: 'Goth' },
-      { playerId: 'p', householdId: 'house-a', householdName: 'Goth' },
+      member('p', 'house-a', 'Ada'),
+      member('p', 'house-b', 'Bea'),
+      member('p', 'house-a', 'Cy'),
     ])
     expect(groups.map(({ name, rows }) => [name, rows.length])).toEqual([
       ['Goth', 2], ['Goth', 1],
     ])
+  })
+
+  it('keeps one household id owned by two installs apart', () => {
+    // One account, two game installs whose saves share a household id. Merging them would put a
+    // stranger's Sims in the same card grid as yours.
+    const groups = groupHouseholds([
+      member('install-1', 'house-a', 'Ada'),
+      member('install-2', 'house-a', 'Bea'),
+    ])
+    expect(groups.map(({ playerId, rows }) => [playerId, rows.length])).toEqual([
+      ['install-1', 1], ['install-2', 1],
+    ])
+  })
+
+  it('orders Sims by name, with an unnamed Sim last rather than first', () => {
+    const groups = groupHouseholds([
+      member('p', 'house-a', null),
+      member('p', 'house-a', 'Cy'),
+      member('p', 'house-a', 'Ada'),
+    ])
+    expect(groups[0]!.rows.map((r) => r.simName)).toEqual(['Ada', 'Cy', null])
   })
 })
 
@@ -109,13 +133,13 @@ describe('tenant-scoped control plane (postgres)', () => {
     const configured = await configure('5', {
       provider: 'openrouter',
       model: 'model-a',
-      minResponseIntervalS: 45,
+      minResponseIntervalSimMin: 45,
       budgetUsd: '12.3456',
       params: { temperature: 0.7, broken: Number.NaN },
     })
     expect(configured).toMatchObject({
       status: 'paused',
-      minResponseIntervalS: 45,
+      minResponseIntervalSimMin: 45,
       // numeric(12,4) read as a string, never through a float — ARCHITECTURE.md §7.
       budgetUsd: '12.3456',
       params: { temperature: 0.7, broken: null },

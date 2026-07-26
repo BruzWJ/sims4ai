@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import { actionDescriptor } from '../action-descriptor'
 import { buildActTool } from '../actions'
 import type { SimContext } from '../wire'
 import {
@@ -191,6 +192,10 @@ describe('forbidden substrate', () => {
   const forbiddenWords = [
     'game', 'the sims', 'video game', 'simulation', 'simlish', 'plumbbob', 'player',
     'needs bars', 'ea games', 'mod', 'npc', 'zone id', 'sim-hour',
+    // Operator clock actions. A life has no pause button: the agent's only time is the sim
+    // clock, and a paused world must read as "nothing happened", never be named. Bare
+    // 'pause'/'resume'/'speed' stay allowed — they are ordinary life vocabulary.
+    'paused', 'unpause', 'fast-forward', 'fast forward', 'game speed',
   ]
   const generations = [
     autonomous(),
@@ -211,7 +216,7 @@ describe('forbidden substrate', () => {
   })
 
   it('excludes substrate from the code-authored tool schema', () => {
-    const tool = JSON.stringify(buildActTool([EAT]))
+    const tool = JSON.stringify(buildActTool([actionDescriptor(EAT)]))
     for (const word of forbiddenWords) expect(tool.toLowerCase()).not.toContain(word)
   })
 

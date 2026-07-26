@@ -1,13 +1,14 @@
 /**
  * Configure and start/stop one session-owned Sim.
  *
- *   PATCH { model?, budgetUsd?, provider?, maxLlmCallsPerHour?, minResponseIntervalS?,
+ *   PATCH { model?, budgetUsd?, provider?, maxLlmCallsPerHour?, minResponseIntervalSimMin?,
  *           memoryFlushIntervalDays?, soulReflectionIntervalDays? }        configure
  *   POST  { action: 'start' | 'stop' }                                    run control
  */
 import { z } from 'zod'
 
 import { getSessionUser } from '../../../../../../lib/better-auth'
+import { fail, notSignedIn } from '../../../../../../lib/control-api'
 import {
   configureSim,
   getSim,
@@ -40,7 +41,9 @@ const configureBody = z.strictObject({
   provider: canonicalText(100).nullable().optional(),
   maxLlmCallsPerHour: z.number().int().min(1).max(100_000).nullable().optional(),
   // 0 is not a valid pace — it means "no gate", which is what `null` says unambiguously.
-  minResponseIntervalS: z.number().int().min(1).max(86_400).nullable().optional(),
+  // Sim-minutes between responses to raw events (~1.5 real seconds each at normal speed);
+  // one sim-week is 10,080.
+  minResponseIntervalSimMin: z.number().int().min(1).max(10_080).nullable().optional(),
   memoryFlushIntervalDays: z.number().int().min(1).max(10_000).optional(),
   soulReflectionIntervalDays: z.number().int().min(1).max(10_000).optional(),
   budgetUsd: z.string().regex(DECIMAL).nullable().optional(),
@@ -54,7 +57,7 @@ function toFields(body: z.infer<typeof configureBody>): SimConfigChanges {
   if (body.model !== undefined) fields.model = body.model
   if (body.provider !== undefined) fields.provider = body.provider
   if (body.maxLlmCallsPerHour !== undefined) fields.maxLlmCallsPerHour = body.maxLlmCallsPerHour
-  if (body.minResponseIntervalS !== undefined) fields.minResponseIntervalS = body.minResponseIntervalS
+  if (body.minResponseIntervalSimMin !== undefined) fields.minResponseIntervalSimMin = body.minResponseIntervalSimMin
   if (body.memoryFlushIntervalDays !== undefined) {
     fields.memoryFlushIntervalDays = body.memoryFlushIntervalDays
   }
@@ -84,32 +87,32 @@ const routeScope = z.strictObject({
 
 async function handle(req: Request, ctx: RouteContext, kind: 'configure' | 'run-control') {
   const userId = await getSessionUser(req)
-  if (userId === null) return Response.json({ error: 'not signed in' }, { status: 401 })
+  if (userId === null) return notSignedIn()
 
   const parsedScope = routeScope.safeParse(await ctx.params)
   if (!parsedScope.success) {
-    return Response.json({ error: 'invalid Sim identity' }, { status: 400 })
+    return fail(400, 'INVALID_REQUEST', 'Invalid Sim identity.')
   }
   const scope: SimScope = parsedScope.data
 
   const raw: unknown = await req.json().catch(() => null)
   if (raw === null || typeof raw !== 'object') {
-    return Response.json({ error: 'expected a JSON object body' }, { status: 400 })
+    return fail(400, 'INVALID_REQUEST', 'Expected a JSON object body.')
   }
 
   // The lookup and both mutation functions include user_id in their storage predicates. One
   // session-scoped owner contract is enough; a parallel player-ownership gate could disagree.
   if (await getSim(db, userId, scope) === null) {
-    return Response.json(
-      { error: 'no such Sim — load its household in the game so the roster can synchronize' },
-      { status: 404 },
+    return fail(
+      404, 'NO_SUCH_SIM',
+      'No such Sim — load its household in the game so the roster can synchronize.',
     )
   }
 
   if (kind === 'run-control') {
     const parsed = actionBody.safeParse(raw)
     if (!parsed.success) {
-      return Response.json({ error: "action must be 'start' or 'stop'" }, { status: 400 })
+      return fail(400, 'INVALID_REQUEST', "Action must be 'start' or 'stop'.")
     }
     return runControl(scope, parsed.data.action, userId)
   }
@@ -120,20 +123,16 @@ async function handle(req: Request, ctx: RouteContext, kind: 'configure' | 'run-
 async function configure(scope: SimScope, userId: string, raw: unknown) {
   const parsed = configureBody.safeParse(raw)
   if (!parsed.success) {
-    return Response.json(
-      { error: 'invalid settings', detail: z.treeifyError(parsed.error) },
-      { status: 400 },
-    )
+    return fail(400, 'INVALID_SETTINGS', 'Invalid settings.', {
+      detail: z.treeifyError(parsed.error),
+    })
   }
 
   const fields = toFields(parsed.data)
 
   const updated = await configureSim(db, userId, scope, fields)
   if (updated === null) {
-    return Response.json(
-      { error: 'stop the Sim before removing its model' },
-      { status: 409 },
-    )
+    return fail(409, 'SIM_RUNNING', 'Stop the Sim before removing its model.')
   }
   return Response.json({ sim: updated })
 }
@@ -146,8 +145,8 @@ async function runControl(scope: SimScope, action: 'start' | 'stop', userId: str
   // Existence was checked above, so a rejected start means the Sim has no model.
   if (updated === null) {
     return action === 'start'
-      ? Response.json({ error: 'pick a model before starting this Sim' }, { status: 409 })
-      : Response.json({ error: 'no such Sim' }, { status: 404 })
+      ? fail(409, 'MODEL_REQUIRED', 'Pick a model before starting this Sim.')
+      : fail(404, 'NO_SUCH_SIM', 'No such Sim.')
   }
   return Response.json({ sim: updated })
 }

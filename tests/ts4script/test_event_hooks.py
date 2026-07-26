@@ -1,6 +1,7 @@
 """Dynamic interaction events, per-Sim pacing, and the tool-result round trip."""
 import sys
 import threading
+import time
 import types
 import uuid
 
@@ -434,6 +435,93 @@ def test_queue_idle_bypasses_all_pacing():
     assert eh.emit("queue_idle", sim_info=a, now=100.3) is True
 
 
+def test_routine_emission_holds_while_a_deliberate_turn_is_in_flight(monkeypatch):
+    # Admitted events schedule nowhere: this test is about emit's admission decision alone.
+    monkeypatch.setattr(eh._EVENT_SCHEDULER, "submit", lambda item, lane: True)
+    a = _Info("1001")
+    _project_enabled("1001")
+    turn = str(uuid.uuid4())
+    t0 = time.time()
+
+    eh.begin_turn_in_flight("1001", turn)
+    # The floors would admit this; only the in-flight deliberate turn holds it, because an
+    # admitted publication would revoke the act chain — drill-down hops included — mid-flight.
+    assert eh.emit("mood_change", sim_info=a, now=t0) is False
+    # The world genuinely interrupting still revokes by design, and queue_idle still bypasses
+    # everything.
+    assert eh.emit("queue_idle", sim_info=a, now=t0) is True
+    assert eh.emit("was_talked_to", sim_info=a, now=t0, urgent=True) is True
+
+    # Only the exact holder releases: an older turn's late completion is a no-op.
+    eh.end_turn_in_flight("1001", str(uuid.uuid4()))
+    assert eh.emit("mood_change", sim_info=a, now=t0 + 10.0) is False
+    eh.end_turn_in_flight("1001", turn)
+    assert eh.emit("mood_change", sim_info=a, now=t0 + 10.0) is True
+    # The hold is per Sim: one Sim's turn never silences another.
+    eh.begin_turn_in_flight("1001", turn)
+    _project_enabled("1001", "1002")
+    assert eh.emit("mood_change", sim_info=_Info("1002"), now=t0 + 10.0) is True
+
+
+def test_a_chain_that_keeps_settling_is_never_released_by_the_cap(monkeypatch):
+    monkeypatch.setattr(eh._EVENT_SCHEDULER, "submit", lambda item, lane: True)
+    a = _Info("1001")
+    _project_enabled("1001")
+    turn = str(uuid.uuid4())
+    started = time.time()
+    proof = [started]
+    monkeypatch.setattr(
+        eh.tool_executor,
+        "settlement_progress_at",
+        lambda _sim_key, request_id: proof[0] if request_id == turn else None,
+    )
+
+    eh.begin_turn_in_flight("1001", turn)
+    # Ten caps' worth of one deliberate turn: a drill-down chain waiting on an act the Sim will
+    # not reach until it finishes sleeping. It re-stamps its proof of life throughout, so the
+    # safety valve never fires and the chain is never severed by our own background noise.
+    for step in range(1, 11):
+        now = started + step * eh._TURN_IN_FLIGHT_CAP_S
+        proof[0] = now - 1.0
+        assert eh.emit("mood_change", sim_info=a, now=now) is False
+        # The world genuinely interrupting still preempts, and queue_idle still bypasses all of it.
+        assert eh.emit("was_talked_to", sim_info=a, now=now, urgent=True) is True
+        assert eh.emit("queue_idle", sim_info=a, now=now) is True
+
+    eh.end_turn_in_flight("1001", turn)
+    assert eh.emit(
+        "mood_change", sim_info=a, now=started + 11 * eh._TURN_IN_FLIGHT_CAP_S,
+    ) is True
+
+
+def test_a_turn_that_stops_proving_it_is_alive_expires_instead_of_silencing_the_sim(monkeypatch):
+    monkeypatch.setattr(eh._EVENT_SCHEDULER, "submit", lambda item, lane: True)
+    a = _Info("1001")
+    _project_enabled("1001")
+    held_at = time.time()
+
+    # Nothing is settling this one: the response never arrived, so the marker's own stamp is the
+    # only proof it ever had and the cap runs from there.
+    eh.begin_turn_in_flight("1001", str(uuid.uuid4()))
+    assert eh.emit("mood_change", sim_info=a, now=held_at) is False
+    assert eh.emit(
+        "mood_change", sim_info=a, now=held_at + eh._TURN_IN_FLIGHT_CAP_S + 1.0,
+    ) is True
+
+    # And a settlement that stopped stamping — a thread gone without ever completing — expires a
+    # cap after its LAST proof, not a cap after the turn began.
+    stalled_at = held_at + 600.0
+    monkeypatch.setattr(
+        eh.tool_executor, "settlement_progress_at",
+        lambda _sim_key, _request_id: stalled_at,
+    )
+    eh.begin_turn_in_flight("1001", str(uuid.uuid4()))
+    assert eh.emit("mood_change", sim_info=a, now=stalled_at + 100.0) is False
+    assert eh.emit(
+        "mood_change", sim_info=a, now=stalled_at + eh._TURN_IN_FLIGHT_CAP_S + 1.0,
+    ) is True
+
+
 def test_suppression_blocks_even_urgent_emission():
     a = _Info("1001")
     _project_enabled("1001")
@@ -762,6 +850,48 @@ def test_emit_worker_hands_the_exact_response_to_settlement_without_waiting(
 
     completed({}, None)
     assert delivered == [True]
+
+
+def test_emit_worker_holds_routine_noise_until_the_whole_settlement_completes(monkeypatch):
+    body = _event_body(etype="object_state_changed")
+    response = _wire_response(body["event_id"], [{
+        "id": "00000000-0000-4000-8000-000000000001",
+        "name": "act",
+        "args": {"action_id": _WAIT_WIRE_ID, "reason": "", "preempt": False},
+    }])
+    captured = {}
+    monkeypatch.setattr(eh.http_client, "post_event", lambda _body: response)
+    monkeypatch.setattr(
+        eh.tool_executor,
+        "submit_response",
+        lambda resp, request_id, **kwargs: captured.update(kwargs) or object(),
+    )
+    info = _Info("1")
+
+    assert eh._emit_worker(
+        "object_state_changed", body, info, 1, None, _committed(),
+    ) is True
+
+    # The act chain is still settling — every drill-down hop included — so this Sim's routine
+    # noise is dropped instead of revoking the request in flight.
+    assert eh.emit("mood_change", sim_info=info, now=time.time()) is False
+
+    captured["completed"](None, None)
+    assert eh.emit("mood_change", sim_info=info, now=time.time()) is True
+
+
+def test_emit_worker_releases_the_turn_hold_when_transport_fails(monkeypatch):
+    body = _event_body()
+
+    def _refused(_body):
+        raise eh.http_client.ControlPlaneClientError("connection refused")
+
+    monkeypatch.setattr(eh.http_client, "post_event", _refused)
+    info = _Info("1")
+
+    assert eh._emit_worker("heartbeat", body, info, 1, None, _committed()) is False
+    # No response means no chain to protect: the Sim keeps emitting.
+    assert eh.emit("mood_change", sim_info=info, now=time.time()) is True
 
 
 def test_emit_worker_waits_for_publication_commit_before_http(monkeypatch):

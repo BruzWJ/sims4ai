@@ -5,13 +5,14 @@ import { GAME_EVENT, availableActions, gameEvent } from './game-event.fixture'
 const mocks = vi.hoisted(() => ({
   resolveTenant: vi.fn(),
   defaultPorts: vi.fn(),
+  tempoRefusal: vi.fn(),
   handleIngressRequest: vi.fn(),
 }))
 
 vi.mock('../auth', () => ({ resolveTenant: mocks.resolveTenant }))
 vi.mock('../decide', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../decide')>()
-  return { ...actual, defaultPorts: mocks.defaultPorts }
+  return { ...actual, defaultPorts: mocks.defaultPorts, tempoRefusal: mocks.tempoRefusal }
 })
 vi.mock('../ingress', () => ({
   handleIngressRequest: mocks.handleIngressRequest,
@@ -73,6 +74,37 @@ describe('POST /v1/events current mod contract', () => {
         captureSequence: GAME_EVENT.capture_sequence,
       }),
       expect.any(Function),
+      expect.any(Function),
+    )
+  })
+
+  it('hands ingress the pre-claim tempo gate over the same admitted event', async () => {
+    // §6 gate 4 runs as the ingress refusal hook, over the exact parsed event and tenant, so a
+    // throttled world event is answered before anything can claim the Sim's admitted execution.
+    const refusal = {
+      status: 200,
+      provider: 'drive',
+      body: {
+        request_id: GAME_EVENT.event_id, reply: '', provider: 'drive',
+        tool_calls: [], decision: 'noop',
+      },
+    }
+    mocks.tempoRefusal.mockResolvedValue(refusal)
+    const body = gameEvent({ type: 'mood_changed' })
+    await POST(
+      new Request('http://localhost/v1/events', {
+        method: 'POST',
+        headers: { 'x-api-key': 'valid', 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+    )
+
+    const refuse = mocks.handleIngressRequest.mock.calls[0]?.[3] as () => Promise<unknown>
+    await expect(refuse()).resolves.toBe(refusal)
+    expect(mocks.tempoRefusal).toHaveBeenCalledWith(
+      expect.objectContaining({ event_id: body.event_id, type: 'mood_changed' }),
+      { userId: 'user-1' },
+      expect.anything(),
     )
   })
 

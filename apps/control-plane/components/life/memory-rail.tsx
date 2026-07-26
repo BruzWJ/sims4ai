@@ -21,10 +21,13 @@ const KIND: Record<string, { label: string; variant: 'default' | 'secondary' | '
 export function MemoryRail({
   householdId,
   simId,
+  params,
   memories,
 }: {
   householdId: string
   simId: string
+  /** Current searchParams — an anchor link carries them so it lands on the turns tab in place. */
+  params: Record<string, string | undefined>
   memories: MemoriesView
 }) {
   const current = memories.rows.find((r) => r.id === memories.currentSoulId) ?? null
@@ -53,7 +56,7 @@ export function MemoryRail({
               <span className="font-mono text-muted-foreground">written before the first turn</span>
             ) : (
               <Link
-                href={turnHref(householdId, simId, current.anchorId)}
+                href={anchorHref(householdId, simId, params, current.anchorId)}
                 prefetch={false}
                 className="font-mono text-muted-foreground hover:text-foreground hover:underline"
               >
@@ -67,7 +70,7 @@ export function MemoryRail({
       {ordered.length > 0 && (
         <ol className="flex flex-col gap-1.5">
           {ordered.map((m) => (
-            <MemoryItem key={m.id} householdId={householdId} simId={simId} memory={m} isCurrent={m.id === memories.currentSoulId} />
+            <MemoryItem key={m.id} householdId={householdId} simId={simId} params={params} memory={m} isCurrent={m.id === memories.currentSoulId} />
           ))}
         </ol>
       )}
@@ -79,14 +82,29 @@ export function MemoryRail({
   )
 }
 
+/**
+ * An anchor is almost never inside the day the list happens to be zoomed to, so jumping to one
+ * CLEARS the window and the page cursor. Landing on a filtered list that cannot contain the turn
+ * you just asked for would read as a broken link.
+ */
+const anchorHref = (
+  householdId: string,
+  simId: string,
+  params: Record<string, string | undefined>,
+  anchorId: string,
+): string =>
+  turnHref(householdId, simId, params, anchorId, { from: null, to: null, cursor: null })
+
 function MemoryItem({
   householdId,
   simId,
+  params,
   memory,
   isCurrent,
 }: {
   householdId: string
   simId: string
+  params: Record<string, string | undefined>
   memory: MemoryRow
   isCurrent: boolean
 }) {
@@ -113,7 +131,7 @@ function MemoryItem({
         <span className="ml-auto font-mono text-muted-foreground" title="Written before the first turn.">#0</span>
       ) : (
         <Link
-          href={turnHref(householdId, simId, memory.anchorId)}
+          href={anchorHref(householdId, simId, params, memory.anchorId)}
           prefetch={false}
           className="ml-auto font-mono text-muted-foreground hover:text-foreground hover:underline"
           title="Jump to the turn this memory was written after."

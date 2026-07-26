@@ -72,7 +72,7 @@ describe('/api/control/sims/[playerId]/[simId] exact method contracts', () => {
     const conflict = await PATCH(request('PATCH', { model: null, budgetUsd: '9' }), context())
     expect(conflict.status).toBe(409)
     await expect(conflict.json()).resolves.toEqual({
-      error: 'stop the Sim before removing its model',
+      error: { code: 'SIM_RUNNING', message: 'Stop the Sim before removing its model.' },
     })
     expect(mocks.configureSim).toHaveBeenCalledWith(
       expect.anything(), 'user-1', scope, { model: null, budgetUsd: '9' },

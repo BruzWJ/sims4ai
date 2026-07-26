@@ -1,5 +1,5 @@
 /**
- * L2 — the narrated chain. One id-ordered list, three views over it, rendered PER OUTCOME TYPE.
+ * L2 — the narrated chain. ONE id-ordered list, rendered PER OUTCOME TYPE.
  *
  *  - `act`      → the action + its dispatch verdict, with the Sim's own account as the primary line.
  *  - `drive`    → an autopilot chip and the bare act; NO quote block, because survival autopilot has
@@ -9,10 +9,21 @@
  *                 chip ("14 suppressed turns — off_lot 9 · deduped 5"). Never hidden: a timeline
  *                 that dropped them would lie about how much the model was allowed to act.
  *
+ * There used to be three tabs over this list (story / turns / ledger). They ran the SAME query and
+ * differed only in chrome — "ledger" printed the outcome label as the headline, which is the string
+ * its own badge already renders on the same row. The machinery they claimed to expose (latency,
+ * per-attempt model accounting) lives where it is actually readable: the L3 turn panel.
+ *
  * Rewind boundary rows are rendered inline, in place, and rows are NEVER re-sorted or re-coloured —
  * ordering is `decision.id` only, and every abandoned row carries a text badge, not colour alone.
  * The whole component is server-rendered; the collapse chips are native `<details>`, so expanding
  * one is free and needs no client JavaScript.
+ *
+ * ─── HEIGHT ────────────────────────────────────────────────────────────────
+ * The list fills the height its column gives it (`h-full`) and scrolls INSIDE that box, so opening a
+ * turn beside it never makes the page taller and never moves the list under the cursor. The pager
+ * sits below the scroll area rather than inside it, so "load older" stays reachable without
+ * scrolling to the end first.
  */
 import Link from 'next/link'
 
@@ -22,20 +33,21 @@ import { simClock, ticksSpan } from './format'
 import { DispatchStatusPill, OutcomeBadge, outcomeMeta } from './outcome'
 import { lifeQueryHref, turnHref } from './routes'
 
-export type LifeView = 'story' | 'turns' | 'ledger'
-
 export interface TurnListProps {
   householdId: string
   simId: string
   /** Current searchParams, normalized to strings — the base for every pagination link. */
   params: Record<string, string | undefined>
-  view: LifeView
   rows: TurnRow[]
   hasMore: boolean
   boundaries: SegmentBoundary[]
+  /** The turn open in the panel beside this list, marked here so the two agree on what is selected. */
+  selectedId?: string | null
 }
 
-export function TurnList({ householdId, simId, params, view, rows, hasMore, boundaries }: TurnListProps) {
+export function TurnList({
+  householdId, simId, params, rows, hasMore, boundaries, selectedId = null,
+}: TurnListProps) {
   const boundaryById = new Map(boundaries.map((b) => [b.id, b]))
 
   const isAbandoned = (id: string): boolean => {
@@ -51,15 +63,15 @@ export function TurnList({ householdId, simId, params, view, rows, hasMore, boun
     <TurnRowItem
       key={row.id}
       row={row}
-      view={view}
       dim={dim}
       abandoned={isAbandoned(row.id)}
-      href={turnHref(householdId, simId, row.id)}
+      selected={row.id === selectedId}
+      href={turnHref(householdId, simId, params, row.id)}
     />
   )
 
-  // Fold consecutive suppressed rows (STORY only) into one collapse chip; boundaries always break
-  // a run and render in place. TURNS / LEDGER show every row.
+  // Fold consecutive suppressed rows into one collapse chip; boundaries always break a run and
+  // render in place. Expanding the chip shows every folded row — collapsed is never dropped.
   const items: React.ReactNode[] = []
   let buffer: TurnRow[] = []
   const flush = (keyHint: string) => {
@@ -69,7 +81,7 @@ export function TurnList({ householdId, simId, params, view, rows, hasMore, boun
   }
   for (const row of rows) {
     const boundary = boundaryById.get(row.id)
-    if (view === 'story' && outcomeMeta(row.outcome).suppressed && boundary === undefined) {
+    if (outcomeMeta(row.outcome).suppressed && boundary === undefined) {
       buffer.push(row)
       continue
     }
@@ -83,8 +95,10 @@ export function TurnList({ householdId, simId, params, view, rows, hasMore, boun
   const paged = params.cursor !== undefined
 
   return (
-    <div className="flex flex-col">
-      <div className="divide-y divide-border/60 overflow-hidden rounded-xl border">
+    <div className="flex h-full min-h-0 flex-col">
+      {/* `min-h-0` on both this and the parent is what lets the inner box actually scroll instead of
+          stretching the column: a flex child's default `min-height:auto` refuses to shrink. */}
+      <div className="min-h-0 flex-1 divide-y divide-border/60 overflow-y-auto rounded-xl border">
         {items.length === 0 ? (
           <p className="px-4 py-10 text-center text-sm text-muted-foreground">
             No turns in this window.
@@ -94,7 +108,7 @@ export function TurnList({ householdId, simId, params, view, rows, hasMore, boun
         )}
       </div>
 
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+      <div className="mt-3 flex shrink-0 flex-wrap items-center justify-between gap-2 text-xs">
         {/* One-directional paging: "Newest" clears the cursor; browser Back returns to a newer page. */}
         {paged ? (
           <Link
@@ -123,33 +137,37 @@ export function TurnList({ householdId, simId, params, view, rows, hasMore, boun
 
 function TurnRowItem({
   row,
-  view,
   dim,
   abandoned,
+  selected,
   href,
 }: {
   row: TurnRow
-  view: LifeView
   dim: boolean
   abandoned: boolean
+  selected: boolean
   href: string
 }) {
   const meta = outcomeMeta(row.outcome)
   // The Sim's own account is the primary line for a narrating beat; `drive` has none by design.
   const account = meta.narrates ? row.description : null
   const label = row.actionLabel ?? (row.eventType !== null ? `${row.eventType} event` : null)
-  const ledger = view === 'ledger'
-  const primary = ledger ? meta.label : (account ?? label ?? meta.label)
+  // Falls back to the outcome label only when the turn has neither an account nor an act to name.
+  const primary = account ?? label ?? meta.label
   const clock = simClock(row.simDay, row.simHour)
 
   return (
     <Link
       href={href}
       prefetch={false}
+      // `aria-current` and not colour alone: the selected row is a real navigational state, and the
+      // left border is already spoken for by the abandoned-branch mark.
+      aria-current={selected ? 'true' : undefined}
       className={[
         'grid grid-cols-[auto_1fr_auto] items-start gap-3 px-3 py-2 outline-none transition-colors',
-        'border-l-2 hover:bg-muted/40 focus-visible:bg-muted/40',
-        abandoned ? 'border-l-destructive/40' : 'border-l-transparent',
+        'border-l-2 focus-visible:bg-muted/40',
+        selected ? 'bg-muted' : 'hover:bg-muted/40',
+        abandoned ? 'border-l-destructive/40' : selected ? 'border-l-primary' : 'border-l-transparent',
         dim ? 'opacity-70' : '',
       ].join(' ')}
     >
@@ -159,8 +177,8 @@ function TurnRowItem({
 
       <div className="flex min-w-0 flex-col gap-0.5">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <span className={account !== null && !ledger ? 'truncate text-sm text-foreground' : 'truncate text-sm font-medium'}>
-            {account !== null && !ledger ? <>“{primary}”</> : primary}
+          <span className={account !== null ? 'truncate text-sm text-foreground' : 'truncate text-sm font-medium'}>
+            {account !== null ? <>“{primary}”</> : primary}
           </span>
           {row.status !== null && <DispatchStatusPill status={row.status} />}
           {abandoned && (
@@ -170,14 +188,12 @@ function TurnRowItem({
           )}
         </div>
 
-        {/* Secondary machinery line. In STORY it stays quiet; TURNS / LEDGER surface more. */}
+        {/* Secondary line — the act behind a quoted account, and the two signals worth reading at a
+            glance. Timings and per-attempt accounting belong to the turn panel, not to a scan. */}
         <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-muted-foreground">
-          {account !== null && label !== null && !ledger && <span className="truncate">{label}</span>}
+          {account !== null && label !== null && <span className="truncate">{label}</span>}
           {row.error !== null && <span className="truncate text-destructive">{row.error}</span>}
-          {(view !== 'story' || row.hasLlm) && row.hasLlm && (
-            <span title="A model call backed this turn.">model</span>
-          )}
-          {view !== 'story' && row.latencyMs > 0 && <span>{Math.round(row.latencyMs)} ms</span>}
+          {row.hasLlm && <span title="A model call backed this turn.">model</span>}
         </div>
       </div>
 

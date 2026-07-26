@@ -9,10 +9,18 @@ import re
 
 from . import dispatch_coordinator, queued_actions
 from . import sim_context as _sc
+from .queued_actions import result as _result  # the one owner-result envelope
 
 OWNER = "dynamic"
 _MAX_OBJECTS = 60
+_MAX_PICKER_ROWS = 100
+_DIALOG_RESPONSE_OK = 10001
+_DIALOG_RESPONSE_CANCEL = 10002
 _DEFAULT_LIMIT = 40
+_CATEGORY_PREFIX = "piemenucategory_"
+# EA's own deepest category chain is three; the cap is what stops a modded one unrolling into
+# the prompt, and what makes even a chain that points at itself finish.
+_MAX_CATEGORY_DEPTH = 4
 _continuations = {}
 
 
@@ -197,8 +205,14 @@ def _label_for(affordance, target, parameters, context):
     return name.title() if name else "Do something"
 
 
-def describe(aop, context):
-    """Derive one descriptor from the exact offered or witnessed engine AOP."""
+def describe(aop, context, source="here"):
+    """Derive one descriptor from the exact offered or witnessed engine AOP.
+
+    `source` is the surface the Sim reached this through — which `_gather` branch the game handed
+    it over from — because that is what a player's own hand does: the phone, its pockets, the map,
+    or the room in front of it. A witnessed act came through no branch at all: it is something
+    happening in the room, which is "here".
+    """
     if context is None:
         raise ValueError("affordance description requires an exact context")
     identity = _aop_identity(aop)
@@ -216,6 +230,7 @@ def describe(aop, context):
         ),
         "label": _label_for(affordance, target, parameters, context),
         "target": _friendly_target(target),
+        "source": source,
         "category": _category_for(affordance, parameters),
         "commodities": _commodities_for(affordance),
     }
@@ -243,14 +258,41 @@ def describe_executed(interaction):
         return None
 
 
+def _category_name(category):
+    """One category's own words, without the engine's own tuning prefix."""
+    name = str(getattr(category, "__name__", None) or category)
+    if name.lower().startswith(_CATEGORY_PREFIX):
+        name = name[len(_CATEGORY_PREFIX):]
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)   # ChatEmail -> Chat Email
+    return name.replace("_", " ").strip().lower()
+
+
 def _category_for(affordance, parameters):
+    """Name the pie-menu group this affordance sits in, root first, up its own parent chain.
+
+    The category an affordance tunes is a leaf: `pieMenuCategory_Instrument_PlaySong_Jazz` is a
+    child of the "Play Song" the menu shows, which is a child of "Instrument". Naming the leaf
+    alone scatters one object across headings nobody grouped, so the whole chain is read and the
+    root leads — and a child that only extends its parent's name says the new part only.
+    """
     try:
         category = affordance.get_pie_menu_category(**parameters)
-        if category is not None:
-            name = getattr(category, "__name__", None) or str(category)
-            return str(name).replace(
-                "PieMenuCategory_", ""
-            ).replace("_", " ").strip().lower()
+        names = []
+        seen = set()
+        for _depth in range(_MAX_CATEGORY_DEPTH):
+            if category is None or id(category) in seen:
+                break                     # tuning is data, and data can point back at itself
+            seen.add(id(category))
+            name = _category_name(category)
+            if name:
+                names.append(name)
+            category = getattr(category, "_parent", None)
+        path = []
+        parent = ""
+        for name in reversed(names):
+            path.append(name[len(parent) + 1:] if name.startswith(parent + " ") else name)
+            parent = name
+        return " / ".join(path)
     except Exception:
         pass
     return ""
@@ -275,6 +317,14 @@ def _mark_incomplete(scan_state, reason="scan_incomplete"):
         scan_state["complete"] = False
         if reason not in scan_state["reasons"]:
             scan_state["reasons"].append(reason)
+
+
+def _health(scan_state):
+    """One scan's wire health: partial the moment any reason was recorded."""
+    return {
+        "status": "ready" if scan_state["complete"] else "partial",
+        "reasons": list(scan_state["reasons"]),
+    }
 
 
 def _iter_interaction_pairs(obj, context, scan_state=None):
@@ -359,6 +409,7 @@ def _terrain_navigation_choice(sim, destination, scan_state=None):
             "id": action_id,
             "label": label,
             "target": str(destination["target_label"]),
+            "source": "go",
             "category": "navigation",
             "commodities": [],
         }
@@ -399,7 +450,13 @@ def _proximity_sorted(objs, sim):
 
 
 def _gather(sources, limit):
-    """Build this owner's ordered descriptors and resolvers on the Sim thread."""
+    """Build this owner's ordered descriptors and resolvers on the Sim thread.
+
+    Each branch below names the surface it enumerates — phone, carrying, go, here — and every
+    entry carries that name, so the menu groups the way a hand does instead of arriving as one
+    flat hundred-row list. It is not a catalogue of actions: a new pack's additions come back
+    through the very branch that already asked the game for them.
+    """
     entries = []
     seen = set()
     state = {"complete": True, "reasons": []}
@@ -414,13 +471,13 @@ def _gather(sources, limit):
         _mark_incomplete(state, "inventory_scan_failed")
     context = queued_actions.interaction_context(sim, False)
 
-    def _record(affordance, target, aop):
+    def _record(affordance, target, aop, source):
         if (aop is None
                 or affordance is not getattr(aop, "affordance", None)
                 or target is not getattr(aop, "target", None)):
             _mark_incomplete(state, "affordance_binding_changed")
             return
-        pair = _prepare_choice(context, aop, state)
+        pair = _prepare_choice(context, aop, state, source)
         if pair is None:
             return
         entry, resolver = pair
@@ -434,11 +491,11 @@ def _gather(sources, limit):
     else:
         try:
             for affordance, target, aop in _phone_pairs(sim, context, state):
-                _record(affordance, target, aop)
+                _record(affordance, target, aop, "phone")
             for item in inventory_items:
                 for affordance, target, aop in _iter_interaction_pairs(
                         item, context, state):
-                    _record(affordance, target, aop)
+                    _record(affordance, target, aop, "carrying")
             location = sources["location"]
             if not location["complete"]:
                 _mark_incomplete(state, "location_map_incomplete")
@@ -462,7 +519,7 @@ def _gather(sources, limit):
                     _mark_incomplete(state, "nearby_action_cap")
                     break
                 before = len(entries)
-                _record(affordance, target, aop)
+                _record(affordance, target, aop, "here")
                 if len(entries) > before:
                     nearby_count += 1
             if not sources["objects_complete"]:
@@ -483,16 +540,12 @@ def _gather(sources, limit):
                         _mark_incomplete(state, "nearby_action_cap")
                         break
                     before = len(entries)
-                    _record(affordance, target, aop)
+                    _record(affordance, target, aop, "here")
                     if len(entries) > before:
                         nearby_count += 1
         except Exception:
             _mark_incomplete(state, "aop_scan_failed")
-    health = {
-        "status": "ready" if state["complete"] else "partial",
-        "reasons": list(state["reasons"]),
-    }
-    return entries, health
+    return entries, _health(state)
 
 
 def _friendly_target(obj):
@@ -519,13 +572,6 @@ def snapshot(sim_info, sources):
             "entries": [],
             "health": {"status": "unavailable", "reasons": ["dynamic_action_scan_failed"]},
         }
-
-
-def _result(status, error=None):
-    result = {"status": status}
-    if error is not None:
-        result["error"] = str(error)[:200]
-    return result
 
 
 def _submenu(prepared, context):
@@ -558,7 +604,7 @@ def _submenu(prepared, context):
     for potential in potentials:
         try:
             leaf, _score = potential
-            pair = _prepare_choice(context, leaf, state)
+            pair = _prepare_choice(context, leaf, state, prepared["source"])
         except Exception:
             _mark_incomplete(state, "pie_menu_entry_unavailable")
             continue
@@ -571,16 +617,427 @@ def _submenu(prepared, context):
         seen.add(entry["id"])
     if not entries:
         raise ValueError("pie menu has no available actions")
-    return {
-        "entries": entries,
-        "health": {
-            "status": "ready" if state["complete"] else "partial",
-            "reasons": list(state["reasons"]),
-        },
-    }
+    return {"entries": entries, "health": _health(state)}
 
 
-def _prepare_choice(context, aop, scan_state):
+def _is_dialog_picker(affordance):
+    """Does invoking this affordance answer with a picker dialog somebody has to fill in?
+
+    Capability probes only, never a name: `_create_dialog` is the one build every picker performs
+    and `picker_dialog` is the tunable it builds from, so a pack's brand-new picker matches the
+    first time it appears. An affordance already bound to one row is a leaf rather than a menu,
+    and a pie-tuned picker's rows already reach the menu as ordinary sub-interactions.
+    """
+    if not isinstance(affordance, type):
+        return False
+    try:
+        if not callable(getattr(affordance, "_create_dialog", None)):
+            return False
+        if getattr(affordance, "picker_dialog", None) is None:
+            return False
+        if getattr(affordance, "picker_row_data", None) is not None:
+            return False
+        use_pie_menu = getattr(affordance, "use_pie_menu", None)
+        if callable(use_pie_menu) and use_pie_menu():
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _capability(target, name, *args, **kwargs):
+    """Drive one named capability if this object exposes it; only an explicit False refuses."""
+    method = getattr(target, name, None)
+    if not callable(method):
+        return False
+    try:
+        return method(*args, **kwargs) is not False
+    except Exception:
+        return False
+
+
+def _picker_interaction(aop, context):
+    """Hold one interaction of this exact AOP without queueing it.
+
+    The engine's own factory, and the very call a multi-picker makes for each child picker it
+    builds and never runs: it constructs the interaction and does nothing else with it.
+    """
+    try:
+        result = aop.interaction_factory(context)
+        return getattr(result, "interaction", None) if result else None
+    except Exception:
+        return None
+
+
+def _build_picker(interaction, owner, kwargs):
+    """Build the dialog this interaction answers with, and never show it.
+
+    `_create_dialog` fills the rows exactly as a player's own click does and ends by registering
+    the interaction's own handler as the dialog's listener. Showing is a separate statement
+    nothing here reaches, so the dialog is never registered with the game and no window exists to
+    close, whatever happens next.
+    """
+    dialog = interaction._create_dialog(owner, **kwargs)
+    if dialog is not None:
+        try:
+            dialog.show_dialog = lambda *_args, **_kwargs: None
+        except Exception:
+            pass
+    return dialog
+
+
+def _picker_choices(dialog):
+    """Every row a built dialog offers, paired with the dialog that owns it.
+
+    One container holds its rows itself; another holds child dialogs that do and fills them from
+    its own message builder — which builds without distributing, and would double the children if
+    it ran twice. Which container this is, is read off the object rather than assumed.
+    """
+    rows = getattr(dialog, "picker_rows", None)
+    if rows is not None:
+        return (), [(dialog, row) for row in tuple(rows)]
+    children = getattr(dialog, "_picker_dialogs", None)
+    if children is None:
+        return (), []
+    if not children:
+        build = getattr(dialog, "build_msg", None)
+        if callable(build):
+            build()
+    children = tuple(children.values())
+    choices = []
+    for child in children:
+        for row in tuple(getattr(child, "picker_rows", None) or ()):
+            choices.append((child, row))
+    return children, choices
+
+
+def _picker_row_ident(row, index):
+    """A row identity that survives re-opening the same picker.
+
+    A row that carries a live identity — a Sim, an object, a piece of tuning, a catalog
+    definition — keeps it across both hops. Anything else is named by where it sits in the picker
+    its own generator just rebuilt, which is also how the engine numbers an unnamed row.
+    """
+    for name in ("tag", "def_id", "sim_id", "object_id", "zone_id"):
+        # Read inside the try: any of these can be a property that raises on this build.
+        try:
+            value = getattr(row, name, None)
+            if value is not None:
+                return ["row", _canonical(value)]
+        except Exception:
+            continue
+    return ["ordinal", index]
+
+
+def _picker_row_label(row, index, target, parameters, context):
+    """A readable label. `row.name` is a localized-string hash, so the TAG carries the words."""
+    tag = getattr(row, "tag", None)
+    if tag is None:
+        # A row whose choice is a catalog definition carries no words at all: it is named by
+        # where it sits, which is the same handle the answer uses.
+        return "Choice %d" % (index + 1)
+    try:
+        affordance = getattr(tag, "affordance", None)
+        if affordance is None:
+            continuation = getattr(tag, "continuation", None)
+            if continuation:
+                affordance = getattr(next(iter(continuation)), "affordance", None)
+        if affordance is not None:
+            return _label_for(affordance, target, parameters, context)
+    except Exception:
+        pass
+    for read in (
+        # A tag that is a piece of tuning is named by that tuning; one that carries real text
+        # says so itself; then the tag, because a composite tag renders its own parts, which the
+        # name of its class would hide; and only then what kind of thing it is at all.
+        lambda: getattr(tag, "__name__", None),
+        lambda: getattr(tag, "name", None),
+        lambda: tag,
+        lambda: getattr(type(tag), "__name__", None),
+    ):
+        try:
+            value = read()
+        except Exception:
+            continue
+        if value is None or callable(value):
+            continue
+        rendered = _render_menu_text(value)
+        if rendered:
+            cleaned = str(rendered).strip()
+            # SHOUTED enum names are not CamelCase, and neither is anything already spaced.
+            if not cleaned.isupper() and " " not in cleaned:
+                cleaned = re.sub(r"(?<!^)(?=[A-Z])", " ", cleaned)
+            cleaned = cleaned.replace("_", " ").strip()
+            if cleaned:
+                return cleaned.title() if cleaned.islower() else cleaned
+    return "Choice %d" % (index + 1)
+
+
+def _store_pick(dialog, row):
+    """Store one row on its own dialog, through every channel that dialog exposes.
+
+    The channels write disjoint fields — option ids here, definition ids and counts there — and
+    every handler reads back only the fields it knows about, so feeding all of them is what
+    replaces knowing which protocol this particular dialog speaks.
+    """
+    stored = False
+    option_id = getattr(row, "option_id", None)
+    if option_id is not None:
+        stored = _capability(dialog, "pick_results", picked_results=[option_id]) or stored
+    definition = getattr(row, "def_id", None)
+    if definition is not None:
+        stored = _capability(
+            dialog, "pick_definitions_ids_and_counts",
+            picked_definitions=[definition], picked_counts=[1],
+        ) or stored
+    return stored
+
+
+def _child_picks(children, host, row):
+    """One choice list per child dialog: ours on the child that owns the row, theirs elsewhere.
+
+    A container's answer is one pick per child, and the pick a child already carries is whatever
+    its own rows were built selected — the very thing a container compares against to decide that
+    anything changed at all.
+    """
+    picks = []
+    for child in children:
+        if child is host:
+            option_id = getattr(row, "option_id", None)
+            picks.append([] if option_id is None else [option_id])
+            continue
+        picks.append([
+            candidate.option_id
+            for candidate in tuple(getattr(child, "picker_rows", None) or ())
+            if getattr(candidate, "is_selected", False)
+            and candidate.option_id is not None
+        ])
+    return picks
+
+
+def _slot_pick(child, pick, host, row):
+    """The one value a slot-answering container expects from one child: a domain id, or none."""
+    if child is host:
+        definition = getattr(row, "def_id", None)
+        if definition is not None:
+            return definition
+    return pick[0] if pick else 0
+
+
+class _ChildAnswer:
+    """One child picker's answer, in the shape a container reads back: ids in, nothing else."""
+
+    def __init__(self, picker_id, choices):
+        self.picker_id = picker_id
+        self.choices = choices
+        self.control_ids = []
+
+
+class _ContainerAnswer:
+    """Every child's answer at once, which is the only answer a container accepts."""
+
+    def __init__(self, picker_responses, text_input):
+        self.picker_responses = picker_responses
+        self.text_input = text_input
+
+
+def _answer_dialog(root, children, host, row):
+    """Answer the built dialog with one row, exactly as a player's own click does.
+
+    A container answers its own children — the same two calls per child the engine makes for a
+    real answer — while a container that answers by slot takes one value per child instead; which
+    of those this is, is read off the object. Whatever is still unanswered is answered here, and
+    responding is what fires the listener the build registered. That listener is the family's own
+    handler: everything family-shaped happens inside it, and none of it is known here.
+    """
+    stored = _store_pick(host, row)
+    if children:
+        picks = _child_picks(children, host, row)
+        # Hand back the text the container already holds, so answering its rows can never read
+        # as an edit to a field no row could have filled in.
+        existing = getattr(root, "existing_text", None) or ("", "")
+        stored = _capability(root, "multi_picker_result", _ContainerAnswer(
+            [
+                _ChildAnswer(getattr(child, "dialog_id", None), pick)
+                for child, pick in zip(children, picks)
+            ],
+            existing[1] if len(existing) > 1 else "",
+        )) or stored
+        stored = _capability(root, "pick_results", picked_results=[
+            _slot_pick(child, pick, host, row)
+            for child, pick in zip(children, picks)
+        ]) or stored
+    if not stored:
+        return False
+    answered = False
+    for dialog in (host, root):
+        # A container that answered its own children already responded for them; responding twice
+        # would run one family's handler twice.
+        if getattr(dialog, "response", None) is None:
+            answered = _capability(dialog, "respond", _DIALOG_RESPONSE_OK) or answered
+    return answered
+
+
+def _release(interaction, dialogs):
+    """Destroy whatever building this picker created; an unanswered build must cost nothing.
+
+    One thing is ever created while rows are built: an interaction can mint a preview object per
+    row and hold it on itself. The engine's own handler releases them exactly this way when it
+    answers, so probing for them covers the answered build and the abandoned one alike — and a
+    container's children are reached through the handlers its own build registered.
+    """
+    owners = [interaction]
+    for dialog in dialogs:
+        for listener in tuple(getattr(dialog, "_listeners", None) or ()):
+            owner = getattr(listener, "__self__", None)
+            if owner is not None and not any(owner is known for known in owners):
+                owners.append(owner)
+    for owner in owners:
+        created = getattr(owner, "_populated_objects", None)
+        if not created:
+            continue
+        for obj in tuple(created):
+            try:
+                obj.destroy(cause="sims4ai discarded a picker it never showed")
+            except Exception:
+                continue
+        try:
+            del created[:]
+        except Exception:
+            pass
+
+
+def _answer_picker(interaction, owner, kwargs, ident):
+    """Build the picker this interaction asked for, answer it with one row, and discard it.
+
+    Empty when the row was answered; otherwise why it was not. The dialog is built with the very
+    arguments the interaction's own run passed, because only that run knows them.
+    """
+    dialogs = []
+    try:
+        root = _build_picker(interaction, owner, kwargs)
+        if root is None:
+            return "gone"
+        dialogs.append(root)
+        children, choices = _picker_choices(root)
+        dialogs.extend(children)
+        for index, (host, row) in enumerate(choices):
+            if _picker_row_ident(row, index) != ident:
+                continue
+            if not getattr(row, "is_enable", False):
+                break
+            if _answer_dialog(root, children, host, row):
+                return ""
+            return "picker exposes no way to answer this choice"
+        return "gone"
+    except Exception as error:
+        return "picker answer failed: %s" % error
+    finally:
+        _release(interaction, dialogs)
+
+
+def _picker_menu(prepared, context):
+    """Expand one revalidated picker into its rows, without ever showing the dialog they live in.
+
+    The pie menu's own shape: ask the parent what it offers, hand every child back as an ordinary
+    entry, dispatch nothing. The rows come off the dialog the picker itself builds, because that
+    build is the only thing in the game that numbers a row — and the number is the answer.
+    """
+    aop = prepared["aop"]
+    affordance = aop.affordance
+    if not _is_dialog_picker(affordance):
+        return None
+    parameters = _aop_parameters(aop)
+    if parameters is None:
+        raise ValueError("picker parameters are unavailable")
+    parent = _aop_identity(aop)
+    if parent is None:
+        raise ValueError("picker parent has no canonical identity")
+    interaction = _picker_interaction(aop, context)
+    if interaction is None:
+        # Nothing to build a picker on, so this affordance is an ordinary act after all.
+        return None
+    state = {"complete": True, "reasons": []}
+    entries = []
+    seen = set()
+    dialogs = []
+    try:
+        owner = getattr(interaction, "sim", None)
+        dialog = _build_picker(interaction, owner, {
+            "target_sim": owner, "target": getattr(interaction, "target", None),
+        })
+        if dialog is None:
+            # It answers with no dialog, so there is nothing to choose from and nothing to
+            # answer: the parent stays the ordinary action it already was.
+            return None
+        dialogs.append(dialog)
+        children, choices = _picker_choices(dialog)
+        dialogs.extend(children)
+        if len(choices) > _MAX_PICKER_ROWS:
+            _mark_incomplete(state, "picker_row_cap")
+        for index, (_host, row) in enumerate(choices[:_MAX_PICKER_ROWS]):
+            # The engine folds every test it ran for this row into this one flag.
+            if not getattr(row, "is_enable", False):
+                continue
+            ident = _picker_row_ident(row, index)
+            action_id = _stable_id("picker", _canonical_json([parent, ident]))
+            if action_id in seen:
+                continue
+            label = _picker_row_label(row, index, aop.target, parameters, context)
+            entries.append((
+                {
+                    "id": action_id,
+                    "label": label,
+                    "target": _friendly_target(aop.target),
+                    "source": prepared["source"],
+                    "category": _category_for(affordance, parameters),
+                    "commodities": _commodities_for(affordance),
+                },
+                # The row rides back as its identity, not as itself: the dialog it came from is
+                # discarded here, and the one the act builds is the one that gets answered.
+                {"kind": "picker", "aop": aop, "row": ident, "label": label},
+            ))
+            seen.add(action_id)
+    except Exception as error:
+        raise ValueError("picker expansion failed: %s" % error) from None
+    finally:
+        _release(interaction, dialogs)
+    if not entries:
+        raise ValueError("picker has no available choices")
+    return {"entries": entries, "health": _health(state)}
+
+
+def _answer_stray_dialogs():
+    """Cancel any picker dialog left standing.
+
+    A cancel is the engine's own empty answer: the result tags come back empty, every handler
+    guards on that and no-ops, and the service closes and forgets the dialog. Belt and braces —
+    nothing this owner builds is ever shown — but a picker whose own handler opens a further
+    window would otherwise park one nobody can answer.
+    """
+    try:
+        import services
+        service = services.ui_dialog_service()
+    except Exception:
+        return
+    # A copy, because responding deletes from the live registry. A build with no service reads as
+    # an empty one and sweeps nothing.
+    for dialog_id, dialog in dict(getattr(service, "_active_dialogs", None) or {}).items():
+        # Every standing dialog that answers with rows — probed for, never named.
+        if not (hasattr(dialog, "picker_rows") or hasattr(dialog, "_picker_dialogs")):
+            continue
+        # Deliberately NOT filtered by owner. A picker's owner is whatever the interaction chose
+        # — the acting Sim for some, the targeted object or Sim for others (a gig board, a drama
+        # node) — so matching on the actor silently skips exactly the windows that would strand.
+        # Nothing else in this install shows a picker dialog, so anything standing here is a
+        # stray, and a cancel is the engine's own empty answer.
+        try:
+            service.dialog_respond(dialog_id, _DIALOG_RESPONSE_CANCEL)
+        except Exception:
+            continue
+
+
+def _prepare_choice(context, aop, scan_state, source):
     """Bind and re-test one exact AOP for a snapshot or submenu continuation."""
     if aop is None:
         _mark_incomplete(scan_state, "exact_aop_contract_unavailable")
@@ -599,7 +1056,7 @@ def _prepare_choice(context, aop, scan_state):
         _mark_incomplete(scan_state, "affordance_test_failed")
         return None
     try:
-        entry = describe(aop, context)
+        entry = describe(aop, context, source)
     except ValueError:
         _mark_incomplete(scan_state, "affordance_identity_unencodable")
         return None
@@ -607,7 +1064,93 @@ def _prepare_choice(context, aop, scan_state):
         "kind": "affordance",
         "aop": aop,
         "label": entry["label"],
+        # Carried so whatever this parent opens is offered under the surface it was reached
+        # through: a recipe under a fridge is still the room, a phone sub-menu still the phone.
+        "source": source,
     }
+
+
+def _picker_leaf(prepared, context, outcome):
+    """Mint the row runner for one offered row: the picker itself, with its window answered.
+
+    Subclassing the picker is how the engine builds its own row leaves, and it keeps what the
+    engine queues exactly what the menu offered — same tuning, same tests, same run. Only the
+    reach for a window is replaced, and it is the run that makes that reach, carrying the
+    arguments only the run can know.
+    """
+    aop = prepared["aop"]
+    affordance = aop.affordance
+    parameters = _aop_parameters(aop)
+    if parameters is None:
+        return None
+    ident = prepared["row"]
+
+    def _show_picker_dialog(self, owner, **kwargs):
+        # THE HOOK. Whatever this interaction would have shown, we build with its own arguments,
+        # answer with the offered row and discard, and a handler reaching for a second window
+        # gets none: one dispatch answers one row.
+        if not outcome:
+            outcome.append("")
+            outcome[0] = _answer_picker(self, owner, kwargs, ident)
+        return None
+
+    try:
+        generated = type(affordance)("PickerRowInteraction", (affordance,), {
+            # The engine's own markers for a runtime subclass that is no tuned instance of its
+            # own, and for an interaction already bound to a single row.
+            "INSTANCE_SUBCLASSES_ONLY": True,
+            "picker_row_data": ident,
+            "_show_picker_dialog": _show_picker_dialog,
+        })
+        leaves = tuple(generated.potential_interactions(
+            aop.target, context, **parameters
+        ) or ())
+    except Exception:
+        return None
+    return leaves[0] if len(leaves) == 1 else None
+
+
+def _push_picker_row(
+        sim_info, sim, prepared, dispatch_id, args, generation,
+        control_epoch, execute_current):
+    """Dispatch one picker row; a row is terminal because the engine consumes it inside the run.
+
+    Picker interactions are immediate, so `execute_interaction` simulates the whole run — the
+    build, the answer, and the family's own handler — and exits it BEFORE the enqueue result
+    exists. There is no later finishing move for a callback to catch: the truthy execute result IS
+    the natural finish, which is why the outcome is read here rather than from a callback.
+    """
+    context = queued_actions.interaction_context(sim, args["preempt"])
+    if context is None:
+        return _result("unavailable")
+    outcome = []
+    leaf = _picker_leaf(prepared, context, outcome)
+    if leaf is None:
+        return _result("gone")
+    try:
+        result = queued_actions.push_exact_aop(
+            sim_info, sim, leaf, dispatch_id, prepared["label"],
+            args["preempt"], generation, control_epoch, execute_current,
+        )
+    finally:
+        # The push deliberately re-raises, and a handler that opened a window before raising
+        # would otherwise leave it standing with nobody able to answer it. Sweeping in `finally`
+        # is what makes "no modal survives this dispatch" true on every exit, not just the happy one.
+        _answer_stray_dialogs()
+    if result["status"] != "acted":
+        return result
+    # An empty outcome means the run never reached for a picker at all — the interaction resolved
+    # the choice on its own terms, which is an ordinary dispatch and nothing to answer.
+    answer = outcome[0] if outcome else ""
+    if answer == "gone":
+        dispatch_coordinator.abandon(dispatch_id)
+        return _result("gone")
+    if answer:
+        dispatch_coordinator.abandon(dispatch_id)
+        return _result("failed", answer)
+    if getattr(leaf.affordance, "immediate", False):
+        dispatch_coordinator.finished(dispatch_id)
+    return result
 
 
 def _register_continuation(sim_info, dispatch_id, continuation):
@@ -646,7 +1189,7 @@ def execute(
                 or aop is None
                 or getattr(pick, "target", None) is not getattr(aop, "target", None)):
             return _result("gone")
-    elif kind != "affordance":
+    elif kind not in ("affordance", "picker"):
         return _result("failed", "unknown dynamic action kind")
     if kind == "affordance":
         context = queued_actions.interaction_context(sim, args["preempt"])
@@ -656,12 +1199,19 @@ def execute(
             if not aop.test(context):
                 return _result("gone")
             continuation = _submenu(prepared, context)
+            if continuation is None:
+                continuation = _picker_menu(prepared, context)
         except Exception as error:
             return _result("failed", error)
         if continuation is not None:
             # Nothing was dispatched: the drill-down is a choice, not an act.
             _register_continuation(sim_info, dispatch_id, continuation)
             return _result("opened")
+    if kind == "picker":
+        return _push_picker_row(
+            sim_info, sim, prepared, dispatch_id, args, generation,
+            control_epoch, execute_current,
+        )
     return queued_actions.push_exact_aop(
         sim_info,
         sim,

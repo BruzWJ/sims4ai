@@ -2,11 +2,29 @@ import { z } from 'zod'
 
 export const actionIdSchema = z.string().regex(/^[0-9a-f]{64}$/)
 
-/** The only action shape visible after owner-specific processing. */
-export const actionDescriptorSchema = z.strictObject({
+/**
+ * L1 of the menu: the surface the Sim reached the action through.
+ *
+ * Not the game's own pie-menu category — three quarters of affordances tune none, so grouping on
+ * that alone yields one giant unnamed bucket. The surface is the enumeration branch that produced
+ * the entry, which is what a player's own hand reaches for: the phone, its pockets, the map, the
+ * room in front of it. A pack's additions land in an existing branch, so they group on day one.
+ */
+export const actionSourceSchema = z.enum(['phone', 'carrying', 'go', 'here', 'life'])
+export type ActionSource = z.infer<typeof actionSourceSchema>
+
+/** What every enumeration source states about an action on the wire. */
+export const actionWireSchema = z.strictObject({
   id: actionIdSchema,
   label: z.string(),
   target: z.string(),
+  source: actionSourceSchema,
+})
+
+/** The only action shape visible after owner-specific processing. */
+export const actionDescriptorSchema = actionWireSchema.extend({
+  /** The game's own category, resolved to its root path — '' when the affordance tunes none. */
+  group: z.string(),
 })
 export type ActionDescriptor = z.infer<typeof actionDescriptorSchema>
 
@@ -16,10 +34,20 @@ export const actionHealthSchema = z.strictObject({
 })
 export type ActionHealth = z.infer<typeof actionHealthSchema>
 
+/**
+ * The one choke point every owner's entries funnel through — so it is the one place that can keep
+ * what the menu groups on. It used to project the category away before any renderer saw it.
+ */
 export function actionDescriptor(
-  action: Pick<ActionDescriptor, 'id' | 'label' | 'target'>,
+  action: z.infer<typeof actionWireSchema> & { category: string },
 ): ActionDescriptor {
-  return { id: action.id, label: action.label, target: action.target }
+  return {
+    id: action.id,
+    label: action.label,
+    target: action.target,
+    source: action.source,
+    group: action.category,
+  }
 }
 
 export function recencyMultiplier(id: string, recentIds: readonly string[] = []): number {

@@ -13,6 +13,7 @@ import { z } from 'zod'
 
 import { db } from '../../../../../../packages/db/index'
 import { getSessionUser } from '../../../../lib/better-auth'
+import { fail, notSignedIn } from '../../../../lib/control-api'
 
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
@@ -24,7 +25,7 @@ const providerCredentialSchema = z.strictObject({
 
 export async function GET(req: Request): Promise<Response> {
   const userId = await getSessionUser(req)
-  if (userId === null) return Response.json({ error: 'not signed in' }, { status: 401 })
+  if (userId === null) return notSignedIn()
 
   const rows = await db.execute(sql`
     SELECT key FROM user_setting
@@ -41,17 +42,17 @@ export async function GET(req: Request): Promise<Response> {
 
 export async function POST(req: Request): Promise<Response> {
   const userId = await getSessionUser(req)
-  if (userId === null) return Response.json({ error: 'not signed in' }, { status: 401 })
+  if (userId === null) return notSignedIn()
 
   let raw: unknown
   try {
     raw = await req.json()
   } catch {
-    return Response.json({ error: 'body is not JSON' }, { status: 400 })
+    return fail(400, 'INVALID_REQUEST', 'Body is not JSON.')
   }
   const parsed = providerCredentialSchema.safeParse(raw)
   if (!parsed.success) {
-    return Response.json({ error: 'invalid provider credential' }, { status: 400 })
+    return fail(400, 'INVALID_REQUEST', 'Invalid provider credential.')
   }
   const { key, value } = parsed.data
 

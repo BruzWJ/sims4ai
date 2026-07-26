@@ -4,6 +4,7 @@ import {
   defaultPorts,
   gameEventSchema,
   invalidEventResult,
+  tempoRefusal,
   type DecidePorts,
 } from '../../../../lib/decide'
 import { handleIngressRequest } from '../../../../lib/ingress'
@@ -53,5 +54,8 @@ export async function POST(req: Request): Promise<Response> {
         deadline,
         ingress: claim,
       }),
+    // §6 gate 4 sits above the claim: a paced refusal must not supersede the admitted request the
+    // Sim's in-flight act chain resumes on.
+    () => tempoRefusal(event, tenant, (ports ??= defaultPorts(db))),
   )
 }

@@ -4,11 +4,10 @@
  * Everything that touches Postgres imports from here: the server and the control-plane UI. One
  * schema, one migration history, no copies to drift.
  *
- * The auth tables are exported flat like everything else. They could not be, once: `auth.session`
- * and `research.session` were both `session`, so a flat `export *` made the name ambiguous and a
- * test quietly queried the wrong table. `research.session` is gone and the rest are `auth_*`, so
- * there is no longer a collision to hide from.
+ * The auth tables are exported flat like everything else; their `auth_` SQL prefix is what keeps
+ * every relation name unambiguous in one flat namespace.
  */
+export * from './clock'
 export * from './schema'
 export * from './auth-schema'
 export * from './encoding'

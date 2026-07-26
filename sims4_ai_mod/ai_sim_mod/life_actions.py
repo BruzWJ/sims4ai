@@ -6,6 +6,7 @@ import json
 
 from . import calendar_actions, queued_actions
 from . import sim_context as _sc
+from .queued_actions import result as _outcome  # the one owner-result envelope
 
 OWNER = "life"
 _LIFE_SURFACES = {
@@ -56,6 +57,8 @@ def _action(kind, identity, label, resolver):
         "id": action_id,
         "label": label,
         "target": target,
+        # One surface for all of them: the life panels, not the room the Sim happens to be in.
+        "source": "life",
         "category": category,
     }, resolver)
 
@@ -316,13 +319,6 @@ def snapshot(sim_info, sources):
             "entries": [],
             "health": {"status": "unavailable", "reasons": ["life_action_scan_failed"]},
         }
-
-
-def _outcome(status, error=None):
-    result = {"status": status}
-    if error is not None:
-        result["error"] = str(error)[:200]
-    return result
 
 
 def _execute_inventory_sale(sim_info, sim, entry):

@@ -86,11 +86,8 @@ export const simContextSchema = z.strictObject({
   serviced_commodities: z.array(z.string()),
   world: worldClockSchema,
 })
-export const idleSimContextSchema = simContextSchema.extend({ is_idle: z.literal(true) })
 
-export type WireScope = z.infer<typeof wireScopeSchema>
 export type SimContext = z.infer<typeof simContextSchema>
-export type WorldClock = z.infer<typeof worldClockSchema>
 
 /** Derive the only internal clock from the canonical live context. */
 export function simClockFromContext(context: SimContext): SimClock {

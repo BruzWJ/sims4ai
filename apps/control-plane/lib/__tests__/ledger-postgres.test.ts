@@ -20,12 +20,14 @@ import {
   ExecutionRevokedError,
   finishLlmCall,
   insertDecision,
+  insertGameEvent,
   lifetimeSpend,
   llmCallsLastHour,
   recentActionIds,
   recordModHealth,
   resolveRun,
   runIdentity,
+  ticksSinceLastDecision,
   type Scope,
 } from '../../../../packages/db/index'
 import { admittedFence } from './capture-test'
@@ -241,6 +243,70 @@ describe('operational model-call counter (postgres)', () => {
 
     await expect(recentActionIds(db, scope, 10)).resolves.toEqual([acted])
     await expect(consecutiveSameAction(db, scope, acted)).resolves.toBe(1)
+  })
+
+  it('paces the tempo clock in SIM TICKS by responses to raw events only, never by hops', async () => {
+    const NOW = 500_000
+    // Never lived: nothing to pace by.
+    await expect(ticksSinceLastDecision(db, scope, NOW)).resolves.toBeNull()
+
+    // The Sim answered a real world event 120 sim-minutes ago (180,000 ticks).
+    const eventId = await insertGameEvent(db, fence, runId, {
+      type: 'mood_changed', urgent: false,
+    })
+    await insertDecision(db, fence, runId, {
+      outcome: 'act', actionId: 'a'.repeat(64), actionLabel: 'Cook', absTicks: NOW - 180_000,
+    }, eventId)
+    expect(await ticksSinceLastDecision(db, scope, NOW)).toBe(180_000)
+
+    // The chain's resumed hops settle with no event of their own: still LIVED — the loop guard
+    // and the novelty damper count them below — but tempo paces responses to RAW events, so a
+    // drill-down mid-chain must never re-arm the gate against the world.
+    const hop = 'b'.repeat(64)
+    await insertDecision(db, fence, runId, {
+      outcome: 'act', actionId: hop, actionLabel: 'Cook > Grilled Cheese', absTicks: NOW - 1_000,
+    })
+    // Refusals never pace anything, even when they settle a real event.
+    await insertDecision(db, fence, runId, { outcome: 'capacity', absTicks: NOW - 500 }, eventId)
+    expect(await ticksSinceLastDecision(db, scope, NOW)).toBe(180_000)
+    await expect(recentActionIds(db, scope, 10)).resolves.toEqual([hop, 'a'.repeat(64)])
+    await expect(consecutiveSameAction(db, scope, hop)).resolves.toBe(1)
+
+    // The other direction: the next response to a raw event re-arms the clock at once.
+    const nextEvent = await insertGameEvent(db, fence, runId, {
+      type: 'mood_changed', urgent: false,
+    })
+    await insertDecision(db, fence, runId, { outcome: 'noop', absTicks: NOW - 100 }, nextEvent)
+    expect(await ticksSinceLastDecision(db, scope, NOW)).toBe(100)
+
+    // A save reload moves the world clock BACKWARDS past the paced row: the delta goes
+    // negative and the gate treats it as elapsed — the restored timeline has genuinely waited.
+    expect(await ticksSinceLastDecision(db, scope, NOW - 200)).toBeLessThan(0)
+  })
+
+  it('paces a chain from the event it answered, never from the act it committed to', async () => {
+    const NOW = 500_000
+    const eventId = await insertGameEvent(db, fence, runId, {
+      type: 'mood_changed', urgent: false,
+    })
+    // Hop 0 answers the event. Everything after it is the same deliberate response continuing.
+    await insertDecision(db, fence, runId, {
+      outcome: 'act', actionId: 'a'.repeat(64), actionLabel: 'Cook', absTicks: NOW - 180_000,
+    }, eventId)
+    // The chain drills down for two sim-hours and then COMMITS: the last hop is a real act the
+    // Sim went and did, and it still settles no event. Re-arming here would buy a slow chain a
+    // fresh interval of quiet and let our own tool loop set the world's interrupt rate.
+    await insertDecision(db, fence, runId, {
+      outcome: 'act', actionId: 'b'.repeat(64), actionLabel: 'Cook >', absTicks: NOW - 90_000,
+    })
+    await insertDecision(db, fence, runId, {
+      outcome: 'act',
+      actionId: 'c'.repeat(64),
+      actionLabel: 'Cook > Grilled Cheese',
+      absTicks: NOW - 1_500,
+    })
+
+    expect(await ticksSinceLastDecision(db, scope, NOW)).toBe(180_000)
   })
 
   it('upserts the current generation-fenced mod-health snapshot in place', async () => {

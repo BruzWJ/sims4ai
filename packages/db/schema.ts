@@ -95,8 +95,13 @@ export const sim = pgTable('sim', {
   provider: text('provider'),
   model: text('model'),
   maxLlmCallsPerHour: integer('max_llm_calls_per_hour'),
-  /** Per-Sim minimum seconds between responses; null disables tempo pacing. */
-  minResponseIntervalS: integer('min_response_interval_s'),
+  /**
+   * Per-Sim minimum SIM-MINUTES between responses to raw world events; null disables tempo
+   * pacing. Sim time, not wall time: tempo paces the life, and the life's only clock is the
+   * game's — a paused world schedules nothing, a reload's backward jump reads as elapsed (§6).
+   * One sim minute is 1,500 abs_ticks (~1.5 real seconds at normal speed, lib/sim-clock.ts).
+   */
+  minResponseIntervalSimMin: integer('min_response_interval_sim_min'),
   /** numeric, read as a string — never a float. See ARCHITECTURE.md §7. */
   budgetUsd: numeric('budget_usd', { precision: 12, scale: 4 }),
   params: jsonb('params').notNull().default({}),

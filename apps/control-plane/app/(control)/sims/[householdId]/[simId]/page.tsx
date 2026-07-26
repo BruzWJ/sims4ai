@@ -8,6 +8,23 @@
  * differs from the readable `[householdId]` prefix, redirect() to the canonical URL — an old link
  * after a marriage or move-out lands on the right life instead of 404ing. The prefix is a checkable
  * label, never the lookup key.
+ *
+ * ─── ONE PAGE, TWO TABS, NO TURN ROUTE ──────────────────────────────────────
+ * This page used to render everything at once — identity, lifetime totals, day grid, minimap, turn
+ * list and memory rail stacked down one column — and then hand off to a SEPARATE route to read a
+ * single turn. Both halves of that were wrong: nothing on the screen fit, and reading a turn threw
+ * away the list you were reading it from.
+ *
+ *   `?tab=info` (default) — identity, lifetime totals, minimap, and everything the Sim wrote.
+ *   `?tab=turns`          — the day grid (the window filter), the narrated chain, and the panel for
+ *                           `?turn=<id>` beside it. The pair is one fixed-height row: each column
+ *                           scrolls inside itself, so opening a turn never moves the list.
+ *
+ * A bare `?turn=8412` implies the turns tab, which is what keeps the deleted route's one genuinely
+ * valuable property: a turn is still citeable from a cold URL.
+ *
+ * Each tab fetches only what it shows. The heavy reads — `listTurns`, `getTurn` — are the ones the
+ * info tab skips entirely.
  */
 import { headers } from 'next/headers'
 import Link from 'next/link'
@@ -15,25 +32,29 @@ import { notFound, redirect } from 'next/navigation'
 
 import { LifeBreadcrumbs } from '../../../../../components/life/breadcrumbs'
 import { LifeGrid } from '../../../../../components/life/life-grid'
-import { LifeHeader } from '../../../../../components/life/life-header'
+import { LifeIdentity, LifeStats } from '../../../../../components/life/life-header'
+import { LifeTabs, type LifeTab } from '../../../../../components/life/life-tabs'
 import { MemoryRail } from '../../../../../components/life/memory-rail'
 import { Minimap } from '../../../../../components/life/minimap'
-import { TurnList, type LifeView } from '../../../../../components/life/turn-list'
+import { TurnList } from '../../../../../components/life/turn-list'
+import { TurnPane } from '../../../../../components/life/turn-pane'
 import { lifeHref, lifeQueryHref } from '../../../../../components/life/routes'
+import { simSettings } from '../../../../../components/sims/settings'
+import { SimControls } from '../../../../../components/sims/sim-controls'
 import { getSessionUser } from '../../../../../lib/better-auth'
+import { getSim } from '../../../../../lib/control'
 import {
   getLifeGrid, getLifeHeader, getLifeMinimap, getMemories, getSegmentBoundaries,
-  listTurns, resolveSim, type ResolvedSim,
+  getSiblingDecisionId, getTurn, listTurns, resolveSim,
+  type MemoriesView, type ResolvedSim, type TurnDetail, type TurnPage,
 } from '../../../../../lib/life'
 import { db } from '../../../../../../../packages/db/index'
 
 export const metadata = { title: 'Life · Sims4AI control plane' }
 
-const VIEWS: { id: LifeView; label: string; blurb: string }[] = [
-  { id: 'story', label: 'Story', blurb: 'The narrated chain — refusals collapsed, never hidden.' },
-  { id: 'turns', label: 'Turns', blurb: 'Every row, expanded, with its dispatch and model signal.' },
-  { id: 'ledger', label: 'Ledger', blurb: 'Machinery-first — outcome, status, error, latency.' },
-]
+/** Nothing fetched for the tab that does not show it — the shapes its components still expect. */
+const NO_MEMORIES: MemoriesView = { rows: [], currentSoulId: null }
+const NO_TURNS: TurnPage = { rows: [], hasMore: false }
 
 export default async function LifePage({
   params,
@@ -57,32 +78,53 @@ export default async function LifePage({
   // transfer semantics). Resolution already succeeded by sim_id, so no data is re-fetched.
   if (sim.householdId !== householdId) redirect(lifeHref(sim.householdId, simId))
 
-  const view: LifeView = sp.view === 'turns' || sp.view === 'ledger' ? sp.view : 'story'
   // Every id/window param is a bigint headed for a `::bigint` cast — reject anything non-numeric
   // here, so a hand-typed `?from=abc` is ignored rather than throwing a 500 in Postgres.
   const from = numeric(sp.from)
   const to = numeric(sp.to)
   const cursor = numeric(sp.cursor)
+  const selectedTurnId = numeric(sp.turn)
 
-  // Canonical params for link-building: malformed values dropped and the default view omitted, so
-  // no control ever re-propagates garbage or a redundant default. Paging is one-directional (always
-  // older from the newest); returning to a newer page is the browser Back button, which keeps the
-  // keyset stable and sidesteps the ambiguity of a single directional `hasMore`.
+  // An explicit `?tab=info` wins over a leftover selection; otherwise naming a turn IS asking for
+  // the turns tab, so a shared `?turn=8412` link opens where that turn can be read.
+  const tab: LifeTab = sp.tab === 'info'
+    ? 'info'
+    : sp.tab === 'turns' || selectedTurnId !== null ? 'turns' : 'info'
+  const turnsTab = tab === 'turns'
+
+  // Canonical params for link-building: malformed values dropped, so no control ever re-propagates
+  // garbage. Paging is one-directional (always older from the newest); returning to a newer page is
+  // the browser Back button, which keeps the keyset stable and sidesteps the ambiguity of a single
+  // directional `hasMore`. The window survives a tab switch — zoom to a day, read the soul, come
+  // back to the same day.
   const linkParams: Record<string, string | undefined> = {
-    view: view === 'story' ? undefined : view,
+    tab: turnsTab ? 'turns' : undefined,
+    turn: turnsTab ? (selectedTurnId ?? undefined) : undefined,
     from: from ?? undefined,
     to: to ?? undefined,
     cursor: cursor ?? undefined,
   }
 
-  const [header, boundaries, grid, memories, page] = await Promise.all([
+  // `config` is the same row the roster configures, read here so this Sim can be configured, started
+  // and stopped from the page where its life is being read — the settings and the consequences of
+  // those settings belong on one screen.
+  const [header, config, boundaries, grid, memories, page, turn] = await Promise.all([
     getLifeHeader(db, userId, simId),
+    getSim(db, userId, { playerId: sim.playerId, simId }),
+    // Both tabs need the rewind boundaries: the minimap overlays them, the list breaks runs on them.
     getSegmentBoundaries(db, userId, simId),
-    getLifeGrid(db, userId, simId),
-    getMemories(db, userId, simId),
-    listTurns(db, userId, simId, { from, to, cursor, limit: 50 }),
+    turnsTab ? getLifeGrid(db, userId, simId) : Promise.resolve([]),
+    turnsTab ? Promise.resolve(NO_MEMORIES) : getMemories(db, userId, simId),
+    turnsTab ? listTurns(db, userId, simId, { from, to, cursor, limit: 50 }) : Promise.resolve(NO_TURNS),
+    // The one read permitted the heavy text columns, and only when a turn is actually open.
+    turnsTab && selectedTurnId !== null
+      ? getTurn(db, userId, simId, selectedTurnId)
+      : Promise.resolve<TurnDetail | null>(null),
   ])
   if (header === null) notFound()
+
+  // Witnessed autonomy: a second decision for the same event means the game acted on its own.
+  const siblingId = turn === null ? null : await getSiblingDecisionId(db, turn.decision)
 
   // The minimap covers the active window if one is set, else the whole life.
   const range =
@@ -91,76 +133,111 @@ export default async function LifePage({
       : header.minId !== null && header.maxId !== null
         ? { minId: header.minId, maxId: header.maxId }
         : null
-  const buckets = range === null ? [] : await getLifeMinimap(db, userId, simId, range)
+  const buckets = !turnsTab && range !== null ? await getLifeMinimap(db, userId, simId, range) : []
 
   const windowed = from !== null || to !== null
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-5">
       <LifeBreadcrumbs
         trail={[
+          // The household is a label, not a link: /sims lists every household, so there is no
+          // separate page for one.
           { label: 'Sims', href: '/sims' },
-          { label: header.householdName, href: `/sims/${encodeURIComponent(header.householdId)}` },
+          { label: header.householdName },
           { label: header.simName ?? 'Unnamed Sim' },
         ]}
       />
 
-      <LifeHeader header={header} />
+      {/* Identity stays ABOVE the tabs: whose life this is, and the controls for it, are true on
+          both tabs and should not vanish when you go looking at turns. */}
+      <LifeIdentity
+        header={header}
+        // `config` is null only if the Sim stopped being owned between the two reads above.
+        actions={config === null ? undefined : <SimControls sim={simSettings(config)} />}
+      />
 
-      <LifeGrid householdId={householdId} simId={simId} params={linkParams} days={grid} />
+      <LifeTabs
+        householdId={householdId}
+        simId={simId}
+        params={linkParams}
+        active={tab}
+        turnCount={header.turns}
+      />
 
-      {range !== null && <Minimap buckets={buckets} range={range} boundaries={boundaries} memories={memories} />}
+      {turnsTab ? (
+        <>
+          {/* The day grid is the window filter, so it belongs to the tab it filters. */}
+          <LifeGrid householdId={householdId} simId={simId} params={linkParams} days={grid} />
 
-      {/* View switcher + window state — all URL-driven, so the page stays one server render. */}
-      <div className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex rounded-lg border p-0.5 text-xs">
-            {VIEWS.map((v) => {
-              const active = v.id === view
-              return (
-                <Link
-                  key={v.id}
-                  href={lifeQueryHref(householdId, simId, linkParams, { view: v.id, cursor: null, dir: null })}
-                  className={
-                    active
-                      ? 'rounded-md bg-primary px-3 py-1 font-medium text-primary-foreground'
-                      : 'rounded-md px-3 py-1 text-muted-foreground hover:text-foreground'
-                  }
-                >
-                  {v.label}
-                </Link>
-              )
-            })}
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <p className="text-xs text-muted-foreground">
+              The narrated chain — refusals collapsed, never hidden. Showing up to 50 turns of{' '}
+              {header.turns} — ordering is turn id, never sim time.
+            </p>
+            {windowed && (
+              <Link
+                href={lifeQueryHref(householdId, simId, linkParams, { from: null, to: null, cursor: null, dir: null })}
+                className="rounded-md border px-2.5 py-1 text-xs hover:bg-muted"
+              >
+                Zoomed to #{from ?? '…'}–#{to ?? '…'} · show whole life ✕
+              </Link>
+            )}
           </div>
-          {windowed && (
-            <Link
-              href={lifeQueryHref(householdId, simId, linkParams, { from: null, to: null, cursor: null, dir: null })}
-              className="rounded-md border px-2.5 py-1 text-xs hover:bg-muted"
-            >
-              Zoomed to #{from ?? '…'}–#{to ?? '…'} · show whole life ✕
-            </Link>
-          )}
-        </div>
-        <p className="text-xs text-muted-foreground">
-          {VIEWS.find((v) => v.id === view)!.blurb} Showing up to 50 turns of {header.turns} —
-          ordering is turn id, never sim time.
-        </p>
-      </div>
 
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
-        <TurnList
-          householdId={householdId}
-          simId={simId}
-          params={linkParams}
-          view={view}
-          rows={page.rows}
-          hasMore={page.hasMore}
-          boundaries={boundaries}
-        />
-        <div className="lg:sticky lg:top-6 lg:self-start">
-          <MemoryRail householdId={householdId} simId={simId} memories={memories} />
+          {/*
+            ONE fixed-height row for the pair. Both columns are `h-full` and scroll internally, so
+            neither the 50-row list nor a turn with a 200-line prompt can change the page's height.
+            The height is viewport-derived rather than `h-full`, because nothing above it in the
+            layout is height-constrained — the shell's `<main>` grows with its content — and the
+            subtraction is what the chrome above this row costs (shell + breadcrumbs + identity +
+            tabs + grid). Only from `lg`: on a narrow screen the two stack and the page scrolls,
+            which is the right behaviour there.
+          */}
+          <div className="grid gap-4 lg:h-[calc(100svh-27rem)] lg:min-h-[32rem] lg:grid-cols-[26rem_minmax(0,1fr)]">
+            {/* An explicit height at both breakpoints, so the list's `h-full` has something
+                definite to resolve against and its inner scroll actually engages. */}
+            <div className="flex h-[70svh] min-h-0 flex-col lg:h-full">
+              <TurnList
+                householdId={householdId}
+                simId={simId}
+                params={linkParams}
+                rows={page.rows}
+                hasMore={page.hasMore}
+                boundaries={boundaries}
+                selectedId={selectedTurnId}
+              />
+            </div>
+            {/* Auto height when stacked on a narrow screen — a long prompt should flow with the
+                page there, not scroll inside a phone-sized box. */}
+            <div className="min-h-0">
+              <TurnPane
+                householdId={householdId}
+                simId={simId}
+                params={linkParams}
+                requestedId={selectedTurnId}
+                turn={turn}
+                siblingId={siblingId}
+              />
+            </div>
+          </div>
+        </>
+      ) : (
+        <div className="flex flex-col gap-5">
+          <LifeStats header={header} />
+
+          {range !== null && (
+            <Minimap buckets={buckets} range={range} boundaries={boundaries} memories={memories} />
+          )}
+
+          <MemoryRail
+            householdId={householdId}
+            simId={simId}
+            params={linkParams}
+            memories={memories}
+          />
         </div>
-      </div>
+      )}
     </div>
   )
 }

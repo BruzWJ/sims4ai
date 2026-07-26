@@ -154,6 +154,8 @@ describe('POST /v1/chat', () => {
         captureSequence: GAME_EVENT.capture_sequence,
       }),
       expect.any(Function),
+      // The intrusive thought is paced by the same pre-claim tempo gate as every raw event.
+      expect.any(Function),
     )
   })
 

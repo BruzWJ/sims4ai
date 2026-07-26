@@ -9,6 +9,7 @@ tunings exposed by the native creation UI, binds every required value, calls
 non-null situation id as the scheduling boundary.
 """
 
+from . import queued_actions
 from . import sim_context as _sc
 
 # PlayerPlannedDramaNode uses a native one-Sim-hour advance-notice scale. Scheduling on the same
@@ -30,13 +31,6 @@ _PLAN_KEYS = {
 def _reason(reasons, value):
     if value not in reasons:
         reasons.append(value)
-
-
-def _outcome(status, error=None):
-    result = {"status": status}
-    if error is not None:
-        result["error"] = str(error)[:120]
-    return result
 
 
 def _positive_sim_id(value):
@@ -305,42 +299,42 @@ def enumerate_plans(sim_info):
 def validate_plan(plan, sim_info):
     """Return an outcome only when the bound plan is no longer executable."""
     if not valid_plan(plan):
-        return _outcome("gone")
+        return queued_actions.result("gone")
     try:
         host_sim_wire_id = _sc.wire_sim_id(sim_info)
     except (TypeError, ValueError):
-        return _outcome("gone")
+        return queued_actions.result("gone")
     try:
         import services
 
         if host_sim_wire_id != plan["identity"][1]:
-            return _outcome("gone")
+            return queued_actions.result("gone")
         sim = sim_info.get_sim_instance()
         if sim is None or not _plan_matches_identity(plan):
-            return _outcome("gone")
+            return queued_actions.result("gone")
         if services.time_service().sim_now >= plan["scheduled_time"]:
-            return _outcome("gone")
+            return queued_actions.result("gone")
         situation_type = plan["situation"]
         if not situation_type.is_situation_available(
                 sim, _NATIVE_NO_TARGET):
-            return _outcome("gone")
+            return queued_actions.result("gone")
         if not situation_type.is_venue_location_valid(plan["zone_id"]):
-            return _outcome("gone")
+            return queued_actions.result("gone")
         sim_info_manager = services.sim_info_manager()
         for guest in plan["guest_list"].guest_info_gen():
             guest_id = _positive_sim_id(guest.sim_id)
             if guest_id is None:
-                return _outcome("gone")
+                return queued_actions.result("gone")
             if sim_info_manager.get(guest_id) is None:
-                return _outcome("gone")
+                return queued_actions.result("gone")
             if not guest.job_type.can_sim_be_given_job(guest_id, sim_info):
-                return _outcome("gone")
+                return queued_actions.result("gone")
 
         if services.get_zone_situation_manager() is None:
-            return _outcome("failed")
+            return queued_actions.result("failed")
         return None
     except Exception as exc:
-        return _outcome("failed", exc)
+        return queued_actions.result("failed", exc)
 
 
 def execute_plan(plan, sim_info):
@@ -362,7 +356,7 @@ def execute_plan(plan, sim_info):
             activity_id_list=list(plan["activity_ids"]) or None,
         )
         if situation_id is None:
-            return _outcome("failed")
-        return _outcome("acted")
+            return queued_actions.result("failed")
+        return queued_actions.result("acted")
     except Exception as exc:
-        return _outcome("failed", exc)
+        return queued_actions.result("failed", exc)

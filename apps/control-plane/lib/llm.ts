@@ -28,6 +28,7 @@ import {
   type LlmCallResult,
   type LlmCallSettlement,
 } from '../../../packages/db/index'
+import { asRecord } from './json'
 
 export interface TokenUsage {
   promptTokens: number
@@ -160,12 +161,6 @@ function intOr0(v: unknown): number {
 /** A present, non-blank string, or null. Guards fields the SDK defaults to '' rather than omits. */
 function nonEmpty(v: unknown): string | null {
   return typeof v === 'string' && v !== '' ? v : null
-}
-
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return typeof v === 'object' && v !== null && !Array.isArray(v)
-    ? (v as Record<string, unknown>)
-    : null
 }
 
 /** The subset of the SDK's usage we read, structurally typed so no SDK type import can drift. */

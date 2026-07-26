@@ -1,5 +1,6 @@
 # Python 3.7 stdlib only.
-# Emits dynamic game-authored events. Pacing is per Sim and type; queue-idle bypasses pacing.
+# Emits dynamic game-authored events. Pacing is per Sim and type; queue-idle bypasses pacing, and
+# routine emission holds while one deliberate turn is in flight for that Sim.
 # Returned actions are marshalled back onto the simulation thread by tool_executor.
 
 import logging
@@ -30,6 +31,15 @@ _PER_SIM_FLOOR_S = 8.0
 # revokes the turn already in flight; with no floor at all, directed mixers in a group conversation
 # revoke faster than a turn can finish and the Sim is talked at forever without ever acting.
 _URGENT_FLOOR_S = 3.0
+# One deliberate turn per Sim may be in flight: from its request POST until the whole settlement —
+# every drill-down hop included — completes. Routine emissions are dropped for that Sim while the
+# marker lives, because an admitted publication revokes the request in flight: background noise
+# must not sever the Sim's own act chain mid drill-down. Urgent events still preempt (the world
+# genuinely interrupting) and queue_idle still bypasses everything. The cap measures how long the
+# turn has gone without PROVING it is still running, never how long it has run: a marker whose
+# completion signal was lost can never silence a Sim for good, and a chain that is still settling
+# can never be cut loose for taking its time.
+_TURN_IN_FLIGHT_CAP_S = 120.0
 # How far away something can happen and still be noticed, in metres. A Sim cannot react to a
 # conversation two houses over, and enumeration reaches every Sim in the zone.
 _NOTICE_RADIUS_M = 12.0
@@ -49,6 +59,8 @@ _INSTALL_ERRORS = []
 _last_emit_by_type = {}
 _last_emit_by_sim = {}
 _routine_admissions = set()
+# {sim_key: (request_id, wall-clock started)} — see _TURN_IN_FLIGHT_CAP_S.
+_turns_in_flight = {}
 
 # Injected by main.configure_event_hooks(...): providers that read live game state.
 _driven_sims = [None]  # callable() -> [sim_info] — every Sim this install may live
@@ -243,12 +255,54 @@ def _should_emit(etype, now, sim_key, urgent=False):
         return s is None or now - s >= _URGENT_FLOOR_S
     if sim_key in _routine_admissions:
         return False
+    if _turn_in_flight_locked(sim_key, now):
+        return False
     if s is not None and now - s < _PER_SIM_FLOOR_S:
         return False
     last = _last_emit_by_type.get((sim_key, etype))
     if last is not None and now - last < 30.0:
         return False
     return True
+
+
+def _turn_in_flight_locked(sim_key, now):
+    """True while this Sim's deliberate turn lives. Caller holds _LOCK."""
+    turn = _turns_in_flight.get(sim_key)
+    if turn is None:
+        return False
+    # Age from the turn's last proof of life, never from its start. The settlement re-stamps that
+    # proof on every hop, retry and poll, so a drill-down chain still working — however long the
+    # act it dispatched takes — can never be released into the publication that would revoke it,
+    # while a turn nothing is driving any more stops proving anything and expires below.
+    proof = tool_executor.settlement_progress_at(sim_key, turn[0])
+    # Symmetric window: emit samples its clock before the worker stamps the marker, so a hair of
+    # negative age is normal cross-thread skew, while a leaked marker or a real wall-clock jump —
+    # either direction — expires instead of silencing the Sim for good.
+    age = now - (turn[1] if proof is None else max(turn[1], proof))
+    if -_TURN_IN_FLIGHT_CAP_S < age < _TURN_IN_FLIGHT_CAP_S:
+        return True
+    del _turns_in_flight[sim_key]
+    return False
+
+
+def begin_turn_in_flight(sim_key, request_id):
+    """Hold this Sim's routine emissions while one deliberate turn is in flight."""
+    try:
+        with _LOCK:
+            _turns_in_flight[sim_key] = (request_id, time.time())
+    except Exception:
+        pass
+
+
+def end_turn_in_flight(sim_key, request_id):
+    """Release the hold — but never a newer turn's."""
+    try:
+        with _LOCK:
+            turn = _turns_in_flight.get(sim_key)
+            if turn is not None and turn[0] == request_id:
+                del _turns_in_flight[sim_key]
+    except Exception:
+        pass
 
 
 def _build_event(
@@ -404,7 +458,6 @@ def emit(etype, payload=None, sim_info=None, now=None, urgent=False, dedupe_key=
         try:
             ok, published = game_thread.run_on_sim_thread_sync(
                 _capture_and_admit,
-                timeout=8.0,
                 generation=zone_generation,
             )
         except (capture.CaptureUnavailableError, KeyError, TypeError, ValueError) as e:
@@ -423,6 +476,7 @@ def emit(etype, payload=None, sim_info=None, now=None, urgent=False, dedupe_key=
 
 def _emit_worker(
         etype, body, sim_info, zone_generation, delivered, committed):
+    sim_key = None
     try:
         item = (
             etype,
@@ -434,8 +488,13 @@ def _emit_worker(
         )
         if not _event_is_current(item):
             return False
+        sim_key = sim_context.wire_sim_id(sim_info)
+        # The response may carry an act chain whose drill-down settlement any newer routine
+        # publication would revoke; hold this Sim's routine noise until the chain completes.
+        begin_turn_in_flight(sim_key, body["event_id"])
         resp = http_client.post_event(body)
         def _completed(_response, error):
+            end_turn_in_flight(sim_key, body["event_id"])
             if delivered is not None:
                 delivered(error is None)
 
@@ -454,6 +513,8 @@ def _emit_worker(
         _log.warning("[Sims4AI] emit(%s) transport error: %s", etype, e)
     except Exception as e:
         _log.warning("[Sims4AI] emit(%s) failed: %s", etype, e)
+    if sim_key is not None:
+        end_turn_in_flight(sim_key, body["event_id"])
     return False
 
 
@@ -583,9 +644,8 @@ def _nearby(a, b):
 
 
 def _full_name(sim_info):
-    if sim_info is None:
-        return "someone"
-    return ("%s %s" % (getattr(sim_info, "first_name", ""), getattr(sim_info, "last_name", ""))).strip() or "someone"
+    """The one name read, with this surface's word for a Sim it cannot name."""
+    return (sim_context.full_name(sim_info) if sim_info is not None else None) or "someone"
 
 
 def _actor(sim_info):
@@ -640,6 +700,7 @@ def reset_for_test():
         _last_emit_by_type.clear()
         _last_emit_by_sim.clear()
         _routine_admissions.clear()
+        _turns_in_flight.clear()
         del _INSTALL_ERRORS[:]
 
 
@@ -653,4 +714,5 @@ def clear_runtime_state():
         _last_emit_by_type.clear()
         _last_emit_by_sim.clear()
         _routine_admissions.clear()
+        _turns_in_flight.clear()
         del _INSTALL_ERRORS[:]

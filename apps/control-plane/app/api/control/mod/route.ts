@@ -9,24 +9,20 @@
  * Human-authenticated, never the mod's own key: removing the mod is an operator action.
  */
 import { getSessionUser } from '../../../../lib/better-auth'
+import { fail, notSignedIn } from '../../../../lib/control-api'
 import { uninstall } from '../../../../lib/uninstall-mod'
 
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
 
-const json = (body: unknown, status: number): Response =>
-  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
-
 export async function DELETE(req: Request): Promise<Response> {
   const userId = await getSessionUser(req)
-  if (userId === null) {
-    return json({ error: { code: 'UNAUTHENTICATED', message: 'sign in first' } }, 401)
-  }
+  if (userId === null) return notSignedIn()
   try {
     const result = uninstall()
-    return json(result, 200)
+    return Response.json(result)
   } catch (e) {
     console.error('[mod] uninstall failed', e)
-    return json({ error: { code: 'UNINSTALL_FAILED', message: 'could not remove the mod files' } }, 500)
+    return fail(500, 'UNINSTALL_FAILED', 'Could not remove the mod files.')
   }
 }

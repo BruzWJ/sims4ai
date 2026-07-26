@@ -33,16 +33,9 @@
 import { sql, type SQL } from 'drizzle-orm'
 
 import type { Db } from '../../../packages/db/index'
+import { SIM_DAY_TICKS } from '../../../packages/db/clock'
 import { REFUSAL_OUTCOMES } from '../../../packages/db/index'
 
-/**
- * One sim-day in absolute game ticks — the L0 grid's cell width.
- *
- * Currently duplicated as `DAY_TICKS` (decide.ts) and `SIM_DAY_TICKS` (ledger.ts); build-order
- * step 1 collapses all three into one exported symbol. Kept local here because neither is exported
- * yet and this module is not permitted to widen ledger.ts.
- */
-const SIM_DAY_TICKS = 2_160_000
 
 /** Anything that can run a statement — the pool, or a caller-owned transaction. */
 type Executor = Pick<Db, 'execute'>
@@ -114,100 +107,72 @@ export async function resolveSim(db: Executor, userId: string, simId: string): P
   }))
 }
 
-/* ─── the household view ───────────────────────────────────────────────────── */
+/* ─── the roster summary ───────────────────────────────────────────────────── */
 
-export interface HouseholdSimSummary {
+export interface SimLifeSummary {
   playerId: string
   simId: string
-  simName: string | null
-  status: string
-  model: string | null
-  provider: string | null
+  /**
+   * `greatest(last_seen, last model call, last decision)` — the one column that separates "the mod
+   * registered this Sim an hour ago and went quiet" from "it is reporting right now". Never null:
+   * `last_seen` is set when the roster row is created.
+   */
   lastActivityIso: string
   /** sum(cost_usd) across every run of this Sim; null when it has never made a model call. */
   lifetimeCostUsd: string | null
 }
 
-export interface HouseholdView {
-  householdId: string
-  householdName: string
-  sims: HouseholdSimSummary[]
-}
-
 /**
- * The household the game itself groups by: its name and every owned Sim in it, with just enough
- * per-Sim summary to list them. `null` when the account owns no Sim in that household — the page
- * treats that the same as a miss, without confirming whether the household exists for anyone else.
+ * What each Sim on the roster has DONE, for every Sim this account owns. One query for the whole
+ * page rather than one per household — the roster groups in memory, and grouping is not a reason
+ * to issue N queries.
+ *
+ * Deliberately NOT folded into `listSims`: that returns `SimConfig`, the configuration contract the
+ * event path consumes, and spend/telemetry has no business in it. The page joins the two by
+ * (player_id, sim_id), which is the Sim's identity everywhere else too.
  */
-export async function getHousehold(
+export async function listSimSummaries(
   db: Executor,
   userId: string,
-  householdId: string,
-): Promise<HouseholdView | null> {
+): Promise<SimLifeSummary[]> {
   const rows = (await db.execute(sql`
-    WITH hh AS (
-      SELECT player_id, sim_id, sim_name, household_name, status, model, provider, last_seen
-      FROM sim WHERE household_id = ${householdId} AND user_id = ${userId}
+    WITH mine AS (
+      SELECT player_id, sim_id, last_seen FROM sim WHERE user_id = ${userId}
     ),
     spend AS (
       SELECT c.player_id, c.sim_id,
              sum(c.cost_usd)::text AS lifetime_cost_usd,
              max(coalesce(c.completed_at, c.started_at)) AS last_call_at
-      FROM llm_call c JOIN hh USING (player_id, sim_id)
+      FROM llm_call c JOIN mine USING (player_id, sim_id)
       GROUP BY c.player_id, c.sim_id
     ),
     acted AS (
       SELECT d.player_id, d.sim_id, max(d.ts) AS last_decision_at
-      FROM decision d JOIN hh USING (player_id, sim_id)
+      FROM decision d JOIN mine USING (player_id, sim_id)
       GROUP BY d.player_id, d.sim_id
     )
-    SELECT hh.player_id, hh.sim_id, hh.sim_name, hh.household_name,
-           hh.status, hh.model, hh.provider,
-           spend.lifetime_cost_usd,
-           greatest(hh.last_seen, spend.last_call_at, acted.last_decision_at) AS last_activity_at
-    FROM hh
+    SELECT mine.player_id, mine.sim_id, spend.lifetime_cost_usd,
+           greatest(mine.last_seen, spend.last_call_at, acted.last_decision_at) AS last_activity_at
+    FROM mine
     LEFT JOIN spend USING (player_id, sim_id)
-    LEFT JOIN acted USING (player_id, sim_id)
-    ORDER BY hh.sim_name NULLS LAST, hh.sim_id`)) as unknown as {
+    LEFT JOIN acted USING (player_id, sim_id)`)) as unknown as {
       player_id: string
       sim_id: string
-      sim_name: string | null
-      household_name: string
-      status: string
-      model: string | null
-      provider: string | null
       lifetime_cost_usd: string | null
       last_activity_at: Date | string
     }[]
 
-  if (rows.length === 0) return null
-  return {
-    householdId,
-    householdName: rows[0]!.household_name,
-    sims: rows.map((r) => ({
-      playerId: r.player_id,
-      simId: r.sim_id,
-      simName: r.sim_name,
-      status: r.status,
-      model: r.model,
-      provider: r.provider,
-      lastActivityIso: iso(r.last_activity_at),
-      lifetimeCostUsd: r.lifetime_cost_usd,
-    })),
-  }
+  return rows.map((r) => ({
+    playerId: r.player_id,
+    simId: r.sim_id,
+    lastActivityIso: iso(r.last_activity_at),
+    lifetimeCostUsd: r.lifetime_cost_usd,
+  }))
 }
 
 /* ─── Q0: the life header ──────────────────────────────────────────────────── */
 
-export interface LifeHeader {
-  playerId: string
-  simId: string
-  simName: string | null
-  householdId: string
-  householdName: string
-  status: string
-  model: string | null
-  provider: string | null
+export interface LifeHeader extends ResolvedSim {
   /** Decision aggregate — every value an int8 string. `minId`/`maxId` are null for an empty life. */
   turns: string
   minId: string | null
@@ -239,21 +204,10 @@ export async function getLifeHeader(
   userId: string,
   simId: string,
 ): Promise<LifeHeader | null> {
-  const identity = (await db.execute(sql`
-    SELECT player_id, sim_id, sim_name, household_id, household_name, status, model, provider
-    FROM sim WHERE sim_id = ${simId} AND user_id = ${userId}
-    ORDER BY player_id LIMIT 1`)) as unknown as {
-      player_id: string
-      sim_id: string
-      sim_name: string | null
-      household_id: string
-      household_name: string
-      status: string
-      model: string | null
-      provider: string | null
-    }[]
+  // The same tenancy-scoped read the page already does; the header renders its first row, which
+  // `ORDER BY player_id` makes the same row the disambiguation list leads with.
+  const identity = await resolveSim(db, userId, simId)
   if (identity.length === 0) return null
-  const id = identity[0]!
 
   const refusalList = sql.join(REFUSAL_OUTCOMES.map((o) => sql`${o}`), sql`, `)
   const [decisionRows, llmRows] = await Promise.all([
@@ -298,14 +252,7 @@ export async function getLifeHeader(
   const d = decisionRows[0]!
   const l = llmRows[0]!
   return {
-    playerId: id.player_id,
-    simId: id.sim_id,
-    simName: id.sim_name,
-    householdId: id.household_id,
-    householdName: id.household_name,
-    status: id.status,
-    model: id.model,
-    provider: id.provider,
+    ...identity[0]!,
     turns: d.turns,
     minId: d.min_id,
     maxId: d.max_id,
@@ -509,43 +456,26 @@ export interface TurnRow {
   id: string
   outcome: string
   description: string | null
-  actionId: string | null
   actionLabel: string | null
   status: string | null
   error: string | null
-  causedBy: string | null
-  latencyMs: number
-  absTicks: string | null
   simDay: number | null
   simHour: number | null
-  dispatchId: string | null
-  runId: string
-  eventId: string | null
   eventType: string | null
-  urgent: boolean | null
-  onLot: boolean | null
-  gameSpeed: number | null
-  /** Two pinned jsonb PATHS, not the blob — `sim_context->'needs'->>'hunger'` and `->>'mood'`. */
-  hunger: string | null
-  mood: string | null
   /** Whether any model call backed this turn — EXISTS, since `used_llm` is not a column. */
   hasLlm: boolean
 }
 
 export interface ListTurnsOptions {
-  /** Keyset anchor (decision.id). EXCLUSIVE: the next page starts strictly past it, never overlaps. */
+  /**
+   * Keyset anchor (decision.id). EXCLUSIVE: the next page starts strictly past it, never overlaps.
+   * Paging is one-directional by design — returning to a newer page is the browser Back button,
+   * which keeps the keyset stable and sidesteps the ambiguity of a single directional `hasMore`.
+   */
   cursor?: string | null
-  /** Page direction from the cursor. Rows are always returned newest-first (id DESC) for display. */
-  dir?: 'older' | 'newer'
   /** Active crumb window — inclusive id bounds. */
   from?: string | null
   to?: string | null
-  /** Verbosity tier: the outcomes to include (import `LIVED_OUTCOMES`/`REFUSAL_OUTCOMES` from ledger). */
-  outcomes?: readonly string[]
-  /** STORY view — the exact predicate `loadRecentLife()` uses, so the list matches the Sim's memory. */
-  story?: boolean
-  actionId?: string | null
-  status?: string | null
   /** Rows per page (default 50). One extra is fetched to detect `hasMore`, then dropped. */
   limit?: number
 }
@@ -569,68 +499,39 @@ export async function listTurns(
   opts: ListTurnsOptions = {},
 ): Promise<TurnPage> {
   const limit = opts.limit ?? 50
-  const dir = opts.dir ?? 'older'
 
   const conditions: SQL[] = []
-  if (opts.cursor != null) {
-    conditions.push(dir === 'older'
-      ? sql`d.id < ${opts.cursor}::bigint`
-      : sql`d.id > ${opts.cursor}::bigint`)
-  }
+  if (opts.cursor != null) conditions.push(sql`d.id < ${opts.cursor}::bigint`)
   if (opts.from != null) conditions.push(sql`d.id >= ${opts.from}::bigint`)
   if (opts.to != null) conditions.push(sql`d.id <= ${opts.to}::bigint`)
-  if (opts.outcomes && opts.outcomes.length > 0) {
-    conditions.push(sql`d.outcome IN (${sql.join(opts.outcomes.map((o) => sql`${o}`), sql`, `)})`)
-  }
-  if (opts.story) conditions.push(sql`(d.description IS NOT NULL OR d.action_label IS NOT NULL)`)
-  if (opts.actionId != null) conditions.push(sql`d.action_id = ${opts.actionId}`)
-  if (opts.status != null) conditions.push(sql`d.status = ${opts.status}`)
 
   const where = conditions.length > 0 ? sql`WHERE ${sql.join(conditions, sql` AND `)}` : sql``
-  const order = dir === 'older' ? sql`DESC` : sql`ASC`
 
   const raw = (await db.execute(sql`
     WITH ${owned(userId, simId)}
-    SELECT d.id::text AS id, d.outcome, d.description, d.action_id, d.action_label, d.status,
-           d.error, d.caused_by, d.latency_ms, d.abs_ticks::text AS abs_ticks,
-           d.sim_day, d.sim_hour, d.dispatch_id, d.run_id, d.event_id::text AS event_id,
-           e.type AS event_type, e.urgent, e.on_lot, e.game_speed,
-           e.sim_context->'needs'->>'hunger' AS hunger, e.sim_context->>'mood' AS mood,
+    SELECT d.id::text AS id, d.outcome, d.description, d.action_label, d.status, d.error,
+           d.sim_day, d.sim_hour, e.type AS event_type,
            EXISTS (SELECT 1 FROM llm_call lc WHERE lc.decision_id = d.id) AS has_llm
     FROM owned
     JOIN decision d USING (player_id, sim_id)
     LEFT JOIN game_event e ON e.id = d.event_id
     ${where}
-    ORDER BY d.id ${order}
+    ORDER BY d.id DESC
     LIMIT ${limit + 1}`)) as unknown as {
       id: string
       outcome: string
       description: string | null
-      action_id: string | null
       action_label: string | null
       status: string | null
       error: string | null
-      caused_by: string | null
-      latency_ms: number
-      abs_ticks: string | null
       sim_day: number | null
       sim_hour: number | null
-      dispatch_id: string | null
-      run_id: string
-      event_id: string | null
       event_type: string | null
-      urgent: boolean | null
-      on_lot: boolean | null
-      game_speed: number | null
-      hunger: string | null
-      mood: string | null
       has_llm: boolean
     }[]
 
   const hasMore = raw.length > limit
-  const page = raw.slice(0, limit)
-  // A 'newer' page is read ascending from the cursor; flip it so display is always newest-first.
-  const ordered = dir === 'older' ? page : page.reverse()
+  const ordered = raw.slice(0, limit)
 
   return {
     hasMore,
@@ -638,24 +539,12 @@ export async function listTurns(
       id: r.id,
       outcome: r.outcome,
       description: r.description,
-      actionId: r.action_id,
       actionLabel: r.action_label,
       status: r.status,
       error: r.error,
-      causedBy: r.caused_by,
-      latencyMs: r.latency_ms,
-      absTicks: r.abs_ticks,
       simDay: r.sim_day,
       simHour: r.sim_hour,
-      dispatchId: r.dispatch_id,
-      runId: r.run_id,
-      eventId: r.event_id,
       eventType: r.event_type,
-      urgent: r.urgent,
-      onLot: r.on_lot,
-      gameSpeed: r.game_speed,
-      hunger: r.hunger,
-      mood: r.mood,
       hasLlm: r.has_llm,
     })),
   }
@@ -667,11 +556,8 @@ export interface TurnDecision {
   id: string
   playerId: string
   simId: string
-  runId: string
   eventId: string | null
   requestId: string | null
-  dispatchId: string | null
-  idempotencyKey: string | null
   outcome: string
   causedBy: string | null
   description: string | null
@@ -680,31 +566,22 @@ export interface TurnDecision {
   status: string | null
   latencyMs: number
   error: string | null
-  absTicks: string | null
   simDay: number | null
   simHour: number | null
-  tsIso: string
 }
 
 export interface TurnGameEvent {
-  id: string
-  runId: string
-  /** The mod's own event id (text), NOT the surrogate `id`. Reused on a retry — never dedupe on it. */
-  eventId: string | null
   type: string
   dedupeKey: string | null
   onLot: boolean
   gameSpeed: number
   urgent: boolean
-  payload: unknown
   actionMenu: unknown
   actionsHealth: unknown
   characterSheet: string | null
   simContext: unknown
   simDay: number | null
   simHour: number | null
-  absTicks: string | null
-  tsIso: string
 }
 
 export interface TurnLlmCall {
@@ -725,7 +602,6 @@ export interface TurnLlmCall {
   /** ⊂ promptTokens. */
   cachedPromptTokens: number
   costUsd: string | null
-  rawUsage: unknown
   promptText: string | null
   responseText: string | null
   reasoningText: string | null
@@ -755,16 +631,13 @@ export async function getTurn(
   decisionId: string,
 ): Promise<TurnDetail | null> {
   const head = (await db.execute(sql`
-    SELECT d.id::text AS d_id, d.player_id, d.sim_id, d.run_id AS d_run_id,
-           d.event_id::text AS d_event_id, d.request_id, d.dispatch_id, d.idempotency_key,
-           d.outcome AS d_outcome, d.caused_by, d.description, d.action_id, d.action_label,
-           d.status AS d_status, d.latency_ms AS d_latency_ms, d.error AS d_error,
-           d.abs_ticks::text AS d_abs_ticks, d.sim_day AS d_sim_day, d.sim_hour AS d_sim_hour,
-           d.ts AS d_ts,
-           e.id::text AS e_id, e.run_id AS e_run_id, e.event_id AS e_event_id, e.type AS e_type,
-           e.dedupe_key, e.on_lot, e.game_speed, e.urgent, e.payload, e.action_menu,
-           e.actions_health, e.character_sheet, e.sim_context, e.sim_day AS e_sim_day,
-           e.sim_hour AS e_sim_hour, e.abs_ticks::text AS e_abs_ticks, e.ts AS e_ts
+    SELECT d.id::text AS d_id, d.player_id, d.sim_id, d.event_id::text AS d_event_id,
+           d.request_id, d.outcome AS d_outcome, d.caused_by, d.description, d.action_id,
+           d.action_label, d.status AS d_status, d.latency_ms AS d_latency_ms, d.error AS d_error,
+           d.sim_day AS d_sim_day, d.sim_hour AS d_sim_hour,
+           e.id::text AS e_id, e.type AS e_type, e.dedupe_key, e.on_lot, e.game_speed, e.urgent,
+           e.action_menu, e.actions_health, e.character_sheet, e.sim_context,
+           e.sim_day AS e_sim_day, e.sim_hour AS e_sim_hour
     FROM decision d
     JOIN sim s ON s.player_id = d.player_id AND s.sim_id = d.sim_id
     LEFT JOIN game_event e ON e.id = d.event_id
@@ -772,11 +645,8 @@ export async function getTurn(
       d_id: string
       player_id: string
       sim_id: string
-      d_run_id: string
       d_event_id: string | null
       request_id: string | null
-      dispatch_id: string | null
-      idempotency_key: string | null
       d_outcome: string
       caused_by: string | null
       description: string | null
@@ -785,27 +655,21 @@ export async function getTurn(
       d_status: string | null
       d_latency_ms: number
       d_error: string | null
-      d_abs_ticks: string | null
       d_sim_day: number | null
       d_sim_hour: number | null
-      d_ts: Date | string
+      // Only ever compared to null: the discriminator for a turn that answered no fresh event.
       e_id: string | null
-      e_run_id: string | null
-      e_event_id: string | null
       e_type: string | null
       dedupe_key: string | null
       on_lot: boolean | null
       game_speed: number | null
       urgent: boolean | null
-      payload: unknown
       action_menu: unknown
       actions_health: unknown
       character_sheet: string | null
       sim_context: unknown
       e_sim_day: number | null
       e_sim_hour: number | null
-      e_abs_ticks: string | null
-      e_ts: Date | string | null
     }[]
 
   if (head.length === 0) return null
@@ -814,7 +678,7 @@ export async function getTurn(
   const calls = (await db.execute(sql`
     SELECT id::text AS id, provider, requested_model, served_model, generation_id, finish_reason,
            outcome, error, latency_ms, prompt_tokens, completion_tokens, total_tokens,
-           reasoning_tokens, cached_prompt_tokens, cost_usd::text AS cost_usd, raw_usage,
+           reasoning_tokens, cached_prompt_tokens, cost_usd::text AS cost_usd,
            prompt_text, response_text, reasoning_text, started_at, completed_at
     FROM llm_call WHERE decision_id = ${decisionId}::bigint ORDER BY id`)) as unknown as {
       id: string
@@ -832,7 +696,6 @@ export async function getTurn(
       reasoning_tokens: number
       cached_prompt_tokens: number
       cost_usd: string | null
-      raw_usage: unknown
       prompt_text: string | null
       response_text: string | null
       reasoning_text: string | null
@@ -845,11 +708,8 @@ export async function getTurn(
       id: r.d_id,
       playerId: r.player_id,
       simId: r.sim_id,
-      runId: r.d_run_id,
       eventId: r.d_event_id,
       requestId: r.request_id,
-      dispatchId: r.dispatch_id,
-      idempotencyKey: r.idempotency_key,
       outcome: r.d_outcome,
       causedBy: r.caused_by,
       description: r.description,
@@ -858,29 +718,21 @@ export async function getTurn(
       status: r.d_status,
       latencyMs: r.d_latency_ms,
       error: r.d_error,
-      absTicks: r.d_abs_ticks,
       simDay: r.d_sim_day,
       simHour: r.d_sim_hour,
-      tsIso: iso(r.d_ts),
     },
     event: r.e_id === null ? null : {
-      id: r.e_id,
-      runId: r.e_run_id!,
-      eventId: r.e_event_id,
       type: r.e_type!,
       dedupeKey: r.dedupe_key,
       onLot: r.on_lot!,
       gameSpeed: r.game_speed!,
       urgent: r.urgent!,
-      payload: r.payload,
       actionMenu: r.action_menu,
       actionsHealth: r.actions_health,
       characterSheet: r.character_sheet,
       simContext: r.sim_context,
       simDay: r.e_sim_day,
       simHour: r.e_sim_hour,
-      absTicks: r.e_abs_ticks,
-      tsIso: iso(r.e_ts!),
     },
     llmCalls: calls.map((c) => ({
       id: c.id,
@@ -898,7 +750,6 @@ export async function getTurn(
       reasoningTokens: c.reasoning_tokens,
       cachedPromptTokens: c.cached_prompt_tokens,
       costUsd: c.cost_usd,
-      rawUsage: c.raw_usage,
       promptText: c.prompt_text,
       responseText: c.response_text,
       reasoningText: c.reasoning_text,
@@ -906,6 +757,25 @@ export async function getTurn(
       completedAtIso: isoOrNull(c.completed_at),
     })),
   }
+}
+
+/**
+ * Witnessed autonomy: a SECOND decision for the same game event means the game acted on its own
+ * alongside the model's turn. An id-only read — never a heavy column — and it takes the identity
+ * off a `TurnDecision` the caller has already had `getTurn` prove ownership of, so there is no
+ * second tenancy predicate here that could drift from that one.
+ */
+export async function getSiblingDecisionId(
+  db: Executor,
+  decision: Pick<TurnDecision, 'id' | 'playerId' | 'simId' | 'eventId'>,
+): Promise<string | null> {
+  if (decision.eventId === null) return null
+  const rows = (await db.execute(sql`
+    SELECT id::text AS id FROM decision
+    WHERE player_id = ${decision.playerId} AND sim_id = ${decision.simId}
+      AND event_id = ${decision.eventId}::bigint AND id <> ${decision.id}::bigint
+    LIMIT 1`)) as unknown as { id: string }[]
+  return rows[0]?.id ?? null
 }
 
 /* ─── Q6: the memory rail ──────────────────────────────────────────────────── */
@@ -916,7 +786,6 @@ export interface MemoryRow {
   kind: string
   stage: string
   period: number | null
-  absTicks: string
   valid: boolean
   /**
    * `reflection_job.input_end_decision_id` — the exact last turn this memory compressed, and a
@@ -925,9 +794,6 @@ export interface MemoryRow {
    * this down."
    */
   anchorId: string
-  /** memory | soul | stage. */
-  lane: string
-  jobId: string
 }
 
 export interface MemoriesView {
@@ -950,8 +816,8 @@ export async function getMemories(
 ): Promise<MemoriesView> {
   const rows = (await db.execute(sql`
     WITH ${owned(userId, simId)}
-    SELECT m.id::text AS id, m.kind, m.stage, m.period, m.abs_ticks::text AS abs_ticks, m.valid,
-           j.input_end_decision_id::text AS anchor_id, j.lane, j.job_id
+    SELECT m.id::text AS id, m.kind, m.stage, m.period, m.valid,
+           j.input_end_decision_id::text AS anchor_id
     FROM memory m
     JOIN owned USING (player_id, sim_id)
     JOIN reflection_job j ON j.job_id = m.written_by_job_id
@@ -960,11 +826,8 @@ export async function getMemories(
       kind: string
       stage: string
       period: number | null
-      abs_ticks: string
       valid: boolean
       anchor_id: string
-      lane: string
-      job_id: string
     }[]
 
   // Newest valid soul by memory-id order — the rows come back anchor-ordered, so scan, don't slice.
@@ -983,11 +846,8 @@ export async function getMemories(
       kind: r.kind,
       stage: r.stage,
       period: r.period,
-      absTicks: r.abs_ticks,
       valid: r.valid,
       anchorId: r.anchor_id,
-      lane: r.lane,
-      jobId: r.job_id,
     })),
   }
 }

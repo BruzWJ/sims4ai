@@ -60,16 +60,11 @@ def _status_response(status="enabled", chain=None):
             "max_llm_calls_per_hour": 40,
             "scope": {"decisions_this_session": 0, "llm_calls_last_hour": 0},
         },
-        "recording": {
-            "queued": 0,
-            "written": 0,
-            "dropped": 0,
-            "failed": 0,
-            "pending": 0,
-            "running": True,
-            "startError": None,
-        },
     }
+    # Exactly what app/api/v1/status/route.ts returns — no `recording` block, because the queue it
+    # counted is gone. This double once carried one anyway, so it agreed with the mod's stale copy
+    # of the shape instead of the server's real answer, and `ai.status` was broken for a day
+    # against a healthy server while the suite stayed green.
 
 
 def test_cmd_chat_posts_snapshot_and_marshals_reply(fake_game, monkeypatch):
@@ -153,9 +148,13 @@ def test_cmd_chat_posts_snapshot_and_marshals_reply(fake_game, monkeypatch):
         }
 
     response_loops = []
+    held_turns = []
 
     def _run_response_loop(response, request_id, **kwargs):
         response_loops.append((response, request_id, kwargs))
+        # While the whole chat settlement runs — drill-down hops included — this Sim's routine
+        # emissions are held, so background noise cannot revoke the thought's act chain.
+        held_turns.append(m.event_hooks._turns_in_flight.get("1234"))
         return {
             "request_id": request_id,
             "reply": "*greets you*",
@@ -211,6 +210,9 @@ def test_cmd_chat_posts_snapshot_and_marshals_reply(fake_game, monkeypatch):
         response, request_id, kwargs = response_loops[0]
         assert response["request_id"] == request_id == body["request_id"]
         assert response["tool_calls"][0]["id"] == dispatch_id
+        assert held_turns[0] is not None and held_turns[0][0] == body["request_id"]
+        # The hold is released the moment the settlement completes.
+        assert m.event_hooks._turns_in_flight.get("1234") is None
         assert kwargs == {
             "sim_info": sim_info,
             "generation": gt.generation(),

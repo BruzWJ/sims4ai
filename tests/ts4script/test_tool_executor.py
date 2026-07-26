@@ -479,6 +479,23 @@ def _empty_idle_state(info):
     }
 
 
+def _live_capture(monkeypatch, aa, te):
+    """Capture over the LIVE sources, so a batch's idle_state carries the real menu."""
+    monkeypatch.setattr(
+        te.decision_snapshot,
+        "capture",
+        lambda info, fresh=False, continuation_id=None: {
+            "sim_context": {"sim_id": str(info.sim_id)},
+            **aa.snapshot(
+                info,
+                te.sim_context.capture_decision_sources(info),
+                fresh=fresh,
+                continuation_id=continuation_id,
+            ),
+        },
+    )
+
+
 def _submit_deferred_batch(
         monkeypatch, te, response, sim_info, generation, control_epoch, deferred,
         completed=None, capture_identity=None):
@@ -1088,8 +1105,9 @@ def _vec(x):
 
 
 def test_submenu_uses_immediate_dispatch_scoped_idle_continuations(monkeypatch):
-    soup_category = type("PieMenuCategory_Soup", (), {})
-    cake_category = type("PieMenuCategory_Cake", (), {})
+    # Lowercase `pieMenuCategory_`, which is how every one of the game's own categories is named.
+    soup_category = type("pieMenuCategory_Soup", (), {})
+    cake_category = type("pieMenuCategory_Cake", (), {})
 
     class Recipe:
         guid64 = 2101
@@ -1129,19 +1147,7 @@ def test_submenu_uses_immediate_dispatch_scoped_idle_continuations(monkeypatch):
     objects = [station]
     sim = _SimInstance([])
     aa, _te, _gt = _runtime(monkeypatch, objects=objects)
-    monkeypatch.setattr(
-        _te.decision_snapshot,
-        "capture",
-        lambda info, fresh=False, continuation_id=None: {
-            "sim_context": {"sim_id": str(info.sim_id)},
-            **aa.snapshot(
-                info,
-                sim_context.capture_decision_sources(info),
-                fresh=fresh,
-                continuation_id=continuation_id,
-            ),
-        },
-    )
+    _live_capture(monkeypatch, aa, _te)
     snapshot = _snapshot(aa, _sim_info(sim))
     labels = {
         action["label"]: action
@@ -1239,19 +1245,7 @@ def test_a_pick_that_dispatched_nothing_answers_a_busy_body_with_its_choices(mon
     monkeypatch.setattr(
         te.sim_context, "queue_state", lambda _info: {"is_idle": False},
     )
-    monkeypatch.setattr(
-        te.decision_snapshot,
-        "capture",
-        lambda info, fresh=False, continuation_id=None: {
-            "sim_context": {"sim_id": str(info.sim_id)},
-            **aa.snapshot(
-                info,
-                sim_context.capture_decision_sources(info),
-                fresh=fresh,
-                continuation_id=continuation_id,
-            ),
-        },
-    )
+    _live_capture(monkeypatch, aa, te)
     info = _sim_info(sim)
     parent = _entries(_snapshot(aa, info), "dynamic")[0]
     assert parent["label"] == "Socialize"
@@ -1336,19 +1330,7 @@ def test_nested_submenus_reuse_the_ordinary_immediate_result_path(monkeypatch):
 
     sim = _SimInstance([])
     aa, te, _gt = _runtime(monkeypatch, objects=[Target()])
-    monkeypatch.setattr(
-        te.decision_snapshot,
-        "capture",
-        lambda info, fresh=False, continuation_id=None: {
-            "sim_context": {"sim_id": str(info.sim_id)},
-            **aa.snapshot(
-                info,
-                sim_context.capture_decision_sources(info),
-                fresh=fresh,
-                continuation_id=continuation_id,
-            ),
-        },
-    )
+    _live_capture(monkeypatch, aa, te)
     info = _sim_info(sim)
     root = _entries(_snapshot(aa, info), "dynamic")[0]
     first_dispatch = "00000000-0000-4000-8000-000000000221"
@@ -1928,6 +1910,7 @@ def test_navigation_is_tested_in_snapshot_and_executes_the_cached_exact_aop(monk
     )
     action = next(item for item in actions if item["category"] == "navigation")
 
+    assert action["source"] == "go"          # the map is its own reach, not the room
     assert calls["build"] == [(
         sim, ("vector", 1.0, 2.0, 3.0), (101, 4, "world"), "terrain-pick",
         terrain.TerrainPoint,
@@ -2105,19 +2088,7 @@ def test_response_loop_batches_in_order_and_keeps_dispatch_failures_independent(
     )
     monkeypatch.setattr(
         te.decision_snapshot, "capture",
-        lambda _info, fresh=False, continuation_id=None: {
-            "sim_context": {"name": "Bella"},
-            "available_actions": {
-                "dynamic": {
-                    "entries": [],
-                    "health": {"status": "ready", "reasons": []},
-                },
-                "life": {
-                    "entries": [],
-                    "health": {"status": "ready", "reasons": []},
-                },
-            },
-        },
+        lambda info, fresh=False, continuation_id=None: _empty_idle_state(info),
     )
 
     def post_tools_result(frozen):
@@ -2162,6 +2133,50 @@ def test_response_loop_batches_in_order_and_keeps_dispatch_failures_independent(
     assert posted[1]["results"][next_id]["status"] == "acted"
     assert [body["control_epoch"] for body in posted] == [control_epoch, control_epoch]
     assert final["tool_calls"] == []
+
+
+def test_a_settling_chain_proves_it_is_alive_on_every_hop_and_stops_when_it_ends(monkeypatch):
+    aa, te, gt = _runtime(monkeypatch)
+    request_id = "00000000-0000-4000-8000-000000000404"
+    first_id = "00000000-0000-4000-8000-000000000205"
+    next_id = "00000000-0000-4000-8000-000000000206"
+    plans = {_COOK_WIRE_ID: {"kind": "aop"}, _NAP_WIRE_ID: {"kind": "aop"}}
+    proofs = []
+    monkeypatch.setattr(aa, "prepare", lambda _info, args: plans[args["action_id"]])
+    monkeypatch.setattr(
+        aa, "execute",
+        lambda _info, _resolver, _dispatch, _args, _generation, _control_epoch,
+        _execute_current: {"status": "acted"},
+    )
+    monkeypatch.setattr(
+        te.decision_snapshot, "capture",
+        lambda info, fresh=False, continuation_id=None: _empty_idle_state(info),
+    )
+    info = _sim_info(_SimInstance([]))
+    sim_key = te.sim_context.wire_sim_id(info)
+
+    def post_tools_result(_frozen):
+        proofs.append(te.settlement_progress_at(sim_key, request_id))
+        return _wire_response(request_id, [] if len(proofs) == 2 else [{
+            "id": next_id,
+            "name": "act",
+            "args": {"action_id": _NAP_WIRE_ID, "reason": "tired", "preempt": False},
+        }])
+
+    monkeypatch.setattr(te.http_client, "post_tools_result", post_tools_result)
+    control_epoch = _enable_response_loop(te, info)
+    _run_response_loop(te, _wire_response(request_id, [{
+        "id": first_id,
+        "name": "act",
+        "args": {"action_id": _COOK_WIRE_ID, "reason": "plan", "preempt": False},
+    }]), request_id, sim_info=info, generation=gt.generation(),
+        control_epoch=control_epoch)
+
+    # This is what the mod's routine-emission hold reads to tell a chain that is taking its time
+    # from one nothing is driving any more: every hop re-stamps it, and settling clears it.
+    assert len(proofs) == 2
+    assert None not in proofs and proofs[1] >= proofs[0]
+    assert te.settlement_progress_at(sim_key, request_id) is None
 
 
 def test_context_failure_preserves_one_acted_result_through_ambiguous_delivery(
@@ -2744,3 +2759,60 @@ def test_current_epoch_replaces_and_cancels_obsolete_capability(monkeypatch):
     assert abandoned == [dispatch_id]
     assert posted == []
     assert replacement.wait() == replacement_response
+
+
+def test_a_settlement_restamps_its_proof_of_life_on_every_completed_step(monkeypatch):
+    """The routine-emission hold reads this stamp to decide a chain is still going.
+
+    Without a restamp the chain looks frozen at its start time, and a long drill-down gets
+    released and severed by the in-flight cap — the exact failure the hold exists to prevent.
+    """
+    _aa, te, _gt = _runtime(monkeypatch)
+    coordinator = te._SETTLEMENT_COORDINATOR
+
+    state = types.SimpleNamespace(
+        sim_key="7", submitted={"request_id": "req-1"},
+        progress_at=1000.0, done=threading.Event(),
+    )
+    monkeypatch.setattr(coordinator, "_active_by_identity", {"k": state})
+
+    steps = [0.0, None]                     # one more step, then finish
+    monkeypatch.setattr(coordinator, "_advance", lambda _s: steps.pop(0))
+    monkeypatch.setattr(te.time, "time", lambda: 2000.0)
+
+    coordinator._drive(state)
+
+    assert coordinator.progress_at("7", "req-1") == 2000.0, (
+        "a completed step must restamp the proof of life"
+    )
+
+
+def test_a_step_that_raises_leaves_the_proof_of_life_where_it_was(monkeypatch):
+    """Only a COMPLETED step proves anything, so the stamp must follow the advance, not lead it.
+
+    Stamping first would let a step that hangs or throws keep refreshing the proof of life, and
+    the routine-emission hold would then never fire on a chain that has actually stopped moving —
+    the precise failure the hold exists to prevent.
+    """
+    _aa, te, _gt = _runtime(monkeypatch)
+    coordinator = te._SETTLEMENT_COORDINATOR
+
+    state = types.SimpleNamespace(
+        sim_key="7", submitted={"request_id": "req-1"},
+        progress_at=1000.0, done=threading.Event(),
+    )
+    monkeypatch.setattr(coordinator, "_active_by_identity", {"k": state})
+
+    def _explode(_state):
+        raise RuntimeError("the step never landed")
+
+    monkeypatch.setattr(coordinator, "_advance", _explode)
+    monkeypatch.setattr(coordinator, "_cancel_deferred", lambda _s: None)
+    monkeypatch.setattr(coordinator, "_finish", lambda _s, error=None: None)
+    monkeypatch.setattr(te.time, "time", lambda: 2000.0)
+
+    coordinator._drive(state)
+
+    assert state.progress_at == 1000.0, (
+        "a step that raised must not refresh the proof of life"
+    )

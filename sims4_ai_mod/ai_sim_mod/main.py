@@ -123,72 +123,23 @@ def _queue_client_error(err, connection, zone_generation):
     )
 
 
-def _invalid_server_response(message):
-    raise http_client.ControlPlaneError(message, code="INVALID_RESPONSE")
-
-
 def _validate_status_response(response):
-    """Validate the sole registered-Sim status success shape before rendering any member."""
-    if not isinstance(response, dict) or set(response) != {"chain", "live", "recording"}:
-        _invalid_server_response("server returned an invalid status envelope")
-    chain = response["chain"]
-    if not isinstance(chain, list):
-        _invalid_server_response("server returned an invalid provider status chain")
-    for entry in chain:
-        if (not isinstance(entry, dict)
-                or set(entry) != {"name", "healthy", "last_error", "observed_at"}
-                or not isinstance(entry["name"], str)
-                or entry["name"] == ""
-                or entry["name"] != entry["name"].strip()
-                or type(entry["healthy"]) is not bool
-                or not (entry["last_error"] is None
-                        or _is_exact_text(entry["last_error"]))
-                or not (entry["observed_at"] is None
-                        or _is_exact_text(entry["observed_at"]))
-                or (entry["healthy"] and entry["last_error"] is not None)
-                or (not entry["healthy"] and not entry["last_error"])):
-            _invalid_server_response("server returned an invalid provider status observation")
+    """Read the fields `ai.status` renders, and let a missing one say so.
 
-    live = response["live"]
-    if (not isinstance(live, dict)
-            or set(live) != {
-                "status", "control_epoch", "model", "max_llm_calls_per_hour", "scope",
-            }
-            or live["status"] not in ("unconfigured", "paused", "enabled")
-            or type(live["control_epoch"]) is not int
-            or live["control_epoch"] < 0
-            or not (live["model"] is None or _is_exact_text(live["model"]))
-            or not (live["max_llm_calls_per_hour"] is None
-                    or _is_nonnegative_int(live["max_llm_calls_per_hour"]))):
-        _invalid_server_response("server returned invalid live Sim status")
-    counters = live["scope"]
-    if (not isinstance(counters, dict)
-            or set(counters) != {"decisions_this_session", "llm_calls_last_hour"}
-            or not _is_nonnegative_int(counters["decisions_this_session"])
-            or not _is_nonnegative_int(counters["llm_calls_last_hour"])):
-        _invalid_server_response("server returned invalid scoped status counters")
-
-    recording = response["recording"]
-    if (not isinstance(recording, dict)
-            or set(recording) != {
-                "queued", "written", "dropped", "failed", "pending", "running", "startError",
-            }
-            or any(not _is_nonnegative_int(recording[key]) for key in (
-                "queued", "written", "dropped", "failed", "pending",
-            ))
-            or type(recording["running"]) is not bool
-            or not (recording["startError"] is None
-                    or _is_exact_text(recording["startError"]))):
-        _invalid_server_response("server returned invalid recording status")
+    This used to mirror the whole envelope the server authors — a second owner of a shape whose
+    only real owner is the route that builds it. The two drifted: the mirror still demanded a
+    `recording` block months after the queue it counted was deleted, so this command failed
+    against a healthy server, and nothing noticed because the mirror was the only reader.
+    A KeyError from the render below is a louder and truer signal than a hand-copied schema.
+    """
+    if not isinstance(response, dict):
+        http_client.invalid_response("server returned an invalid status envelope")
+    if not isinstance(response.get("chain"), list):
+        http_client.invalid_response("server returned an invalid provider status chain")
+    live = response.get("live")
+    if not isinstance(live, dict) or not isinstance(live.get("scope"), dict):
+        http_client.invalid_response("server returned invalid live Sim status")
     return response
-
-
-def _is_nonnegative_int(value):
-    return type(value) is int and value >= 0
-
-
-def _is_exact_text(value):
-    return isinstance(value, str) and value != "" and value == value.strip()
 
 
 @sims4.commands.Command("ai.chat", command_type=sims4.commands.CommandType.Live)
@@ -244,6 +195,9 @@ def cmd_chat(*args, _connection=None):
                     body["capture_sequence"],
                     body["request_id"]):
                 return
+            # The thought's response may carry an act chain; hold this Sim's routine noise until
+            # the whole settlement completes, exactly like an event-driven turn.
+            event_hooks.begin_turn_in_flight(sim_id, body["request_id"])
             try:
                 resp = http_client.post_chat(body)
                 resp = tool_executor.run_response_loop(
@@ -265,6 +219,8 @@ def cmd_chat(*args, _connection=None):
                     zone_generation,
                 )
                 return
+            finally:
+                event_hooks.end_turn_in_flight(sim_id, body["request_id"])
             reply = resp["reply"]
 
             def _show():
@@ -398,7 +354,8 @@ def cmd_help(_connection=None):
     lines = [
         "=" * 40,
         "  Sims4AI - autonomous-life research mod",
-        "=" * 40,        "  ai.chat <msg>          - Plant an intrusive thought (the AI may act or ignore)",
+        "=" * 40,
+        "  ai.chat <msg>          - Plant an intrusive thought (the AI may act or ignore)",
         "  ai.status              - Control-plane/provider health + Sim state (read-only)",
         "  ai.help                - Show this help",
         "=" * 40,

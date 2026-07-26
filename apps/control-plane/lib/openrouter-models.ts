@@ -1,3 +1,5 @@
+import { asRecord } from './json'
+
 /** The small, browser-safe slice of OpenRouter's model catalog used by the picker. */
 export interface OpenRouterModelOption {
   id: string
@@ -109,12 +111,6 @@ export function parseOpenRouterModels(body: unknown): OpenRouterModelOption[] {
   return [...models.values()].sort(
     (left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id),
   )
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
 }
 
 function text(value: unknown): string | null {

@@ -1,6 +1,7 @@
 """Validate and settle control-plane tool calls against the live game."""
 
 import threading
+import time
 import uuid
 
 from . import (
@@ -24,10 +25,6 @@ _TOOL_OWNERS = {
     for owner in (available_actions, aspiration_tool)
 }
 _SETTLEMENT_POLL_S = 0.1
-
-
-def _invalid_response(message):
-    raise http_client.ControlPlaneError(message, code="INVALID_RESPONSE")
 
 
 def _is_exact_text(value):
@@ -76,61 +73,61 @@ def _require_current(
 def _validate_tool_args(name, args):
     owner = _TOOL_OWNERS.get(name)
     if owner is None:
-        _invalid_response("server returned an unknown tool name")
+        http_client.invalid_response("server returned an unknown tool name")
     if not owner.valid_args(args):
-        _invalid_response("server returned invalid %s arguments" % name)
+        http_client.invalid_response("server returned invalid %s arguments" % name)
 
 
 def _validate_tool_call(call):
     if not isinstance(call, dict) or set(call) != {"id", "name", "args"}:
-        _invalid_response("server returned an invalid tool dispatch")
+        http_client.invalid_response("server returned an invalid tool dispatch")
     if not _is_canonical_uuid(call["id"]):
-        _invalid_response("server returned a non-UUID dispatch id")
+        http_client.invalid_response("server returned a non-UUID dispatch id")
     if not isinstance(call["name"], str):
-        _invalid_response("server returned an invalid tool name")
+        http_client.invalid_response("server returned an invalid tool name")
     _validate_tool_args(call["name"], call["args"])
     return call
 
 
 def _validate_tool_calls(calls):
     if not isinstance(calls, list):
-        _invalid_response("server returned invalid tool calls")
+        http_client.invalid_response("server returned invalid tool calls")
     dispatch_ids = set()
     owner_counts = {}
     body_calls = 0
     for raw_call in calls:
         call = _validate_tool_call(raw_call)
         if call["id"] in dispatch_ids:
-            _invalid_response("server returned a duplicate dispatch id")
+            http_client.invalid_response("server returned a duplicate dispatch id")
         dispatch_ids.add(call["id"])
         owner = _TOOL_OWNERS[call["name"]]
         owner_counts[owner] = owner_counts.get(owner, 0) + 1
         if owner.IS_BODY:
             body_calls += 1
         elif body_calls:
-            _invalid_response("server returned a non-body tool after the body tool")
+            http_client.invalid_response("server returned a non-body tool after the body tool")
     if body_calls > 1:
-        _invalid_response("server returned more than one body tool call")
+        http_client.invalid_response("server returned more than one body tool call")
     for owner, count in owner_counts.items():
         if count > owner.MAX_CALLS:
-            _invalid_response("server returned more than one %s tool call" % owner.TOOL_NAME)
+            http_client.invalid_response("server returned more than one %s tool call" % owner.TOOL_NAME)
     return calls
 
 
 def _validate_response(response, request_id):
     if not isinstance(response, dict) or set(response) != _RESPONSE_KEYS:
-        _invalid_response("server returned an invalid response envelope")
+        http_client.invalid_response("server returned an invalid response envelope")
     if (response["request_id"] != request_id
             or not isinstance(response["reply"], str)
             or not _is_exact_text(response["provider"])
             or response["decision"] not in _DECISIONS):
-        _invalid_response("server returned invalid response fields or request identity")
+        http_client.invalid_response("server returned invalid response fields or request identity")
     calls = _validate_tool_calls(response["tool_calls"])
     body = next((call for call in calls if _TOOL_OWNERS[call["name"]].IS_BODY), None)
     expected = None if body is None else "act"
     if ((expected is not None and response["decision"] != expected)
             or (expected is None and response["decision"] == "act")):
-        _invalid_response("server decision does not match its body tool call")
+        http_client.invalid_response("server decision does not match its body tool call")
     return response
 
 
@@ -193,7 +190,6 @@ def _start_validated_batch(
 
     ok, outcome = game_thread.run_on_sim_thread_sync(
         lambda: execute_current(_start_batch),
-        timeout=8.0,
         generation=generation,
     )
     if ok:
@@ -300,7 +296,6 @@ def _poll_validated_batch(
         if active is not None:
             game_thread.run_on_sim_thread_sync(
                 lambda: active[1].cancel("control execution revoked"),
-                timeout=8.0,
                 generation=generation,
             )
         _mark_unstarted_unavailable(
@@ -349,7 +344,6 @@ def _poll_validated_batch(
 
         ok, outcome = game_thread.run_on_sim_thread_sync(
             _settle_and_advance,
-            timeout=8.0,
             generation=generation,
         )
         if not ok:
@@ -388,6 +382,9 @@ class _Settlement:
         self.batch = None
         self.frozen_result = None
         self.retry_attempt = 0
+        # Last wall-clock instant this settlement proved it was still running; read by the routine
+        # emission hold, which must never release a chain that is still going.
+        self.progress_at = time.time()
         self.done = threading.Event()
         self._lock = threading.Lock()
         self._outcome = None
@@ -518,7 +515,7 @@ class _SettlementCoordinator:
 
         if existing is not None:
             if existing.submitted != current:
-                _invalid_response(
+                http_client.invalid_response(
                     "one published request identity returned different responses"
                 )
             self._require_exact(state)
@@ -531,7 +528,7 @@ class _SettlementCoordinator:
         except Exception as error:
             self._finish(state, error=error)
             raise
-        self._retire_completed(state.sim_key, except_identity=state.identity)
+        self.retire_completed(state.sim_key, except_identity=state.identity)
         thread = threading.Thread(
             target=self._drive,
             args=(state,),
@@ -552,6 +549,10 @@ class _SettlementCoordinator:
                 self._cancel_deferred(state)
                 self._finish(state, error=error)
                 return
+            # Stamped after the advance, not before it: this is the turn's proof of life, and only
+            # a completed step proves anything. A hop, a retry and a poll of the act already
+            # dispatched all count — the chain is going somewhere in every one of them.
+            state.progress_at = time.time()
             if delay is None:
                 return
             if delay > 0:
@@ -596,7 +597,7 @@ class _SettlementCoordinator:
             calls = state.current["tool_calls"]
             if (not state.body_allowed and any(
                     _TOOL_OWNERS[call["name"]].IS_BODY for call in calls)):
-                _invalid_response(
+                http_client.invalid_response(
                     "server returned a body tool without a fresh idle snapshot"
                 )
             state.batch = _start_validated_batch(
@@ -692,7 +693,7 @@ class _SettlementCoordinator:
             self._abandon_receipts(state)
         state.complete(value, error)
 
-    def _retire_completed(self, sim_key, except_identity=None):
+    def retire_completed(self, sim_key, except_identity=None):
         with self._lock:
             completed = self._completed_by_sim.get(sim_key)
             if (
@@ -700,8 +701,13 @@ class _SettlementCoordinator:
                     and completed.identity != except_identity):
                 del self._completed_by_sim[sim_key]
 
-    def retire_completed(self, sim_key):
-        self._retire_completed(sim_key)
+    def progress_at(self, sim_key, request_id):
+        with self._lock:
+            for state in self._active_by_identity.values():
+                if (state.sim_key == sim_key
+                        and state.submitted["request_id"] == request_id):
+                    return state.progress_at
+        return None
 
     @staticmethod
     def _acknowledge_receipts(state, has_idle_state):
@@ -723,7 +729,7 @@ class _SettlementCoordinator:
             active[1].cancel("control execution revoked")
 
         game_thread.run_on_sim_thread_sync(
-            _cancel, timeout=8.0, generation=state.generation,
+            _cancel, generation=state.generation,
         )
 
     def _revoke(self, state, error):
@@ -761,7 +767,7 @@ def submit_response(
         completed=None):
     """Validate and hand one current response to its exact settlement owner."""
     if not _is_canonical_uuid(request_id):
-        _invalid_response("active request id is invalid")
+        http_client.invalid_response("active request id is invalid")
     if (sim_info is None
             or type(generation) is not int or generation < 0
             or type(control_epoch) is not int or control_epoch < 0
@@ -769,7 +775,7 @@ def submit_response(
             or not isinstance(capture_sequence, str)
             or not capture_sequence.isdigit()
             or capture_sequence[0] == "0"):
-        _invalid_response(
+        http_client.invalid_response(
             "active response has no current capture and control execution"
         )
     current = _validate_response(response, request_id)
@@ -805,6 +811,11 @@ def submit_response(
         capture_sequence,
         callback=completed,
     )
+
+
+def settlement_progress_at(sim_key, request_id):
+    """When this request last proved its settlement is still running; None if none is."""
+    return _SETTLEMENT_COORDINATOR.progress_at(sim_key, request_id)
 
 
 def run_response_loop(

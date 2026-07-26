@@ -81,7 +81,7 @@ export const auth = betterAuth({
       // reads the one header the mod sends (`X-API-Key`) and calls `verifyApiKey` with the
       // value. Configuring header names here as well listed two MORE names, neither of which the
       // mod sends, so it looked like the source of truth while being dead configuration.
-      // Rate limiting is the SERVER's job here, per Sim, in `sim.min_response_interval_s`
+      // Rate limiting is the SERVER's job here, per Sim, in `sim.min_response_interval_sim_min`
       // and `max_llm_calls_per_hour` — both of which are experimental variables recorded in the
       // run identity. A second, invisible limiter at the key layer would silently shape results.
       rateLimit: { enabled: false },

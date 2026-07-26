@@ -10,37 +10,31 @@
 import { headers } from 'next/headers'
 
 import { auth, getSessionUser } from '../../../../lib/better-auth'
+import { fail, notSignedIn } from '../../../../lib/control-api'
 import { InstallFailed, installKey } from '../../../../lib/install-key'
 
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
 
-const json = (body: unknown, status: number): Response =>
-  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 export async function GET(req: Request): Promise<Response> {
   const userId = await getSessionUser(req)
-  if (userId === null) {
-    return json({ error: { code: 'UNAUTHENTICATED', message: 'sign in first' } }, 401)
-  }
+  if (userId === null) return notSignedIn()
   try {
     const { apiKeys } = await auth.api.listApiKeys({ headers: await headers() })
     // `start` is the leading characters, which is all a human needs to tell two keys apart. The
     // plaintext is not here to leak: only a hash was ever stored.
-    return json(
-      {
-        keys: apiKeys.map((k) => ({
-          id: k.id,
-          name: k.name,
-          start: k.start,
-          createdAt: k.createdAt,
-          enabled: k.enabled,
-        })),
-      },
-      200,
-    )
+    return Response.json({
+      keys: apiKeys.map((k) => ({
+        id: k.id,
+        name: k.name,
+        start: k.start,
+        createdAt: k.createdAt,
+        enabled: k.enabled,
+      })),
+    })
   } catch (e) {
     console.error('[keys] list failed', e)
-    return json({ error: { code: 'LIST_FAILED', message: 'could not list keys' } }, 500)
+    return fail(500, 'LIST_FAILED', 'Could not list keys.')
   }
 }
 
@@ -50,13 +44,11 @@ export async function GET(req: Request): Promise<Response> {
  */
 export async function DELETE(req: Request): Promise<Response> {
   const userId = await getSessionUser(req)
-  if (userId === null) {
-    return json({ error: { code: 'UNAUTHENTICATED', message: 'sign in first' } }, 401)
-  }
+  if (userId === null) return notSignedIn()
 
   const keyId = new URL(req.url).searchParams.get('id') ?? ''
   if (keyId === '') {
-    return json({ error: { code: 'INVALID_REQUEST', message: 'id is required' } }, 400)
+    return fail(400, 'INVALID_REQUEST', 'An id is required.')
   }
 
   try {
@@ -64,18 +56,16 @@ export async function DELETE(req: Request): Promise<Response> {
     // signed-in user revoke any other tenant's key by guessing one — the plugin resolves the
     // owner from the session and refuses a key that is not theirs.
     await auth.api.deleteApiKey({ body: { keyId }, headers: await headers() })
-    return json({ ok: true, id: keyId }, 200)
+    return Response.json({ ok: true, id: keyId })
   } catch (e) {
     console.error('[keys] delete failed', e)
-    return json({ error: { code: 'DELETE_FAILED', message: 'could not delete that key' } }, 500)
+    return fail(500, 'DELETE_FAILED', 'Could not delete that key.')
   }
 }
 
 export async function POST(req: Request): Promise<Response> {
   const userId = await getSessionUser(req)
-  if (userId === null) {
-    return json({ error: { code: 'UNAUTHENTICATED', message: 'sign in first' } }, 401)
-  }
+  if (userId === null) return notSignedIn()
 
   // Everything below the auth check lives in lib/install-key.ts: minting is trivial, but
   // delivering the key touches the filesystem, and that is where the failures are. Keeping it out
@@ -106,22 +96,16 @@ export async function POST(req: Request): Promise<Response> {
     // The path, not the key. A human needs to check it against the path the mod logs at startup —
     // that comparison is the only defence against writing into the wrong OS account, which fails
     // silently.
-    return json(result, 201)
+    return Response.json(result, { status: 201 })
   } catch (e) {
     if (e instanceof InstallFailed) {
       console.error('[keys] install failed', e.cause)
-      return json(
-        {
-          error: {
-            code: 'INSTALL_FAILED',
-            message: e.message,
-            hint: 'is the game on this machine? if it runs elsewhere, the server cannot reach its home directory',
-          },
-        },
-        500,
-      )
+      return fail(500, 'INSTALL_FAILED', e.message, {
+        hint: 'Is the game on this machine? If it runs elsewhere, the server cannot reach its'
+          + ' home directory.',
+      })
     }
     console.error('[keys] mint failed', e)
-    return json({ error: { code: 'MINT_FAILED', message: 'could not mint a key' } }, 500)
+    return fail(500, 'MINT_FAILED', 'Could not mint a key.')
   }
 }

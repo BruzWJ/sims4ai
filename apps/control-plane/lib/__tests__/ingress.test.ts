@@ -107,6 +107,49 @@ describe('handleIngressRequest', () => {
     expect(mocks.claimIngress).not.toHaveBeenCalled()
   })
 
+  it('refuses without claiming when the pre-claim gate fires', async () => {
+    // §6 gate 4: the admitted request is what a parked act chain resumes on, so a tempo-refused
+    // world event must not supersede it — no claim, no receipt, no admission move at all.
+    const handle = vi.fn()
+    const response = await handleIngressRequest(db, request, handle, async () => success)
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual(success.body)
+    expect(response.headers.get('X-Sims4AI-Provider')).toBe('drive')
+    expect(mocks.claimIngress).not.toHaveBeenCalled()
+    expect(handle).not.toHaveBeenCalled()
+    expect(mocks.completeIngress).not.toHaveBeenCalled()
+    expect(mocks.releaseIngressClaim).not.toHaveBeenCalled()
+  })
+
+  it('claims and decides normally when the pre-claim gate passes', async () => {
+    const handle = vi.fn(async () => success)
+    const refuse = vi.fn(async () => null)
+
+    const response = await handleIngressRequest(db, request, handle, refuse)
+
+    expect(refuse).toHaveBeenCalledOnce()
+    expect(mocks.claimIngress).toHaveBeenCalledOnce()
+    expect(handle).toHaveBeenCalledWith(claim)
+    expect(await response.json()).toEqual(success.body)
+  })
+
+  it('runs the pre-claim gate only for an owner, and keeps its crash outside ingress', async () => {
+    mocks.verifyOwnership.mockResolvedValue({ ok: false, reason: 'owned_by_another_tenant' })
+    const refuse = vi.fn(async () => null)
+    expect((await handleIngressRequest(db, request, vi.fn(), refuse)).status).toBe(403)
+    expect(refuse).not.toHaveBeenCalled()
+
+    mocks.verifyOwnership.mockResolvedValue({ ok: true })
+    const response = await handleIngressRequest(db, request, vi.fn(), async () => {
+      throw new Error('tempo clock unavailable')
+    })
+    expect(await response.json()).toMatchObject({
+      error: { code: 'INGRESS_UNAVAILABLE', retryable: true },
+    })
+    expect(mocks.claimIngress).not.toHaveBeenCalled()
+  })
+
   it('claims the exact bytes, runs one decision, and settles it', async () => {
     const handle = vi.fn(async () => success)
 

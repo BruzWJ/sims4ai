@@ -259,7 +259,7 @@ CREATE TABLE "sim" (
 	"provider" text,
 	"model" text,
 	"max_llm_calls_per_hour" integer,
-	"min_response_interval_s" integer,
+	"min_response_interval_sim_min" integer,
 	"budget_usd" numeric(12, 4),
 	"params" jsonb DEFAULT '{}'::jsonb NOT NULL,
 	"memory_flush_interval_days" integer DEFAULT 7 NOT NULL,

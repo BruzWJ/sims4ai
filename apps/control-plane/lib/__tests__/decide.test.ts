@@ -19,6 +19,7 @@ import {
   gameEventSchema,
   projectStateChange,
   resolveConfig,
+  tempoRefusal,
   type DecideDeps,
   type DecidePorts,
   type EventResponseBody,
@@ -33,6 +34,7 @@ import {
   GAME_EVENT,
   NAP,
   SELL_APPLE,
+  actCall,
   availableActions,
   gameEvent,
 } from './game-event.fixture'
@@ -59,7 +61,7 @@ const simConfig = (over: Partial<SimConfig> = {}): SimConfig => ({
   provider: 'openrouter',
   model: 'requested/model',
   maxLlmCallsPerHour: null,
-  minResponseIntervalS: null,
+  minResponseIntervalSimMin: null,
   memoryFlushIntervalDays: 7,
   soulReflectionIntervalDays: 7,
   budgetUsd: null,
@@ -275,7 +277,7 @@ function harness(
     recordTurn: async (_fence, turn, ingress) => { record('recordTurn', turn, ingress) },
     recentActionIds: async () => [],
     consecutiveSameAction: async () => 0,
-    secondsSinceLastDecision: async () => null,
+    ticksSinceLastDecision: async () => null,
     recentLife: async () => [],
     lifetimeSpend: async () => '0',
     generate: async () => reply(),
@@ -551,18 +553,6 @@ describe('pre-record gates', () => {
     expect(h.log).not.toContain('resolveRun')
   })
 
-  it('records the error against the resolved run when pacing lookup crashes', async () => {
-    const h = harness({
-      secondsSinceLastDecision: async () => { throw new Error('tempo lookup failed') },
-    }, simConfig({ minResponseIntervalS: 30 }))
-    const result = await decideEvent(event({ type: 'mood_changed' }), h.deps)
-    expect(result.status).toBe(200)
-    expect(result.body).toMatchObject({ error: { code: 'DECISION_ERROR' } })
-    // The tempo clock is read BEFORE the recording boundary, so this too is unrecorded.
-    expect(h.committed()).toEqual([])
-    expect(h.log).not.toContain('resolveRun')
-  })
-
   it('leaves unknown and non-enabled roster Sims completely inert', async () => {
     for (const config of [null, simConfig({ status: 'paused' }), simConfig({ status: 'unconfigured' })]) {
       const h = harness({ getSim: async () => config })
@@ -575,33 +565,128 @@ describe('pre-record gates', () => {
       expect(h.log).not.toContain('recordModHealth')
     }
   })
+})
 
-  it('drops a mid-action heartbeat without recording it', async () => {
-    const h = harness()
-    const result = await decideEvent(event({
-      type: 'heartbeat',
-      sim_context: { age: 'Age.TEEN', is_idle: false, needs: { hunger: 50 } },
-    }), h.deps)
-    expect(wire(result).decision).toBe('noop')
+describe('the pre-claim tempo gate (§6 gate 4)', () => {
+  const tenant = { userId: 'user-1' }
+
+  it('refuses a routine event inside the interval without consuming anything', async () => {
+    const h = harness(
+      { ticksSinceLastDecision: async () => 29 * 1500 },
+      simConfig({ minResponseIntervalSimMin: 30 }),
+    )
+    const refusal = await tempoRefusal(event({ type: 'mood_changed' }), tenant, h.ports)
+
+    expect(refusal).not.toBeNull()
+    expect(refusal?.status).toBe(200)
+    expect(refusal?.provider).toBe('drive')
+    expect(wire(refusal!)).toMatchObject({ decision: 'noop', tool_calls: [] })
+    // The gate read the Sim and the clock and touched NOTHING else: no claim, no record, no run —
+    // so the admitted request a parked act chain resumes on stays current.
+    expect(h.log).toEqual(['getSim', 'ticksSinceLastDecision'])
     expect(h.committed()).toEqual([])
-    expect(h.log).not.toContain('generate')
-    expect(h.log).not.toContain('recordModHealth')
-    expect(h.log).not.toContain('claim')
   })
 
-  it('paces routine events but lets explicit urgency and queue-idle bypass tempo', async () => {
-    const config = simConfig({ minResponseIntervalS: 30 })
+  it('passes an elapsed interval, a never-lived Sim, and an unpaced Sim', async () => {
+    for (const [config, since] of [
+      [simConfig({ minResponseIntervalSimMin: 30 }), 31 * 1500],
+      [simConfig({ minResponseIntervalSimMin: 30 }), null],
+      [simConfig(), 1],
+    ] as const) {
+      const h = harness({ ticksSinceLastDecision: async () => since }, config)
+      await expect(
+        tempoRefusal(event({ type: 'mood_changed' }), tenant, h.ports),
+      ).resolves.toBeNull()
+      // An unpaced Sim never even reads the clock.
+      if (config.minResponseIntervalSimMin === null) {
+        expect(h.log).toEqual(['getSim'])
+      }
+    }
+  })
+
+  it('treats a backward clock as elapsed — a save reload must never freeze the Sim', async () => {
+    // abs_ticks went backwards: the Sim is living a restored timeline that has genuinely
+    // waited. Pacing it from a future the reload undid would refuse every event until the
+    // clock re-passed the old point.
+    const h = harness(
+      { ticksSinceLastDecision: async () => -90_000 },
+      simConfig({ minResponseIntervalSimMin: 30 }),
+    )
+    await expect(
+      tempoRefusal(event({ type: 'mood_changed' }), tenant, h.ports),
+    ).resolves.toBeNull()
+  })
+
+  it('passes an event that carries no clock instead of guessing with ours', async () => {
+    // Tempo runs on the SIM'S clock; without one there is nothing to pace with. The per-hour
+    // call cap still binds spend — that is the wall clock's only job.
+    const h = harness(
+      { ticksSinceLastDecision: async () => { throw new Error('must not be read') } },
+      simConfig({ minResponseIntervalSimMin: 30 }),
+    )
+    const clockless = event({ type: 'mood_changed' })
+    clockless.sim_context.world.abs_ticks = null
+    await expect(tempoRefusal(clockless, tenant, h.ports)).resolves.toBeNull()
+    expect(h.log).toEqual(['getSim'])
+  })
+
+  it('drops a mid-action heartbeat before the claim, without reading the clock', async () => {
+    const h = harness()
+    const refusal = await tempoRefusal(event({
+      type: 'heartbeat',
+      sim_context: { age: 'Age.TEEN', is_idle: false, needs: { hunger: 50 } },
+    }), tenant, h.ports)
+
+    expect(wire(refusal!).decision).toBe('noop')
+    expect(h.log).toEqual(['getSim'])
+    expect(h.committed()).toEqual([])
+  })
+
+  it('paces routine events but lets explicit urgency and queue-idle through to decide', async () => {
+    const config = simConfig({ minResponseIntervalSimMin: 30 })
     for (const [raw, admitted] of [
       [event({ type: 'mood_changed' }), false],
       [event({ type: 'mood_changed', payload: { urgent: true } }), false],
       [event({ type: 'mood_changed', urgent: true }), true],
       [event(), true],
     ] as const) {
-      const h = harness({ secondsSinceLastDecision: async () => 1 }, config)
-      await decideEvent(raw, h.deps)
+      const h = harness({ ticksSinceLastDecision: async () => 1 }, config)
+      const refusal = await tempoRefusal(raw, tenant, h.ports)
+      // The route claims ingress and decides only when the gate returned null.
+      if (refusal === null) await decideEvent(raw, h.deps)
+      expect(refusal === null).toBe(admitted)
       expect(h.log.includes('generate')).toBe(admitted)
       if (!admitted) expect(h.committed()).toEqual([])
     }
+  })
+
+  it('leaves unknown, disabled and re-epoched Sims to the claim path', async () => {
+    for (const config of [
+      null,
+      simConfig({ status: 'paused', minResponseIntervalSimMin: 30 }),
+      simConfig({ minResponseIntervalSimMin: 30, controlEpoch: 9 }),
+    ]) {
+      const h = harness({
+        getSim: async () => config,
+        ticksSinceLastDecision: async () => 1,
+      })
+      await expect(
+        tempoRefusal(event({ type: 'mood_changed' }), tenant, h.ports),
+      ).resolves.toBeNull()
+      expect(h.log).toEqual(['getSim'])
+    }
+  })
+
+  it('propagates a crashed clock read so ingress can refuse it without claiming', async () => {
+    const h = harness({
+      ticksSinceLastDecision: async () => { throw new Error('tempo lookup failed') },
+    }, simConfig({ minResponseIntervalSimMin: 30 }))
+    await expect(
+      tempoRefusal(event({ type: 'mood_changed' }), tenant, h.ports),
+    ).rejects.toThrow('tempo lookup failed')
+    // The clock is read before any claim or recording boundary, so nothing was consumed.
+    expect(h.committed()).toEqual([])
+    expect(h.log).not.toContain('resolveRun')
   })
 })
 
@@ -752,9 +837,11 @@ describe('recorded gates', () => {
     ]
     for (const testCase of cases) {
       const h = harness({
-        secondsSinceLastDecision: async () => 1,
-      }, simConfig({ minResponseIntervalS: testCase.paced ? 30 : null }))
-      await decideEvent(testCase.raw, h.deps)
+        ticksSinceLastDecision: async () => 1,
+      }, simConfig({ minResponseIntervalSimMin: testCase.paced ? 30 : null }))
+      // The route runs §6 gate 4 above the ingress claim; only a passed event reaches decide.
+      const refusal = await tempoRefusal(testCase.raw, h.deps.tenant, h.ports)
+      if (refusal === null) await decideEvent(testCase.raw, h.deps)
       expect(decisions(h).filter(
         (entry) => entry.idempotencyKey?.startsWith('witnessed_autonomy:'),
       )).toHaveLength(testCase.expected)
@@ -821,11 +908,11 @@ describe('lease-loss settlement', () => {
     let renewals = 0
     const lost = harness({
       renewLease: async () => { renewals += 1; return renewals === 1 },
-      generate: async () => reply({
+      generate: async (options) => reply({
         text: 'I eat because I am hungry.',
         toolCalls: [{
-          id: 'eat-now', name: 'act',
-          args: { action_id: EAT.id, reason: 'I eat because I am hungry.' },
+          id: 'eat-now',
+          ...actCall(options.system, EAT.label, 'I eat because I am hungry.'),
         }],
       }),
     })
@@ -835,11 +922,11 @@ describe('lease-loss settlement', () => {
 
     const failed = harness({
       parkTurn: async () => false,
-      generate: async () => reply({
+      generate: async (options) => reply({
         text: 'I eat because I am hungry.',
         toolCalls: [{
-          id: 'eat-now', name: 'act',
-          args: { action_id: EAT.id, reason: 'I eat because I am hungry.' },
+          id: 'eat-now',
+          ...actCall(options.system, EAT.label, 'I eat because I am hungry.'),
         }],
       }),
     })
@@ -878,15 +965,15 @@ describe('one model-first loop', () => {
 
   it('persists and dispatches a life-management action through act', async () => {
     let tools: string[] = []
+    let answered = ''
     const h = harness({
       generate: async (options) => {
         tools = ((options.tools ?? []) as { name: string }[]).map((tool) => tool.name)
+        const call = actCall(options.system, SELL_APPLE.label, 'I sell the apple.')
+        answered = call.args.action_id
         return reply({
           text: 'I sell the apple because I no longer need it.',
-          toolCalls: [{
-            name: 'act',
-            args: { action_id: SELL_APPLE.id, reason: 'I sell the apple.' },
-          }],
+          toolCalls: [call],
         })
       },
     })
@@ -896,6 +983,9 @@ describe('one model-first loop', () => {
     }), h.deps)
 
     expect(tools).toEqual(['act'])
+    // The model answered with the short reference its menu printed; everything the Sim's record,
+    // its recency and its loop guard key on is the durable id that reference resolved back to.
+    expect(answered).toMatch(/^[a-z]+[0-9]$/)
     expect(wire(result)).toMatchObject({
       decision: 'act',
       tool_calls: [{
@@ -1009,12 +1099,13 @@ describe('one model-first loop', () => {
 })
 
 describe('safe dispatch and durable continuation', () => {
-  it('records rejection for an unoffered action id', async () => {
+  it('records rejection for an action that was never on the menu', async () => {
       const reason = 'I go.'
       const h = harness({
+        // A complete, well-formed call for something the menu never printed: refused, not run.
         generate: async () => reply({
           text: 'I try.',
-          toolCalls: [{ name: 'act', args: { action_id: 'teleport', reason } }],
+          toolCalls: [{ name: 'act', args: { action_id: 'z9', label: 'Teleport', reason } }],
         }),
         releaseLease: async () => { throw new Error('lease cleanup failed') },
       })
@@ -1033,11 +1124,11 @@ describe('safe dispatch and durable continuation', () => {
   it('does not return an action when its durable continuation cannot be parked', async () => {
     const h = harness({
       parkTurn: async () => false,
-      generate: async () => reply({
+      generate: async (options) => reply({
         text: 'I am going to eat.',
         toolCalls: [{
-          id: 'tool-1', name: 'act',
-          args: { action_id: EAT.id, reason: 'I eat because I am hungry.' },
+          id: 'tool-1',
+          ...actCall(options.system, EAT.label, 'I eat because I am hungry.'),
         }],
       }),
     })
@@ -1063,8 +1154,8 @@ describe('request-wide generation deadline', () => {
         return reply({
           text: 'I eat because I am hungry.',
           toolCalls: [{
-            id: 'before-cutoff', name: 'act',
-            args: { action_id: EAT.id, reason: 'I eat because I am hungry.' },
+            id: 'before-cutoff',
+            ...actCall(options.system, EAT.label, 'I eat because I am hungry.'),
           }],
         })
       },
@@ -1590,8 +1681,8 @@ describe('independent scheduled memory', () => {
         : reply({
           text: 'I eat because I am hungry.',
           toolCalls: [{
-            id: 'call_0', name: 'act',
-            args: { action_id: EAT.id, reason: 'I eat because I am hungry.' },
+            id: 'call_0',
+            ...actCall(options.system, EAT.label, 'I eat because I am hungry.'),
           }],
         }),
     }, teenConfig(now))

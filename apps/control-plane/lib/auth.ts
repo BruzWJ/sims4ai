@@ -24,7 +24,6 @@ import type { Db } from '../../../packages/db/index'
 export interface Tenant {
   /** NEVER null. Every Sim, key and credential belongs to an account. */
   userId: string
-  keyId?: string
 }
 
 /**
@@ -55,7 +54,7 @@ export async function resolveTenant(req: Request): Promise<Tenant | null> {
     // `referenceId` is `auth_user.id`; the plugin stores the owner on the key row in this database.
     const userId = res.key.referenceId
     if (!userId) return null
-    return { userId, keyId: res.key.id }
+    return { userId }
   } catch (e) {
     // A verification failure must fail CLOSED. Failing open would turn a transient database error
     // into open access to every tenant's Sims.

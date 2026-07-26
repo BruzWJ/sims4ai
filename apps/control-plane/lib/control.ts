@@ -30,7 +30,7 @@ export interface SimConfig {
   provider: string | null
   model: string | null
   maxLlmCallsPerHour: number | null
-  minResponseIntervalS: number | null
+  minResponseIntervalSimMin: number | null
   memoryFlushIntervalDays: number
   soulReflectionIntervalDays: number
   /** Decimal STRING, never a float — ARCHITECTURE.md §7. Money does not survive binary rounding. */
@@ -51,7 +51,7 @@ export interface SimConfig {
 const COLUMNS = sql`user_id, player_id, sim_id, sim_name, household_id, household_name, status, control_epoch,
                     admitted_capture_session_id, admitted_capture_sequence, admitted_request_id,
                     provider, model,
-                    max_llm_calls_per_hour, min_response_interval_s, budget_usd, params,
+                    max_llm_calls_per_hour, min_response_interval_sim_min, budget_usd, params,
                     memory_flush_interval_days, soul_reflection_interval_days,
                     memory_flush_period, soul_reflection_period,
                     memory_window_start_ticks,
@@ -82,8 +82,8 @@ export async function registerSim(
           -- every Sim has a household, so the mod refuses to publish a roster whose household it
           -- could not read rather than blanking a known one. COALESCE keeps this a real move —
           -- EXCLUDED wins when present — while still never regressing a known household to empty.
-          household_id = COALESCE(EXCLUDED.household_id, sim.household_id),
-          household_name = COALESCE(EXCLUDED.household_name, sim.household_name),
+          household_id = EXCLUDED.household_id,
+          household_name = EXCLUDED.household_name,
           user_id = sim.user_id
       WHERE sim.user_id = EXCLUDED.user_id
     RETURNING ${COLUMNS}`)
@@ -200,7 +200,7 @@ export async function getSim(db: Db, userId: string, scope: SimScope): Promise<S
 
 export type SimConfigChanges = Partial<Pick<
   SimConfig,
-  | 'simName' | 'provider' | 'model' | 'maxLlmCallsPerHour' | 'minResponseIntervalS'
+  | 'simName' | 'provider' | 'model' | 'maxLlmCallsPerHour' | 'minResponseIntervalSimMin'
   | 'memoryFlushIntervalDays' | 'soulReflectionIntervalDays' | 'budgetUsd' | 'params'
 >>
 
@@ -215,8 +215,8 @@ export async function configureSim(
   if ('simName' in fields) sets.push(sql`sim_name = ${fields.simName ?? null}`)
   if ('provider' in fields) sets.push(sql`provider = ${fields.provider ?? null}`)
   if ('model' in fields) sets.push(sql`model = ${fields.model ?? null}`)
-  if ('minResponseIntervalS' in fields) {
-    sets.push(sql`min_response_interval_s = ${fields.minResponseIntervalS ?? null}`)
+  if ('minResponseIntervalSimMin' in fields) {
+    sets.push(sql`min_response_interval_sim_min = ${fields.minResponseIntervalSimMin ?? null}`)
   }
   if ('memoryFlushIntervalDays' in fields) {
     sets.push(sql`memory_flush_interval_days = ${fields.memoryFlushIntervalDays ?? 7}`)
@@ -313,7 +313,7 @@ interface ConfigRow {
   provider: string | null
   model: string | null
   max_llm_calls_per_hour: number | null
-  min_response_interval_s: number | null
+  min_response_interval_sim_min: number | null
   memory_flush_interval_days: number
   soul_reflection_interval_days: number
   budget_usd: string | null
@@ -362,9 +362,9 @@ function toConfig(row: ConfigRow): SimConfig {
     maxLlmCallsPerHour: row.max_llm_calls_per_hour == null
       ? null
       : Number(row.max_llm_calls_per_hour),
-    minResponseIntervalS: row.min_response_interval_s == null
+    minResponseIntervalSimMin: row.min_response_interval_sim_min == null
       ? null
-      : Number(row.min_response_interval_s),
+      : Number(row.min_response_interval_sim_min),
     memoryFlushIntervalDays: Number(row.memory_flush_interval_days),
     soulReflectionIntervalDays: Number(row.soul_reflection_interval_days),
     // String(), never parseFloat() — ARCHITECTURE.md §7. numeric(12,4) holds more precision than a

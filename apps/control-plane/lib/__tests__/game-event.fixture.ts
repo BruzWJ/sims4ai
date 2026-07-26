@@ -1,4 +1,4 @@
-import type { AvailableActions } from '../actions'
+import { ACTION_MENU_HEADER, type AvailableActions } from '../actions'
 import type { ActionHealth } from '../action-descriptor'
 import type { OperationalGameEvent } from '../decide'
 import type { DynamicAction } from '../dynamic-actions'
@@ -12,24 +12,49 @@ export const READY_ACTION_HEALTH = {
 
 export const EAT: DynamicAction = {
   id: '1'.repeat(64), label: 'Eat Leftovers', target: 'Fridge',
-  category: 'object', commodities: ['hunger'],
+  source: 'here', category: 'object', commodities: ['hunger'],
 }
 
 export const NAP: DynamicAction = {
   id: '2'.repeat(64), label: 'Nap', target: 'Bed',
-  category: 'object', commodities: ['energy'],
+  source: 'here', category: 'object', commodities: ['energy'],
 }
 
 export const SELL_APPLE: LifeAction = {
   id: '3'.repeat(64),
   label: 'Sell Apple for §5', target: 'Inventory',
-  category: 'inventory',
+  source: 'life', category: 'inventory',
 }
 
 export const CLAIM_REWARD: LifeAction = {
   id: '4'.repeat(64),
   label: 'Claim Energized Potion', target: 'Rewards',
-  category: 'rewards',
+  source: 'life', category: 'rewards',
+}
+
+/** Every line of a rendered menu that is not an action, the header, or the closing instruction. */
+export function menuHeadings(menu: string): string[] {
+  return menu.split('\n').filter((line) => line !== '' && !line.startsWith('[')
+    && line !== ACTION_MENU_HEADER && !line.startsWith('Pick ONE'))
+}
+
+/**
+ * Answer the way the model has to: find the line that label is on, and copy back the pair it reads.
+ *
+ * A test that hardcodes an opaque id is answering a menu nobody was shown. References are scoped to
+ * the SCREENED menu and positional within it, so reading one off the prompt the harness actually
+ * generated is the only faithful way to ask for something — and it throws rather than quietly
+ * asking for nothing when the label is not on offer.
+ */
+export function actCall(promptText: string, label: string, reason: string): {
+  name: string
+  args: { action_id: string; label: string; reason: string }
+} {
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const line = new RegExp(`^\\[([a-z]+[0-9])\\] (${escaped}.*)$`, 'm').exec(promptText)
+  if (line === null) throw new Error(`"${label}" is not on the menu it was given`)
+  // The whole line, object and all: the gate takes back exactly what it printed (§9).
+  return { name: 'act', args: { action_id: line[1]!, label: line[2]!, reason } }
 }
 
 export function availableActions(

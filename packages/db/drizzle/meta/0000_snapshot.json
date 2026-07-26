@@ -1,5 +1,5 @@
 {
-  "id": "56cd8a7c-6eb0-4d21-99e2-fdea5440922f",
+  "id": "e964656e-f496-476f-8ed6-273c1b02aca9",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -2087,8 +2087,8 @@
           "primaryKey": false,
           "notNull": false
         },
-        "min_response_interval_s": {
-          "name": "min_response_interval_s",
+        "min_response_interval_sim_min": {
+          "name": "min_response_interval_sim_min",
           "type": "integer",
           "primaryKey": false,
           "notNull": false

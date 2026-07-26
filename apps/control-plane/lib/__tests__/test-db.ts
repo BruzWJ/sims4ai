@@ -79,7 +79,7 @@ export interface SeedSimOptions {
   provider?: string | null
   model?: string | null
   maxLlmCallsPerHour?: number | null
-  minResponseIntervalS?: number | null
+  minResponseIntervalSimMin?: number | null
   budgetUsd?: string | null
 }
 
@@ -103,12 +103,12 @@ export async function seedSim(
   await db.execute(sql`
     INSERT INTO sim (player_id, sim_id, user_id, sim_name, household_id, household_name,
                      status, control_epoch, provider, model,
-                     max_llm_calls_per_hour, min_response_interval_s, budget_usd)
+                     max_llm_calls_per_hour, min_response_interval_sim_min, budget_usd)
     VALUES (${scope[0]}, ${scope[1]}, ${userId}, ${options.simName ?? null},
             ${options.householdId ?? 'household-1'}, ${options.householdName ?? 'Test Household'},
             ${status}, ${options.controlEpoch ?? 0},
             ${options.provider ?? 'openrouter'}, ${model},
-            ${options.maxLlmCallsPerHour ?? null}, ${options.minResponseIntervalS ?? null},
+            ${options.maxLlmCallsPerHour ?? null}, ${options.minResponseIntervalSimMin ?? null},
             ${options.budgetUsd ?? null}::numeric)
     ON CONFLICT (player_id, sim_id) DO UPDATE SET
       status = EXCLUDED.status, control_epoch = EXCLUDED.control_epoch,

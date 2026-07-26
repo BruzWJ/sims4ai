@@ -10,6 +10,10 @@
  */
 import Link from 'next/link'
 
+import {
+  ACTION_MENU_HEADER, groupActions, offeredActions, type GroupableAction,
+} from '../../lib/actions'
+import { asRecord } from '../../lib/json'
 import type { TurnDetail, TurnLlmCall } from '../../lib/life'
 import {
   CHARACTER_SHEET_HEADER, EVENT_HEADER, LIVE_STATE_HEADER, MEMORIES_HEADER,
@@ -20,24 +24,24 @@ import { absoluteUtc, costLabel, groupDigits, simClock } from './format'
 import { DispatchStatusPill, OutcomeBadge, outcomeMeta } from './outcome'
 import { turnHref } from './routes'
 
-/** The action-menu section header, written by `formatActionMenu()` in lib/actions.ts. */
-const ACTION_MENU_HEADER = '=== WHAT YOU CAN DO RIGHT NOW ==='
-
 export function TurnPanel({
   householdId,
   simId,
+  params,
   turn,
   siblingId,
 }: {
   householdId: string
   simId: string
+  /** Current searchParams — the sibling link swaps `?turn=` in place, keeping the list where it is. */
+  params: Record<string, string | undefined>
   turn: TurnDetail
   /** A second decision for the same event (witnessed autonomy), if one exists. */
   siblingId: string | null
 }) {
   return (
     <div className="flex flex-col gap-5">
-      <WhatWokeIt householdId={householdId} simId={simId} turn={turn} siblingId={siblingId} />
+      <WhatWokeIt householdId={householdId} simId={simId} params={params} turn={turn} siblingId={siblingId} />
       <Verdict turn={turn} />
       <InItsOwnWords turn={turn} />
       <OfferedAskedRan turn={turn} />
@@ -55,11 +59,13 @@ export function TurnPanel({
 function WhatWokeIt({
   householdId,
   simId,
+  params,
   turn,
   siblingId,
 }: {
   householdId: string
   simId: string
+  params: Record<string, string | undefined>
   turn: TurnDetail
   siblingId: string | null
 }) {
@@ -84,7 +90,7 @@ function WhatWokeIt({
           )}
           {siblingId !== null && (
             <Link
-              href={turnHref(householdId, simId, siblingId)}
+              href={turnHref(householdId, simId, params, siblingId)}
               prefetch={false}
               className="w-fit"
             >
@@ -176,22 +182,61 @@ function InItsOwnWords({ turn }: { turn: TurnDetail }) {
 
 /* ─── §4 offered vs asked vs ran ─────────────────────────────────────────────── */
 
-interface OfferedAction {
-  id: string
-  label: string
-  target: string
-  source: 'dynamic' | 'life'
+/**
+ * The offered menu under the very same headings the prompt used — one `groupActions` call, one set
+ * of heading strings, so what a researcher reads here is the structure the model read there.
+ */
+export function OfferedActionGroups({
+  offered,
+  askedLabels,
+  ran,
+}: {
+  offered: readonly GroupableAction[]
+  /** What the model echoed back — the menu reference it used was scoped to the screened menu. */
+  askedLabels: ReadonlySet<string>
+  ran: string | null
+}) {
+  return (
+    <div className="flex flex-col gap-3">
+      {groupActions(offered).map((group) => (
+        <div key={group.source} className="flex flex-col gap-1">
+          <p className="text-xs font-medium text-foreground">{group.heading}</p>
+          {group.sections.map((section) => (
+            <div key={`${section.target}\n${section.category}`} className="flex flex-col gap-1">
+              {section.heading !== '' && (
+                <p className="text-[11px] text-muted-foreground">{section.heading}</p>
+              )}
+              <ul className="flex flex-col divide-y divide-border/60 overflow-hidden rounded-lg border text-sm">
+                {section.actions.map((action) => (
+                  <li key={action.id} className="flex items-center gap-2 px-3 py-1.5">
+                    <span className="min-w-0 flex-1 truncate">{action.label}</span>
+                    {/* The room's object is already in the heading; every other surface names it here. */}
+                    {section.target === '' && action.target !== '' && (
+                      <span className="hidden shrink-0 text-[11px] text-muted-foreground sm:inline">{action.target}</span>
+                    )}
+                    <span className="hidden font-mono text-[10px] text-muted-foreground sm:inline">{shortId(action.id)}</span>
+                    {askedLabels.has(action.label) && <Badge variant="secondary" title="The model named this action.">asked</Badge>}
+                    {action.id === ran && <Badge variant="default" title="This action executed.">ran</Badge>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  )
 }
 
 function OfferedAskedRan({ turn }: { turn: TurnDetail }) {
-  const offered = extractOffered(turn.event?.actionMenu)
-  const asked = extractAskedActionIds(turn.llmCalls)
+  const offered = offeredActions(turn.event?.actionMenu)
+  const asked = askedActionLabels(turn.llmCalls)
   const ran = turn.decision.actionId
-  const offeredIds = new Set(offered.map((o) => o.id))
+  const offeredLabels = new Set(offered.map((o) => o.label))
   const health = extractActionsHealth(turn.event?.actionsHealth)
 
-  // Asked ids the model named that were never in the offered menu — hallucinated or stripped.
-  const askedNotOffered = [...asked].filter((id) => !offeredIds.has(id))
+  // Actions the model named that were never in the offered menu — hallucinated or stripped.
+  const askedNotOffered = [...asked].filter((label) => !offeredLabels.has(label))
 
   return (
     <Section title="Offered vs asked vs ran" subtitle="the raw game menu, what the model named, and what actually executed">
@@ -207,34 +252,27 @@ function OfferedAskedRan({ turn }: { turn: TurnDetail }) {
       {offered.length === 0 && askedNotOffered.length === 0 ? (
         <p className="text-sm text-muted-foreground">The game offered no actions this turn.</p>
       ) : (
-        <ul className="flex flex-col divide-y divide-border/60 overflow-hidden rounded-lg border text-sm">
-          {offered.map((o) => {
-            const wasAsked = asked.has(o.id)
-            const wasRan = o.id === ran
-            return (
-              <li key={o.id} className="flex items-center gap-2 px-3 py-1.5">
-                <Badge variant="outline" className="shrink-0 text-[10px]">{o.source}</Badge>
-                <span className="min-w-0 flex-1 truncate">{o.label}</span>
-                <span className="hidden font-mono text-[10px] text-muted-foreground sm:inline">{shortId(o.id)}</span>
-                {wasAsked && <Badge variant="secondary" title="The model named this action.">asked</Badge>}
-                {wasRan && <Badge variant="default" title="This action executed.">ran</Badge>}
-              </li>
-            )
-          })}
-          {askedNotOffered.map((id) => (
-            <li key={id} className="flex items-center gap-2 px-3 py-1.5">
-              <Badge variant="destructive" className="shrink-0 text-[10px]">not offered</Badge>
-              <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground line-through">{shortId(id)}</span>
-              <Badge variant="destructive" title="Named by the model but never in the offered menu — hallucinated, or stripped by the safety layer before dispatch.">
-                asked · dropped
-              </Badge>
-            </li>
-          ))}
-        </ul>
+        <div className="flex flex-col gap-3">
+          <OfferedActionGroups offered={offered} askedLabels={asked} ran={ran} />
+          {askedNotOffered.length > 0 && (
+            <ul className="flex flex-col divide-y divide-border/60 overflow-hidden rounded-lg border text-sm">
+              {askedNotOffered.map((label) => (
+                <li key={label} className="flex items-center gap-2 px-3 py-1.5">
+                  <Badge variant="destructive" className="shrink-0 text-[10px]">not offered</Badge>
+                  <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground line-through">{label}</span>
+                  <Badge variant="destructive" title="Named by the model but never in the offered menu — hallucinated, or stripped by the safety layer before dispatch.">
+                    asked · dropped
+                  </Badge>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
       <p className="mt-2 text-[11px] text-muted-foreground">
         The menu is the RAW pre-denylist set the game produced. The screened set the model actually
-        saw is in the prompt&apos;s ACTION MENU layer below.
+        saw — and the [reference] it answered with, which is numbered within that screened set — is
+        in the prompt&apos;s ACTION MENU layer below.
       </p>
     </Section>
   )
@@ -355,7 +393,7 @@ function RawReply({ turn }: { turn: TurnDetail }) {
             <div className="flex flex-wrap gap-2">
               {parsed.toolCalls.map((tc, i) => (
                 <Badge key={i} variant="secondary" className="font-mono" title={JSON.stringify(tc.args)}>
-                  {tc.name}({tc.actionId !== null ? shortId(tc.actionId) : '…'})
+                  {tc.name}({tc.named ?? '…'})
                 </Badge>
               ))}
             </div>
@@ -522,36 +560,8 @@ function Metric({ label, value, hint, mono }: { label: string; value: string; hi
 
 /* ─── parsing helpers (all defensive over unknown jsonb / serialised text) ─────── */
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
-}
-
 function shortId(id: string): string {
   return id.length > 12 ? `${id.slice(0, 8)}…` : id
-}
-
-function extractOffered(actionMenu: unknown): OfferedAction[] {
-  const menu = asRecord(actionMenu)
-  if (menu === null) return []
-  const out: OfferedAction[] = []
-  for (const source of ['dynamic', 'life'] as const) {
-    const branch = asRecord(menu[source])
-    const entries = branch === null ? null : branch['entries']
-    if (!Array.isArray(entries)) continue
-    for (const entry of entries) {
-      const e = asRecord(entry)
-      if (e === null || typeof e['id'] !== 'string') continue
-      out.push({
-        id: e['id'],
-        label: typeof e['label'] === 'string' ? e['label'] : e['id'],
-        target: typeof e['target'] === 'string' ? e['target'] : '',
-        source,
-      })
-    }
-  }
-  return out
 }
 
 function extractActionsHealth(actionsHealth: unknown): { source: string; status: string; reasons: string[] }[] {
@@ -570,7 +580,7 @@ function extractActionsHealth(actionsHealth: unknown): { source: string; status:
 
 interface ParsedReply {
   text: string | null
-  toolCalls: { name: string; actionId: string | null; args: unknown }[]
+  toolCalls: { name: string; named: string | null; label: string | null; args: unknown }[]
 }
 
 function parseReply(responseText: string): ParsedReply | null {
@@ -586,25 +596,37 @@ function parseReply(responseText: string): ParsedReply | null {
   const toolCalls = rawCalls.map((tc) => {
     const c = asRecord(tc)
     const args = c === null ? null : asRecord(c['args'])
-    const actionId = args !== null && typeof args['action_id'] === 'string' ? args['action_id'] : null
+    const text = (key: string): string | null =>
+      args !== null && typeof args[key] === 'string' && args[key] !== '' ? args[key] : null
+    // The reference is scoped to the menu of THAT turn, so it is evidence, never an identity.
+    const named = [text('action_id'), text('label')].filter((part) => part !== null).join(' · ')
     return {
       name: c !== null && typeof c['name'] === 'string' ? c['name'] : 'call',
-      actionId,
+      named: named === '' ? null : named,
+      label: text('label'),
       args: c?.['args'] ?? null,
     }
   })
   return { text: typeof obj['text'] === 'string' ? obj['text'] : null, toolCalls }
 }
 
-function extractAskedActionIds(calls: readonly TurnLlmCall[]): Set<string> {
-  const ids = new Set<string>()
+/**
+ * What the model named, by the label it echoed back.
+ *
+ * Not by reference: a reference is positional in the SCREENED menu, and this panel shows the raw
+ * pre-denylist one, so every entry the denylist stripped would shift it. The echo the safety gate
+ * requires (§9) is the one part of the call that means the same thing in both lists.
+ */
+export function askedActionLabels(calls: readonly TurnLlmCall[]): Set<string> {
+  const labels = new Set<string>()
   for (const call of calls) {
     if (call.responseText === null) continue
     const parsed = parseReply(call.responseText)
     if (parsed === null) continue
-    for (const tc of parsed.toolCalls) if (tc.actionId !== null) ids.add(tc.actionId)
+    // The echo is the whole line — "Chat — Bella" — and the row is keyed by its label alone.
+    for (const tc of parsed.toolCalls) if (tc.label !== null) labels.add(tc.label.split(' — ')[0]!)
   }
-  return ids
+  return labels
 }
 
 interface PromptSection {

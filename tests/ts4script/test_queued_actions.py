@@ -122,6 +122,20 @@ def test_one_resolver_reads_the_queued_interaction_off_the_enqueue_result():
     )) is None
 
 
+def test_the_one_outcome_envelope_bounds_the_reason_it_carries():
+    """Every owner's outcome goes out through this envelope, so the bound has to live here.
+
+    An engine exception can stringify into a whole traceback-sized blob; unbounded, that lands in
+    the wire result, in the ledger, and back in the next prompt as if it were something the Sim
+    could have noticed.
+    """
+    assert queued_actions.result("acted") == {"status": "acted"}
+
+    bounded = queued_actions.result("failed", error=RuntimeError("x" * 5_000))
+    assert bounded["status"] == "failed"
+    assert len(bounded["error"]) == 200
+
+
 def test_capability_push_without_a_resolvable_interaction_is_never_acted(monkeypatch):
     _runtime(monkeypatch)
 

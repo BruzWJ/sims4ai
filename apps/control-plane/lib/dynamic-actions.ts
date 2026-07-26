@@ -2,13 +2,13 @@ import { z } from 'zod'
 
 import {
   actionDescriptor,
-  actionDescriptorSchema,
   actionHealthSchema,
+  actionWireSchema,
   recencyMultiplier,
   type ActionDescriptor,
 } from './action-descriptor'
 
-export const dynamicActionSchema = actionDescriptorSchema.extend({
+export const dynamicActionSchema = actionWireSchema.extend({
   category: z.string(),
   commodities: z.array(z.string()),
 })
@@ -17,7 +17,6 @@ export const dynamicActionsSchema = z.strictObject({
   entries: z.array(dynamicActionSchema),
   health: actionHealthSchema,
 })
-export type DynamicActions = z.infer<typeof dynamicActionsSchema>
 
 export interface DynamicActionScoreOptions {
   comfort?: number

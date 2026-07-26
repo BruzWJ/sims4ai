@@ -16,8 +16,8 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 
 import type { Db } from '../../../../packages/db/index'
 import {
-  getHousehold, getLifeGrid, getLifeHeader, getLifeMinimap, getMemories,
-  getSegmentBoundaries, getTurn, listTurns, resolveSim,
+  getLifeGrid, getLifeHeader, getLifeMinimap, getMemories, getSegmentBoundaries,
+  getTurn, listSimSummaries, listTurns, resolveSim,
 } from '../life'
 import { resetPlayers, resetUsers, seedSim, testDbUrl } from './test-db'
 
@@ -89,13 +89,17 @@ describe('life query layer (postgres)', () => {
     } as unknown as Db
 
     await listTurns(recording, USER_A, SIM, {
-      outcomes: ['act', 'noop'], story: true, from: '1', to: '9999', cursor: '500', status: 'acted',
+      from: '1', to: '9999', cursor: '500',
     })
 
     expect(captured).toBeDefined()
     const { sql: text } = new PgDialect().sqlToQuery(captured!)
     // The literal guard against the Langfuse >4MB RSC blow-up: the list query cannot detoast these.
-    for (const forbidden of ['prompt_text', 'reasoning_text', 'response_text', 'character_sheet', 'body']) {
+    // sim_context earns its place by the same rule: reaching into it for even one scalar
+    // (->'needs'->>'hunger') detoasts the whole datum once per fetched row.
+    for (const forbidden of [
+      'prompt_text', 'reasoning_text', 'response_text', 'character_sheet', 'body', 'sim_context',
+    ]) {
       expect(text).not.toContain(forbidden)
     }
     // It DOES carry the allowed size/model signal — an EXISTS flag, not the columns themselves.
@@ -201,9 +205,6 @@ describe('life query layer (postgres)', () => {
     // The cursor is exclusive: the older page starts strictly past it, so pages never overlap.
     const p2 = await listTurns(db, USER_A, SIM, { limit: 2, cursor: ids[3]! })
     expect(p2.rows.map((r) => r.id)).toEqual([ids[2], ids[1]])
-
-    const story = await listTurns(db, USER_A, SIM, { story: true })
-    expect(story.rows.map((r) => r.id)).toEqual([ids[4], ids[2], ids[0]])
   })
 
   it('groups the day grid by segment so a sim-day that recurs across a rewind is not merged', async () => {
@@ -235,29 +236,33 @@ describe('life query layer (postgres)', () => {
     expect(total).toBe(4)
   })
 
-  it('lists a household with per-Sim status and lifetime cost, and nothing from another household', async () => {
+  it('summarizes every owned Sim, across households, and nothing another account owns', async () => {
     await seedSim(db, USER_A, [PLAYER_A, SIM], {
       simName: 'Ada', householdId: 'hh-7', householdName: 'Byte House', status: 'enabled',
     })
     await seedSim(db, USER_A, [PLAYER_A, 'sim-2'], {
       simName: 'Bea', householdId: 'hh-7', householdName: 'Byte House', status: 'paused',
     })
+    // A second household: the roster reads every one of them in a single query, so this Sim must
+    // come back too — it is grouped in the page, not filtered in SQL.
     await seedSim(db, USER_A, [PLAYER_A, 'sim-3'], {
       simName: 'Cy', householdId: 'hh-other', householdName: 'Other House',
     })
     const run = await seedRun(PLAYER_A, SIM)
     await insertLlmCall({ runId: run, decisionId: null, totalTokens: 10, costUsd: '0.42000000' })
 
-    const hh = await getHousehold(db, USER_A, 'hh-7')
-    expect(hh).not.toBeNull()
-    expect(hh!.householdName).toBe('Byte House')
-    expect(hh!.sims.map((s) => s.simName)).toEqual(['Ada', 'Bea'])
-    const ada = hh!.sims.find((s) => s.simName === 'Ada')!
-    expect(ada).toMatchObject({ status: 'enabled', lifetimeCostUsd: '0.42000000' })
+    const summaries = await listSimSummaries(db, USER_A)
+    expect(summaries.map((s) => s.simId).sort()).toEqual([SIM, 'sim-2', 'sim-3'])
+    const ada = summaries.find((s) => s.simId === SIM)!
+    expect(ada.lifetimeCostUsd).toBe('0.42000000')
+    // Never null: `last_seen` is set when the roster row is created, so every Sim has an activity
+    // stamp even before it has done anything.
+    expect(Number.isNaN(Date.parse(ada.lastActivityIso))).toBe(false)
     // No calls → null spend, not an invented zero.
-    expect(hh!.sims.find((s) => s.simName === 'Bea')!.lifetimeCostUsd).toBeNull()
+    expect(summaries.find((s) => s.simId === 'sim-2')!.lifetimeCostUsd).toBeNull()
 
-    await expect(getHousehold(db, USER_B, 'hh-7')).resolves.toBeNull()
+    // Tenancy is in the SQL: another account sees none of them.
+    await expect(listSimSummaries(db, USER_B)).resolves.toEqual([])
   })
 })
 

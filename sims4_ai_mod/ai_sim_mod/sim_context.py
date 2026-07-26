@@ -115,12 +115,17 @@ def household_roster():
     if infos is None:
         return None
     return [
-        {"sim_id": wire_sim_id(info), "sim_name": _full_name(info)}
+        {"sim_id": wire_sim_id(info), "sim_name": full_name(info)}
         for info in infos
     ]
 
 
-def _full_name(info):
+def full_name(info):
+    """The Sim's display name, or None when the engine cannot answer.
+
+    None rather than a placeholder: a caller that wants to show something anyway supplies its
+    own word for "unknown", and a caller that must not invent one can tell the difference.
+    """
     first = getattr(info, "first_name", "") or ""
     last = getattr(info, "last_name", "") or ""
     name = (first + " " + last).strip()

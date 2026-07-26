@@ -21,6 +21,7 @@ import {
   CLAIM_REWARD,
   EAT,
   NAP,
+  actCall,
   availableActions,
   simContext,
 } from './game-event.fixture'
@@ -399,7 +400,11 @@ describe('result contract', () => {
 
     expect(h.generated).toHaveLength(1)
     expect(h.generated[0]?.system).toContain('Resume 12')
-    expect(h.generated[0]?.actionIds).toContain('c'.padStart(64, '0'))
+    // Offered as the references that fresh menu printed — one per line, and the 13th is on it.
+    expect(h.generated[0]?.actionIds).toHaveLength(13)
+    expect(h.generated[0]?.actionIds).toContain(
+      actCall(h.generated[0]?.system ?? '', 'Resume 12', 'I resume.').args.action_id,
+    )
     // The resumed call is evidence for the run the turn STARTED under, never a newer one.
     expect(h.generated[0]?.runId).toBe(RUN_ID)
     const messages = h.generated[0]?.messages ?? []
@@ -472,8 +477,8 @@ describe('resumed decisions', () => {
         return reply({
           text: 'I want a quick nap because I am tired.',
           toolCalls: [{
-            id: 'call_0', name: 'act',
-            args: { action_id: NAP.id, reason: 'I want a quick nap because I am tired.' },
+            id: 'call_0',
+            ...actCall(options.system, NAP.label, 'I want a quick nap because I am tired.'),
           }],
         })
       },
@@ -497,8 +502,8 @@ describe('resumed decisions', () => {
         return reply({
           text: 'I want a quick nap because I am tired.',
           toolCalls: [{
-            id: '00000000-0000-4000-8000-000000000002', name: 'act',
-            args: { action_id: NAP.id, reason: 'I want a quick nap because I am tired.' },
+            id: '00000000-0000-4000-8000-000000000002',
+            ...actCall(options.system, NAP.label, 'I want a quick nap because I am tired.'),
           }],
         })
       },
@@ -527,6 +532,40 @@ describe('resumed decisions', () => {
     })
   })
 
+  it('resumes a drill-down straight away: an opened pick generates the next hop, tempo-free', async () => {
+    // The §2 sub-menu case: the pick dispatched nothing, so the leaves come back as the pick's
+    // own result and the agent decides again at once. Tempo paces raw events at the ingress gate
+    // (§6 gate 4); the resume path has no tempo port at all, and this canary proves nothing in
+    // the chain reads the pacing clock. A hop skips tempo and ONLY tempo — budget, deadline,
+    // lease and the hop bound all still run right here.
+    const tempoClock = vi.fn(async () => 0)
+    const h = harness({
+      ticksSinceLastDecision: tempoClock,
+      generate: async (options) => {
+        options.onAttempt?.('1')
+        return reply({
+          text: 'I pick the leaf.',
+          toolCalls: [{
+            id: '00000000-0000-4000-8000-000000000002',
+            ...actCall(options.system, NAP.label, 'I pick the leaf.'),
+          }],
+        })
+      },
+    } as Partial<ResumePorts>)
+    const result = idleResult()
+    result.results['00000000-0000-4000-8000-000000000001'] = { status: 'opened' }
+
+    const out = await settledOutcome(REQUEST_ID, result, h.deps)
+
+    expect(firstAct(out).args).toMatchObject({ action_id: NAP.id })
+    expect(h.reparked()?.hop).toBe(1)
+    expect(tempoClock).not.toHaveBeenCalled()
+    expect(h.log).not.toContain('ticksSinceLastDecision')
+    // Every hop still pays its way through the same generation admission as hop 0.
+    expect(h.log.indexOf('renewLease')).toBeLessThan(h.log.indexOf('generate'))
+    expect(h.attempts()).toEqual(['1'])
+  })
+
   it('does not acknowledge the turn when re-parking fails', async () => {
     const h = harness({
       settleParked: async () => null,
@@ -535,8 +574,8 @@ describe('resumed decisions', () => {
         return reply({
           text: 'I want a quick nap because I am tired.',
           toolCalls: [{
-            id: '00000000-0000-4000-8000-000000000002', name: 'act',
-            args: { action_id: NAP.id, reason: 'I want a quick nap because I am tired.' },
+            id: '00000000-0000-4000-8000-000000000002',
+            ...actCall(options.system, NAP.label, 'I want a quick nap because I am tired.'),
           }],
         })
       },
@@ -618,8 +657,8 @@ describe('the record one resume writes', () => {
         return reply({
           text: 'I take a quick nap.',
           toolCalls: [{
-            id: '00000000-0000-4000-8000-000000000004', name: 'act',
-            args: { action_id: NAP.id, reason: 'I take a quick nap.' },
+            id: '00000000-0000-4000-8000-000000000004',
+            ...actCall(options.system, NAP.label, 'I take a quick nap.'),
           }],
         })
       },

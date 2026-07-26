@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { SIM_DAY_TICKS } from '../../../packages/db/clock'
 
 import { z } from 'zod'
 
@@ -22,7 +23,7 @@ import {
   releaseScheduledWork,
   reserveScheduledWork,
   resolveRun,
-  secondsSinceLastDecision,
+  ticksSinceLastDecision,
   stableStringify,
   type DecisionOutcome,
   type DecisionRecord,
@@ -45,6 +46,7 @@ import {
   type SetAspirationDispatch,
 } from './aspiration'
 import type { ActDispatch } from './actions'
+import { asRecord } from './json'
 import {
   providerCredential,
   type Tenant,
@@ -92,6 +94,7 @@ import {
   admitGeneration,
   defaultOperationalGenerationPorts,
 } from './generation-admission'
+import { TICKS_PER_SIM_MINUTE } from './sim-clock'
 import {
   simClockFromContext,
   simContextSchema,
@@ -298,7 +301,7 @@ export interface DecidePorts extends BodyDecisionPorts {
     turn: TurnRecord,
     ingress?: IngressSettlement,
   ): Promise<void>
-  secondsSinceLastDecision(scope: Scope): Promise<number | null>
+  ticksSinceLastDecision(scope: Scope, nowTicks: number): Promise<number | null>
   recentLife(
     scope: { playerId: string; simId: string },
     opts: {
@@ -336,7 +339,7 @@ export function defaultPorts(db: Db): DecidePorts {
     recentActionIds: (scope) => recentActionIds(db, scope),
     consecutiveSameAction: (scope, actionId) => consecutiveSameAction(db, scope, actionId),
     recordTurn: (fence, turn, ingress) => recordTurn(db, fence, turn, ingress),
-    secondsSinceLastDecision: (scope) => secondsSinceLastDecision(db, scope),
+    ticksSinceLastDecision: (scope, nowTicks) => ticksSinceLastDecision(db, scope, nowTicks),
     recentLife: (scope, opts) => loadRecentLife(db, scope, opts),
   }
 }
@@ -410,6 +413,53 @@ export function invalidEventResult(error: {
       .slice(0, 300),
     'the mod and the server disagree about the event schema; update the mod',
   )
+}
+
+/**
+ * §6 gate 4 — tempo and the busy heartbeat, the two unrecorded-noop refusals.
+ *
+ * This gate runs ABOVE the ingress claim, not merely above the recording boundary. The admitted
+ * request is the currency a parked act chain resumes on (§2), so a refused world event must never
+ * claim it: one background emission landing mid drill-down would sever the chain and re-pace the
+ * Sim to one hop per interval. Refusing here leaves no row AND no admission move — the Sim simply
+ * never saw the event.
+ *
+ * Tempo paces responses to RAW world events only. A continuation of the agent's own act chain is
+ * not an event — it rides `/v1/tools/result` and never passes this gate — and the clock read here
+ * counts only decisions that settled a real event (see `ticksSinceLastDecision`), so the whole
+ * chain, up to and including the act it commits to, is paced as the one response it is to the
+ * event it started from. In the SIM'S OWN TIME: a paused world schedules nothing, so pause
+ * leaves no trace to perceive (§4).
+ */
+export async function tempoRefusal(
+  event: OperationalGameEvent,
+  tenant: Tenant,
+  ports: Pick<DecidePorts, 'getSim' | 'ticksSinceLastDecision'>,
+): Promise<DecideResult | null> {
+  const playerId = event.scope.player_id
+  const simId = event.scope.sim_id
+  const sim = await ports.getSim(tenant.userId, { playerId, simId })
+  // An unknown, disabled or re-epoched Sim is the claim path's refusal (§6 gate 3), never tempo's.
+  if (sim === null || sim.status !== 'enabled' || sim.controlEpoch !== event.control_epoch) {
+    return null
+  }
+  if (event.type === 'heartbeat' && event.sim_context['is_idle'] !== true) {
+    return unrecordedNoop(event.event_id)
+  }
+  const interval = sim.minResponseIntervalSimMin
+  if (event.urgent || event.type === 'queue_idle' || interval === null || interval <= 0) {
+    return null
+  }
+  // Tempo runs on the SIM'S clock. An event with no clock cannot be paced — pass it through;
+  // the per-hour call cap still binds spend, which is the wall clock's only job here.
+  const nowTicks = event.sim_context.world.abs_ticks
+  if (nowTicks === null) return null
+  const delta = await ports.ticksSinceLastDecision([playerId, simId], nowTicks)
+  if (delta === null) return null
+  // A negative delta means the world clock went backwards — a save reload. The restored
+  // timeline has genuinely waited; pacing from a future the reload undid would freeze the Sim.
+  if (delta < 0) return null
+  return delta < interval * TICKS_PER_SIM_MINUTE ? unrecordedNoop(event.event_id) : null
 }
 
 export async function decideEvent(
@@ -496,23 +546,10 @@ async function authorizedDecide(
     return unrecordedNoop(eventId)
   }
   const config = resolveConfig(sim, deps.config ?? {})
-  const heartbeatBusy = event.type === 'heartbeat' && event.sim_context['is_idle'] !== true
-  const paced =
-    !heartbeatBusy &&
-    !event.urgent &&
-    event.type !== 'queue_idle' &&
-    sim.minResponseIntervalS !== null &&
-    sim.minResponseIntervalS > 0
-  // Read the tempo clock before journaling this event's witnessed autonomy, or the new row would
-  // make the event throttle itself.
-  const since = paced ? await ports.secondsSinceLastDecision(scope) : null
-  if (heartbeatBusy) return unrecordedNoop(eventId)
-  if (paced && since !== null && since < sim.minResponseIntervalS!) {
-    return unrecordedNoop(eventId)
-  }
 
-  // THE RECORDING BOUNDARY. Past ownership, status and tempo, everything this turn does — the
-  // event, its decisions, the calls it pays for — commits together against one run.
+  // THE RECORDING BOUNDARY. Past ownership, status and tempo — which `tempoRefusal` already ran
+  // above the ingress claim — everything this turn does — the event, its decisions, the calls it
+  // pays for — commits together against one run.
   const ctx: DecideCtx = {
     event,
     scope,
@@ -758,7 +795,7 @@ function modelFacingEvent(event: OperationalGameEvent): ModelFacingEvent {
     }
   }
   if (event.type === 'heartbeat') return { kind: 'heartbeat' }
-  const actor = recordValue(event.payload['actor'])
+  const actor = asRecord(event.payload['actor'])
   const actorName = stringValue(actor?.['name'])
   const actionLabel = stringValue(event.payload['what'])
   if (actorName !== null && actionLabel !== null) {
@@ -780,7 +817,7 @@ function modelFacingEvent(event: OperationalGameEvent): ModelFacingEvent {
 
 function witnessedAutonomy(event: OperationalGameEvent): DecisionRecord | undefined {
   if (event.payload['autonomous'] !== true) return undefined
-  const actor = recordValue(event.payload['actor'])
+  const actor = asRecord(event.payload['actor'])
   if (typeof actor?.['sim_id'] !== 'string' || actor['sim_id'] !== event.scope.sim_id) {
     return undefined
   }
@@ -867,7 +904,6 @@ interface StagedSoulWork extends SoulWorkCommit {
 
 type ParkResult = 'parked' | 'no_lease' | 'persistence_error'
 
-const DAY_TICKS = 2_160_000
 
 async function modelDecide(ctx: DecideCtx): Promise<DecideResult> {
   const { event, scope, fence, sim, config, deps } = ctx
@@ -1188,10 +1224,10 @@ async function runSchedules(
   if (nowTicks === null || nowTicks < 0 || schedules === null) return []
   const { sim, scope, deps, event } = ctx
   const ageOrdinal = memoryStageOrdinal(event.sim_context['age'])
-  const memoryIntervalTicks = Math.max(1, sim.memoryFlushIntervalDays) * DAY_TICKS
+  const memoryIntervalTicks = Math.max(1, sim.memoryFlushIntervalDays) * SIM_DAY_TICKS
   const reserved = await deps.ports.reserveScheduledWork(ctx.fence, nowTicks, {
     memoryIntervalTicks,
-    soulIntervalTicks: Math.max(1, sim.soulReflectionIntervalDays) * DAY_TICKS,
+    soulIntervalTicks: Math.max(1, sim.soulReflectionIntervalDays) * SIM_DAY_TICKS,
     observedStage: ageOrdinal,
     claimTtlSeconds: Math.max(1, ctx.config.leaseTtlSeconds + 30),
     aspirationStage: TEEN_ORDINAL,
@@ -1318,7 +1354,7 @@ async function runMemoryFlush(
       throughDecisionId: reservation.inputEndDecisionId,
     },
   )
-  const windowDays = Math.max(1, Math.ceil((end - start) / DAY_TICKS))
+  const windowDays = Math.max(1, Math.ceil((end - start) / SIM_DAY_TICKS))
   const generation = buildGeneration({
     kind: 'period_memory',
     prompt: {
@@ -1445,7 +1481,7 @@ async function runStageSummary(
     await ctx.deps.ports.releaseScheduledWork(reservation)
     return
   }
-  const days = started === null ? 0 : (transitionTicks - started) / DAY_TICKS
+  const days = started === null ? 0 : (transitionTicks - started) / SIM_DAY_TICKS
   const stage = memoryStageLabel(from)
   if (to !== from + 1 || started === null || days <= 1 || stage === null) {
     try {
@@ -1649,12 +1685,11 @@ export function runIdentityFor(sim: SimConfig, config: DecideConfig): RunIdentit
   const identity = {
     provider: sim.provider,
     model: sim.model as string,
-    codeVersion:
-      process.env['SIMS4AI_CODE_VERSION'] ?? process.env['VERCEL_GIT_COMMIT_SHA'] ?? null,
+    codeVersion: process.env['SIMS4AI_CODE_VERSION'] ?? null,
     params: {
       budgetUsd: sim.budgetUsd,
       maxLlmCallsPerHour: config.maxLlmCallsPerHour,
-      minResponseIntervalS: sim.minResponseIntervalS,
+      minResponseIntervalSimMin: sim.minResponseIntervalSimMin,
       memoryFlushIntervalDays: sim.memoryFlushIntervalDays,
       soulReflectionIntervalDays: sim.soulReflectionIntervalDays,
       comfortNeed: config.comfortNeed,
@@ -1673,10 +1708,5 @@ export function runIdentityFor(sim: SimConfig, config: DecideConfig): RunIdentit
 
 const brief = (error: unknown): string =>
   (error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 300)
-
-const recordValue = (value: unknown): Record<string, unknown> | null =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
 
 const stringValue = (value: unknown): string | null => (typeof value === 'string' ? value : null)

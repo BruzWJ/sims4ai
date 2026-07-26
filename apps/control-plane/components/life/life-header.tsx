@@ -1,5 +1,10 @@
 /**
- * The life header strip: who this Sim is, and the lifetime totals summed across every run.
+ * The life header, in two pieces, because the page is now tabbed and they belong in different
+ * places:
+ *
+ *  - `LifeIdentity` — who this Sim is and what can be done to it. It sits ABOVE the tabs, so the
+ *    name, the status and the start/stop controls never disappear behind whichever tab is open.
+ *  - `LifeStats` — the lifetime totals, which are reference material and live in the info tab.
  *
  * The totals are labelled "across all runs" and the run count is shown as a stat, because a life
  * SPANS model switches — a number here that silently blended three models would misread as one.
@@ -9,30 +14,37 @@
  * with the life total.
  */
 import type { LifeHeader as LifeHeaderData } from '../../lib/life'
-import { householdHref } from './routes'
 import { SimStatusBadge } from './status-badge'
 import { TimeAgo, costLabel, groupDigits } from './format'
 
-export function LifeHeader({ header }: { header: LifeHeaderData }) {
-  const multiRun = header.runs !== '1' && header.runs !== '0'
+/**
+ * `actions` is the Sim's own controls (configure / start / stop), passed in rather than imported so
+ * this stays a Server Component: the controls are a client island, and the header should not become
+ * one just to hold them.
+ */
+export function LifeIdentity({
+  header,
+  actions,
+}: {
+  header: LifeHeaderData
+  actions?: React.ReactNode
+}) {
   return (
-    <div className="flex flex-col gap-4 rounded-xl border bg-card p-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex flex-col gap-1">
-          <div className="flex items-center gap-2">
-            <h1 className="font-heading text-xl font-medium">
-              {header.simName ?? 'Unnamed Sim'}
-            </h1>
-            <SimStatusBadge status={header.status} />
-          </div>
-          <p className="text-xs text-muted-foreground">
-            <a href={householdHref(header.householdId)} className="hover:text-foreground hover:underline">
-              {header.householdName}
-            </a>
-            <span className="px-1.5">·</span>
-            <span className="font-mono">{header.playerId} · {header.simId}</span>
-          </p>
+    <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border bg-card p-5">
+      <div className="flex flex-col gap-1">
+        <div className="flex items-center gap-2">
+          <h1 className="font-heading text-xl font-medium">
+            {header.simName ?? 'Unnamed Sim'}
+          </h1>
+          <SimStatusBadge status={header.status} />
         </div>
+        <p className="text-xs text-muted-foreground">
+          {header.householdName}
+          <span className="px-1.5">·</span>
+          <span className="font-mono">{header.playerId} · {header.simId}</span>
+        </p>
+      </div>
+      <div className="flex flex-col items-end gap-2">
         <div className="text-right text-xs">
           <div className="text-muted-foreground">current model</div>
           {header.model === null ? (
@@ -41,9 +53,16 @@ export function LifeHeader({ header }: { header: LifeHeaderData }) {
             <span className="font-mono text-sm text-foreground">{header.model}</span>
           )}
         </div>
+        {actions}
       </div>
+    </div>
+  )
+}
 
-      <div>
+export function LifeStats({ header }: { header: LifeHeaderData }) {
+  const multiRun = header.runs !== '1' && header.runs !== '0'
+  return (
+    <div className="rounded-xl border bg-card p-5">
         <div className="mb-2 flex items-baseline gap-2">
           <span className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
             Lifetime
@@ -93,7 +112,6 @@ export function LifeHeader({ header }: { header: LifeHeaderData }) {
               : <TimeAgo iso={header.lastActivityIso} className="text-sm text-foreground" />}
           </Stat>
         </div>
-      </div>
     </div>
   )
 }

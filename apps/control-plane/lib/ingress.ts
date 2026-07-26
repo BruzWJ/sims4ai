@@ -21,11 +21,20 @@ interface IngressRequest extends Omit<IngressRequestIdentity, 'requestHash' | 'u
 
 type IngressHandler = (claim: IngressClaim) => Promise<DecideResult>
 
+/**
+ * A refusal that must not consume the Sim's admitted execution — ARCHITECTURE §6 gate 4. It runs
+ * after ownership and before the claim, because the admitted request is what a parked act chain
+ * resumes on: refusing without claiming keeps that chain current, and leaves no receipt for an
+ * event the Sim never saw.
+ */
+type IngressRefusal = () => Promise<DecideResult | null>
+
 /** Own the complete durable ingress lifecycle around one already-validated request. */
 export async function handleIngressRequest(
   db: Db,
   request: IngressRequest,
   handle: IngressHandler,
+  refuse?: IngressRefusal,
 ): Promise<Response> {
   let owned
   try {
@@ -44,6 +53,22 @@ export async function handleIngressRequest(
       status: 403,
       provider: null,
     })
+  }
+
+  if (refuse !== undefined) {
+    let refusal: DecideResult | null
+    try {
+      refusal = await refuse()
+    } catch (error) {
+      return technicalError('INGRESS_UNAVAILABLE', request.requestId, error)
+    }
+    if (refusal !== null) {
+      return ingressResponse({
+        responseText: JSON.stringify(refusal.body),
+        status: refusal.status,
+        provider: refusal.provider,
+      })
+    }
   }
 
   const { rawText, tenant, ...identity } = request

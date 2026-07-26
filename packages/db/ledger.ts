@@ -14,6 +14,7 @@
  * save reload and never orders anything.
  */
 import { randomUUID } from 'node:crypto'
+import { SIM_DAY_TICKS } from './clock'
 
 import { sql, type SQL } from 'drizzle-orm'
 
@@ -813,18 +814,33 @@ export async function recentActionIds(db: Db, scope: Scope, n = 3): Promise<stri
 }
 
 /**
- * Seconds since this Sim last did or thought anything, or `null` if it never has.
+ * Game-tick delta between `nowTicks` and this Sim's last response to a RAW world event. NEGATIVE
+ * means the clock rewound (save reload) — the caller treats that as elapsed. NULL means no
+ * paceable history.
  *
- * Only outcomes the Sim LIVED count. A Sim that has been refused for six hours has not been
- * living, and throttling it further would pace it by our own bookkeeping.
+ * Two filters, one rule: what the Sim LIVED, and what the WORLD actually threw at it. A Sim
+ * refused for six hours has not been living, and pacing it by our own bookkeeping would throttle
+ * it further. And only rows that settled a real event pace anything (`event_id IS NOT NULL`) —
+ * **an act chain is paced from the event it answered, never from the act it ends on**: every hop
+ * after the first carries no event of its own, the finally dispatched act included, and none of
+ * them re-arm this clock. Anchoring on the committed act instead would let the length of our own
+ * tool loop set how often the world may interrupt the Sim, so a model that deliberates longer
+ * would live in a quieter world than one that answers at once — a bias, not a pace.
+ *
+ * Sim time, not wall time: tempo paces the life, and the life's only clock is the game's.
  */
-export async function secondsSinceLastDecision(db: Db, scope: Scope): Promise<number | null> {
+export async function ticksSinceLastDecision(
+  db: Db,
+  scope: Scope,
+  nowTicks: number
+): Promise<number | null> {
   const rows = await db.execute(sql`
-    SELECT extract(epoch FROM now() - max(ts))::float8 AS seconds FROM decision
-    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND ${lived}`)
-  const seconds = (rows[0] as { seconds: number | string | null } | undefined)?.seconds
-  if (seconds === null || seconds === undefined) return null
-  return Number(seconds)
+    SELECT ${nowTicks}::bigint - max(abs_ticks) AS delta FROM decision
+    WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]}
+      AND event_id IS NOT NULL AND abs_ticks IS NOT NULL AND ${lived}`)
+  const delta = (rows[0] as { delta: number | string | null } | undefined)?.delta
+  if (delta === null || delta === undefined) return null
+  return Number(delta)
 }
 
 /* ─── model calls: the per-hour cap and the lifetime spend ─────────────────── */
@@ -1005,7 +1021,6 @@ export interface ScheduleState {
   soulReflectionAtTicks: number
 }
 
-const SIM_DAY_TICKS = 2_160_000
 
 export type ScheduleLane = 'memory' | 'soul' | 'stage'
 export type SchedulePhase = 'generate' | 'await_memory' | 'stage_summary'
