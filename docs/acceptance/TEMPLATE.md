@@ -81,6 +81,20 @@ Life action dispatch UUID / status:
 Native affordance dispatch UUID:  
 Screenshots/log/SQL evidence:
 
+## Recipe picker answered without a window
+
+- [ ] The cooking pick returned `opened` with readable recipe names.
+- [ ] No picker window appeared on screen and the clock did not pause by itself.
+- [ ] The chosen row settled `acted` and the Sim cooked that exact dish.
+- [ ] Exactly one `queue_idle` arrived on completion, naming the row's dispatch.
+- [ ] The `opened` hop recorded no completed action; the row's decision names the real dish.
+- [ ] A dish the game shows as unavailable was absent from the offered menu.
+
+Picker dispatch UUID / status:  
+Row dispatch UUID / status / dish:  
+`queue_idle` event ID:  
+Screenshots/log/SQL evidence:
+
 ## Dynamic affordances
 
 | Source | Label | Target identity | Action ID/hash | Dispatch/result evidence |

@@ -415,8 +415,8 @@ brings it back exactly as it was.
 There is deliberately no `db:down`. `docker compose down` **removes** the container — the named
 volume survives, so no data is lost, but the container disappearing looks indistinguishable from
 a destroyed database, and it is far too easy to read `down` as the opposite of `up`. The only
-destructive command is `bun run db:reset`, which says what it does.
-`bun run db:reset` destroys the volume and rebuilds from migrations; that is unrecoverable and
+destructive command is `bun run db:destroy`, which says what it does.
+`bun run db:destroy` destroys the volume and rebuilds from migrations; that is unrecoverable and
 deletes every recorded run.
 
 ---

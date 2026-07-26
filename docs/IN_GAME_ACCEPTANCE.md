@@ -98,6 +98,29 @@ safe affordance can be selected without damaging the save, execute it and retain
 The captured menu entry must include its label, target identity, action ID/hash, and source. A fixed
 allowlist, selected-Sim lookup, or nearby-object-only result fails the run.
 
+### 7. A recipe picker is answered without a window
+
+"Cook…" runs the interaction and opens a picker window; the mod reads its rows instead and never
+lets the window appear. This observation proves that on the target build.
+
+- Direct the Sim to a stove or fridge and let the agent pick the cooking entry. Capture the
+  `/tools/result` for that pick: its status must be `opened`, and the returned menu must list
+  READABLE recipe names (not `Choice 1`, not a raw class name).
+- **No window may appear on screen at any point**, and the game clock must not pause by itself.
+  A modal that appears — even briefly — fails the run.
+- Let the agent pick one recipe. That dispatch must settle `acted`, the Sim must actually start
+  cooking that exact dish, and exactly one `queue_idle` must arrive when the cooking finishes,
+  naming the row's dispatch.
+- Confirm the record tells the truth: the `opened` hop must carry no completed action, and the
+  row's decision must name the dish the Sim really cooked.
+- Repeat once with an unaffordable or unavailable dish visible in the game's own window: it must
+  NOT appear in the menu the agent was offered.
+
+Picker dispatch UUID / status:  
+Row dispatch UUID / status / dish:  
+`queue_idle` event ID:  
+Screenshots/log/SQL evidence:
+
 ## Evidence queries
 
 Adapt the identifiers from the evidence file; do not omit tenant/player/Sim scoping.

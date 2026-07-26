@@ -215,8 +215,8 @@ station's "Resume") that live nowhere in `_super_affordances` are no longer invi
 nearby options come the **always-available tools** the Sim carries regardless of the room (see below).
 Everything is tested against the Sim with `sim.test_super_affordance`
 ([`available_actions.py`](../sims4_ai_mod/ai_sim_mod/available_actions.py)); the AI chooses with a
-single tool — `act(action_id)` — whose enum *is* the current menu, so it can only pick what the game
-offers right now. `available_actions_health` reports `partial` with an exact reason when the *nearby*
+single tool — `act(action_id, label, reason)` — whose enum *is* the current menu (by the short
+per-menu reference each line carries, §9), so it can only pick what the game offers right now. `available_actions_health` reports `partial` with an exact reason when the *nearby*
 scan hits its cap, so "nearest, not everything" is never mistaken for "all there is".
 
 ### Always-available tools
@@ -349,8 +349,9 @@ The control plane never contacts the game; every exchange is started by the mod.
    request, and the parked turn resumed so the model sees what happened.
 6. **Records** every outcome the Sim lived through (§7–§8).
 
-`safeActCalls` is the final gate: it drops any id the model named that was not on the menu it was
-given, and caps the turn to one action (§9).
+`safeActCalls` is the final gate: it drops any reference the model named that was not on the menu it
+was given, refuses one whose echoed label belongs to a different line, and caps the turn to one
+action (§9).
 
 ```mermaid
 flowchart TD
@@ -390,6 +391,18 @@ That one rule covers every case:
   with an earlier action. The leaf is then the act, and if the body *was* busy it preempts (§10).
 - **The pick was instant, or failed / never started.** Nothing occupies the body, so the next menu
   comes back the same way, with the outcome recorded so RECENT LIFE (§5) shows a `[failed]`.
+- **A picker opens** (Cook ▶ *which recipe*, Hire ▶ *which service*). Some choices are not a pie
+  sub-menu at all: the engine runs the interaction and puts a **window** on screen expecting a row
+  to be chosen. There is no player to choose, and no engine timeout, so a dispatched picker would
+  park a modal nobody can answer. Instead the rows are **read without ever showing the window** and
+  come back as the pick's result, exactly like a sub-menu — same `opened` status, same continuation,
+  same menu. Choosing a row then runs the engine's own row-runner, which calls the picker's own
+  selection handler with that row — the identical path the window's OK button takes. Rows are
+  ordinary menu entries, so the safety denylist and `safeActCalls` filter a recipe exactly as they
+  filter any affordance. Only enabled rows are offered: the engine folds skill, funds and
+  ingredients into that one flag, so an unaffordable dish is never on the menu. A picker whose
+  choices cannot be answered, or that offers nothing, is **refused** — never dispatched, because
+  for those the engine's own default is the hang.
 - **A slow action runs** (clean the dishes, cook the meal). This is the only case that *dispatched*
   something, so the response is a bare acknowledgment with **no menu** — nothing to pick, so the agent
   waits. When it finishes and the Sim goes idle, `queue_idle(caused_by)` delivers the fresh menu:
@@ -450,7 +463,7 @@ in a fixed order:
 | 4 | WHERE YOU ARE | the room/area you are in and the **map** of the place — its rooms, areas and their notable contents — so you have a layout, not just what's in reach (§3) |
 | 5 | MEMORIES | the compressed older past — recent life-stage summaries + this stage's period notes (§5) |
 | 6 | RECENT LIFE | this period's decisions (since the last reflection), in the Sim's own voice (§5) |
-| 7 | ACTION MENU | what's nearest (the full pie menu) + the always-available **phone**, and the places you can **go** (§3) |
+| 7 | ACTION MENU | what's nearest (the full pie menu) + the always-available **phone**, and the places you can **go** (§3) — **grouped by the surface** each is reached through (phone / carrying / here / go / life), each line named by the two-character reference the agent answers with (§9) |
 | 8 | EVENT | **last, always** — closest to the generation boundary. A turn that is the *consequence* of a prior action is framed as one — "you finished taking a shower — what now?" — carried by `caused_by` |
 
 Identity is stated once, up top, so the model spends attention on "what should I do" not "who am I".
@@ -469,6 +482,18 @@ player-directed Sim is not living its own life, so that would be a corrupted arm
 not one of its arms. A test asserts a forbidden-word list across every prompt the code authors. It
 cannot police text the *game* supplies: an interaction's own name reaches the model as the game wrote
 it.
+
+**The operator's clock is part of that invisibility: pause, resume and fast-forward do not exist for
+the agent.** A person's life has no pause button, so none of the three may ever surface as an event,
+a prompt line, or an EVENT framing — the agent's only time is the sim clock (`sim_day` / `sim_hour`),
+and a paused world is *experienced as nothing*: no time passes, nothing happens, no turn marks the
+gap. The machinery already enforces this from both ends — `game_speed` is consumed by the gates
+**above** the model call (a fast-forwarded event is refused before any prompt exists, §6) and never
+rendered by the prompt builder; the mod emits no clock events (a pause is not an affordance, and the
+event-bus salience set carries no clock members); and tempo measured in **sim time** (§6) makes the
+invisibility literal — a frozen clock schedules nothing, so there is no repeated identical prompt for
+the agent to notice, the déjà vu a wall-clock heartbeat would have produced. The forbidden-word test
+pins the vocabulary (`paused`, `unpause`, `fast-forward`, `game speed`) in every code-authored layer.
 
 ## 5. Memory: a narrated present, compressed into a remembered past
 
@@ -561,7 +586,7 @@ design** — each one below was a real defect once.
 | 1 | scope has a real `player_id` + `sim_id` | **400 at the parse boundary, nothing recorded** — one strict envelope (§1), so a scopeless event is a malformed request, not a decision outcome |
 | 2 | the key's tenant owns this Sim | **403, nothing recorded** |
 | 3 | `status = enabled` (else a human is playing the Sim) | **no record — left completely alone** |
-| 4 | **tempo** — `min_response_interval_s` (pulse) since the last response; and a heartbeat that arrived while the Sim was not idle | **unrecorded noop — no row** |
+| 4 | **tempo** — `min_response_interval_sim_min` (pulse, in **sim-minutes on the Sim's own clock**) since the last response **to a raw world event**; and a heartbeat that arrived while the Sim was not idle | **unrecorded noop — no row, and no admission claimed** |
 | 5 | — *`trace.begin()`* — | *from here on, everything is recorded* |
 | 6 | on lot | `off_lot` |
 | 7 | `game_speed <= 1` | `fast_forward` |
@@ -580,7 +605,7 @@ rate exhaustion does not end the turn — it **falls through to the survival fal
 dead noop, so the Sim keeps living even when we cannot ask the model. When the fallback runs, a loop guard refuses
 the same action after `max_consecutive` in a row so a stuck need cannot pin the Sim to one act.
 
-Two things about the order are load-bearing:
+Three things about the order are load-bearing:
 
 - **Ownership before the record, everything else after.** An ownership refusal is an authentication
   failure, not a decision outcome. Recording it would let anyone holding *any* valid key inject rows
@@ -591,6 +616,36 @@ Two things about the order are load-bearing:
   storing them would let the world hook's flood on a busy lot masquerade as decisions the Sim made.
   The tempo gate paces *responses*, not paid calls: `max_llm_calls_per_hour` already caps spend; this
   is the different question of whether a person would plausibly react to six things in one second.
+- **Tempo paces raw events; a continuation of the agent's own act chain is not an event.** A
+  drill-down hop — a pick that opened a sub-menu and dispatched nothing — is the middle of ONE
+  deliberate act, delivered on `/v1/tools/result` (§2), and must never wait on the pulse. Two
+  consequences carry that rule. The tempo gate runs *above the ingress claim* (`tempoRefusal`,
+  invoked by the ingress layer before `claimIngress`): the admitted request is the currency a
+  parked chain resumes on, and a throttled background event that claimed it anyway would sever the
+  chain mid drill-down and re-pace the Sim to one hop per interval. And the clock it reads counts
+  only decisions that settled a real event: **a chain is paced from the event it answered, never
+  from the act it ends on** — every resumed hop, the finally dispatched act included, is recorded
+  with no event of its own and never re-arms the gate, because otherwise the length of our own
+  tool loop would set how often the world may interrupt the Sim, and a model that deliberates
+  longer would live in a quieter world than one that answers at once. A chained hop skips tempo
+  and *only* tempo: `MAX_TOOL_HOPS`, the per-hour call cap, budget, deadline and the lease still
+  bind every hop. The mod holds its own routine emissions while one deliberate turn is in flight
+  for the same reason — every admitted publication revokes the request already in flight; the hold
+  lapses only once that turn stops *proving* it is still settling, never merely for taking long.
+  Urgent events still preempt, and `queue_idle` still bypasses everything.
+- **Tempo runs on the Sim's clock, and it is the only life-pacing knob that ever did otherwise.**
+  The pulse is measured in **sim-minutes** (1,500 `abs_ticks` each — EA's own constant, ~1.5 real
+  seconds at normal speed) against the last event-settling row's `abs_ticks`, never against wall
+  time. That completes a clean split the reflection intervals (§5, sim-days) already started:
+  **life pacing runs on the game's clock; spend caps** (`max_llm_calls_per_hour`, the USD budget)
+  **run on ours** — two clocks, each fit for exactly one job. Three consequences fall out for
+  free. A **paused world schedules nothing**: the delta stops growing, so at most one call
+  survives a pause and the frozen world stops being billed — and, with §4's invisibility rule,
+  the pause leaves no repeated-identical-prompt déjà vu for the agent to notice. A **backward
+  clock jump is a save reload**: the delta goes negative and the gate treats the interval as
+  elapsed — the restored timeline has genuinely waited, and pacing it from a future the reload
+  undid would freeze the Sim. And an event that **carries no clock cannot be paced** — it passes,
+  because tempo is pacing, not a spend cap, and the per-hour cap still binds it.
 
 A dedupe key the mod did not supply is derived once, for every event type:
 `${type}:${sim}:${sim_day}:${sim_hour}`. There is no per-type table, because there is no longer any
@@ -601,6 +656,16 @@ such thing as a known event type. It is never keyed on `event_id` — the mod re
 [`schema.ts`](../packages/db/schema.ts) is the canonical definition; `packages/db/drizzle/` holds the
 generated migrations, which are never hand-written. Connection is postgres.js through Drizzle
 ([`client.ts`](../packages/db/client.ts)); every query that matters is hand-written SQL.
+
+**Migrations are append-only, and a database is never disposable.** A schema change adds the *next*
+migration (`bun run db:generate`); the existing ones are never regenerated, squashed, renamed or
+deleted, because the migration list *is* the record of how every database — including one holding a
+Sim's whole life — reaches the current schema. Editing that history silently strands anything already
+migrated, and the damage is invisible until a real save is on the line. This replaces an earlier
+convention that re-emitted a single baseline and reset both databases: honest while the tables were
+empty, unusable the moment a life is worth keeping. The only command that destroys data is
+`db:destroy`, which is named to be hard to type by accident and belongs to no routine flow. A change
+that cannot be expressed as a forward migration is a change to reconsider, not to force.
 
 **One schema, twenty tables, one write mode.** Everything lives in `public` — fifteen tables of ours
 plus better-auth's five (`auth_*`). There is no `sim.*` / `research.*` split, no operational-versus-
@@ -621,7 +686,7 @@ analytical divide, and no surrogate bridge between them. Three rules replace all
 | Table | Purpose |
 |---|---|
 | `player` | binds one install's `player_id` permanently to the first tenant that presented it (§9) |
-| `sim` | the complete singleton state of one driven Sim: identity, tenancy, the control-epoch fence, the human-chosen model/budget/tempo, and the memory/soul/stage clock — including the two **independent reflection intervals** (§5) |
+| `sim` | the complete singleton state of one driven Sim: identity, tenancy, the control-epoch fence, the human-chosen model/budget/tempo (**sim-minutes**, §6), and the memory/soul/stage clock — including the two **independent reflection intervals** (§5) |
 | `capture_session` | one zone session per player, **at most one active**, with a monotonic ordinal so a stale session reads as superseded; inactive rows are permanent tombstones |
 | `mod_request` | the exactly-once transport receipt: claim the immutable body, or **replay the exact committed response** — what makes an ambiguous delivery safe rather than double-acted |
 | `parked_turn` | the durable half-finished turn parked across the dispatch/result round trip (§2) |
@@ -740,8 +805,29 @@ the game affords, including death, debug, cheat and mod-admin interactions. Two 
 1. `isBlocked()` withholds dangerous/debug/cheat/mod-admin affordances from the menu — label regex,
    compacted brand stems (`wicked`, `mccc`, `basemental`…), category substrings, plus any per-Sim
    extra patterns.
-2. `safeActCalls()` drops any `action_id` the model returns that was not on the menu it was given.
-   Shaping the menu alone is insufficient — models name ids they were never offered.
+2. `safeActCalls()` drops any `action_id` the model returns that was not on the menu it was given,
+   and `interpretActArgs()` refuses one whose `label` names a different line. Shaping the menu alone
+   is insufficient — models name actions they were never offered.
+
+**The gate reads a menu-scoped reference and a label echo.** A line prints as `[a3] Chat — Bella`,
+and the `act` enum is `a0`, `a1`, … — two characters, minted per menu in the order the lines print
+(`menuRefs`, one walk shared by the renderer, the enum and the gate). The 64-hex id never reaches
+the model at all: it stays on the wire, in `decision`, in recency/dedupe/loop-guard and in the mod's
+own resolver, and `interpretActArgs` resolves the pair back to it before anything is dispatched. It
+was costing ~37 tokens **twice** per decision — once on its line, once in the enum — for an
+unguessability the gate never relied on.
+
+*Why that is exactly as closed as the hash was.* The strength here is **set membership**, not
+secrecy: `safeActCalls` builds its set from the `actions` array, and `interpretActArgs` resolves
+against **the same array that was rendered** — one array, built once in `body-decision.ts` and
+handed to the renderer, the tool and the gate inside a single call frame. A set of references is as
+closed as a set of hashes; everything outside it is refused either way, and a reference means
+nothing in any other menu. What a short reference *does* change is where a slip lands: a typo'd
+hash resolved to nothing, a typo'd reference lands on a live neighbour. That is what the required
+**echo** closes: the agent copies back everything the line printed after the brackets, object
+included (`Chat — Bella`, not `Chat`), because a label alone does not name a line — a menu offers
+"Chat" once per Sim it can reach. A reference and words that were never printed on one line are not
+a choice anyone was offered, and the turn is a `rejected_action`, never an act.
 
 `safeActCalls` also **caps the model to exactly one action per turn**. A body does one thing at a
 time, and nothing downstream can undo a second dispatch: two acts meant the Sim was told to cook and
@@ -770,7 +856,7 @@ until a human picks a model and presses start.
 | Path | Role |
 |---|---|
 | [`lib/decide.ts`](../apps/control-plane/lib/decide.ts) | the decision path: wire schema, gates, drive layer, model layer |
-| [`lib/actions.ts`](../apps/control-plane/lib/actions.ts) | dynamic action space, denylist, `safeActCalls`, drive-fallback need-utility scoring |
+| [`lib/actions.ts`](../apps/control-plane/lib/actions.ts) | dynamic action space, denylist, the grouped menu and its per-menu references, `safeActCalls`, drive-fallback need-utility scoring |
 | [`lib/prompts.ts`](../apps/control-plane/lib/prompts.ts) | the layered prompt |
 | [`lib/recent-life.ts`](../apps/control-plane/lib/recent-life.ts) | RECENT LIFE — the current period's narrated decision chain from `decision` |
 | [`lib/memories.ts`](../apps/control-plane/lib/memories.ts) | the compressed past — period + life-stage memory selectors and rendering |
@@ -782,7 +868,9 @@ until a human picks a model and presses start.
 | [`lib/life.ts`](../apps/control-plane/lib/life.ts) | the read-only Sim-life query layer behind the timeline — ownership proved in SQL, exact-string totals, a strict column allowlist (§7) |
 | [`app/api/v1/`](../apps/control-plane/app/api/v1) | the mod-facing endpoints — deliberately thin |
 | `app/(control)/` | the browser UI — `/sims` and `/settings` |
-| `app/(control)/sims/[householdId]/[simId]/` | the Sim-life timeline — household view, the life page (grid · minimap · turn list · memory rail), and the turn panel |
+| `app/(control)/sims/` | the roster — every household, its Sims as cards, each configured in place |
+| `app/(control)/sims/[householdId]/[simId]/` | one Sim's life, in two tabs — info (totals · minimap · memory rail) and turns (day grid · turn list · the `?turn=` panel beside it) |
+| [`components/sims/`](../apps/control-plane/components/sims) | the per-Sim controls — configure / start / stop, mounted by both the roster card and the life page |
 
 **Database** (`packages/db/`)
 
@@ -846,7 +934,28 @@ Sim lives in the control plane, not in the console.
 | `GET /v1/status` | what `ai.status` prints in-game; scoped by `?player_id=&sim_id=` |
 
 Everything except `/v1/health` requires `X-API-Key`. The browser UI uses a separate, session-
-authenticated surface under `/api/control/*` (`sims`, `settings`, `keys`).
+authenticated surface under `/api/control/*` (`sims`, `settings`, `keys`, `models`, `mod`).
+
+### One refusal envelope on `/api/control/*`
+
+Every refusal on the control surface is the same shape, built by the one owner in
+`lib/control-api.ts`:
+
+```json
+{ "error": { "code": "SIM_RUNNING", "message": "Stop the Sim before removing its model.",
+             "hint": "optional — the next step a person can take",
+             "detail": "optional — machine-readable specifics, never prose" } }
+```
+
+`code` is for the program, `message` is a sentence written to be shown to a person, and successes
+use `Response.json` directly because the platform already owns that.
+
+The rule exists because this envelope has exactly **one reader** — `components/sims/mutate.ts` —
+and a second shape would either reach the user as `[object Object]` or force that reader to carry
+a fallback for both. A reader that tolerates two shapes is one that has stopped noticing when
+either is wrong. The absent-session refusal in particular is spelled **once**
+(`notSignedIn()`); it was previously hand-written at eight call sites and had already drifted into
+two body shapes and three different sentences for the identical condition.
 
 Registration is deliberately split from the event path: events only fire for Sims the game will let
 us act for, so registering there meant an unselected Sim never appeared in the control plane, could

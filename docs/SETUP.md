@@ -345,7 +345,8 @@ Everything runs **from the repo root**.
 | `bun run db:up` / `db:stop` | start / stop PostgreSQL. `db:stop` is a pause: the container and your data both survive, and `db:up` brings it back |
 | `bun run db:migrate` | apply migrations |
 | `bun run db:generate` | generate a migration from schema changes — **never hand-write one** |
-| `bun run db:reset` | destroy the volume and rebuild from scratch |
+| `bun run db:generate` | **append** a migration for a schema change — never regenerate or squash the existing ones |
+| `bun run db:destroy` | **destroys all data**: drops the volume and rebuilds from migrations. Not part of any routine flow |
 | `bun run db:test:reset` | validate, recreate, and migrate only the explicit `SIMS4AI_TEST_DATABASE_URL` target |
 | `bun run db:studio` | Drizzle Studio |
 | `bun run dev` | dev server on 8765 |
