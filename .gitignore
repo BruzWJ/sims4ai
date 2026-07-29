@@ -35,3 +35,4 @@ node_modules/
 out/
 *.tsbuildinfo
 bun.lock
+*/next-env.d.ts

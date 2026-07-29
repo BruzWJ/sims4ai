@@ -138,11 +138,11 @@ test-ts4:  ## Run only the in-game (.ts4script) tests
 
 .PHONY: lint
 lint:  ## Ruff check (no fixes)
-	$(PY) ruff check tests sims4_ai_mod
+	bun run mod:lint
 
 .PHONY: lint-fix
 lint-fix:  ## Ruff check + auto-fix
-	$(PY) ruff check --fix tests sims4_ai_mod
+	bun run mod:lint --fix
 
 .PHONY: format
 format:  ## Ruff format (in-place)

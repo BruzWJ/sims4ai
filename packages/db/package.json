@@ -3,9 +3,6 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "exports": {
-    ".": "./index.ts"
-  },
   "scripts": {
     "generate": "drizzle-kit generate",
     "migrate": "drizzle-kit migrate",
@@ -17,6 +14,5 @@
   },
   "devDependencies": {
     "drizzle-kit": "^0.31.0"
-  },
-  "main": "./index.ts"
+  }
 }
