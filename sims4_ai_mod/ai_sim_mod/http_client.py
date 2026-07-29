@@ -99,7 +99,7 @@ def freeze_body(body):
     return json.dumps(body).encode("utf-8")
 
 
-def _request(method, path, data=None, timeout=None):
+def _request(method, path, data=None):
     url = _base_url() + path
     headers = {
         "User-Agent": config.USER_AGENT,
@@ -114,7 +114,7 @@ def _request(method, path, data=None, timeout=None):
     # The autonomy paths, and only these: they are the ones worth retrying, and the ones a
     # retry must not outlive — so one condition governs both the deadline and the retry.
     bounded = path in ("/v1/events", "/v1/chat")
-    request_timeout = timeout if timeout is not None else config.TIMEOUT_S
+    request_timeout = config.TIMEOUT_S
     deadline = time.monotonic() + request_timeout if bounded else None
     last_transport = None
     attempt = 0

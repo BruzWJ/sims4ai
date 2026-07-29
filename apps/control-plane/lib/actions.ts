@@ -9,28 +9,28 @@ import {
   type DynamicActionScoreOptions,
 } from './dynamic-actions'
 import {
-  lifeActionsSchema,
-  prepareLifeActions,
-} from './life-actions'
-import {
   actionDescriptor,
   actionIdSchema,
   type ActionDescriptor,
   type ActionHealth,
   type ActionSource,
 } from './action-descriptor'
+import { dialogActionsSchema } from './dialog-actions'
 import { asRecord } from './json'
 import { wireUuidSchema } from './wire'
 
 /** Owner contracts remain separate until this neutral wire integration boundary. */
 export const availableActionsSchema = z.strictObject({
+  // The owner set is a CROSS-PROCESS contract: the mod's `available_actions._OWNERS` and this
+  // object must name the same three, or every event is refused as a malformed envelope. Adding an
+  // owner on one side only is exactly how that happened once.
+  dialog: dialogActionsSchema,
   dynamic: dynamicActionsSchema,
-  life: lifeActionsSchema,
 })
 export type AvailableActions = z.infer<typeof availableActionsSchema>
 export type AvailableAction = ActionDescriptor
 
-export interface PreparedAvailableActions {
+interface PreparedAvailableActions {
   actions: AvailableAction[]
   fallback: AvailableAction | null
   health: 'ready' | 'partial' | 'unavailable'
@@ -76,7 +76,7 @@ export interface GroupableAction {
 }
 
 /** One heading and the actions under it, ready to print. */
-export interface ActionSection<T> {
+interface ActionSection<T> {
   /** The object the section sits on. Only the room needs one: elsewhere the surface IS the object. */
   target: string
   /** The game's own root-resolved category, '' when the affordance tunes none. */
@@ -86,15 +86,19 @@ export interface ActionSection<T> {
   actions: T[]
 }
 
-export interface ActionGroup<T> {
+interface ActionGroup<T> {
   source: string
   /** The exact line printed above the group: the surface, and what it is FOR. */
   heading: string
   sections: ActionSection<T>[]
 }
 
-/** Nearest first: what is on you, then what is in the room, then what costs a walk or a panel. */
-const SOURCE_ORDER = ['phone', 'carrying', 'here', 'go', 'life'] as const
+/**
+ * Nearest first: a choice already being asked of you, then what is on you, then the room, then
+ * what costs a walk. A standing window is first because it is the only thing that is modal —
+ * while one is open it is the whole menu anyway.
+ */
+const SOURCE_ORDER = ['dialog', 'phone', 'carrying', 'here', 'go'] as const
 
 function sourceRank(source: string): number {
   const rank = SOURCE_ORDER.indexOf(source as ActionSource)
@@ -112,10 +116,9 @@ const SOURCE_HEADING: Record<ActionSource, string> = {
   carrying: 'CARRYING — already in your hands and pockets',
   here: 'HERE — in the room with you; you walk over and use it',
   go: 'GO — somewhere else on the map; the walk itself takes time',
-  life: 'LIFE — your own records: rewards, clubs, calendar, inventory',
+  dialog: 'BEING ASKED — a choice already in front of you, waiting on an answer',
 }
 
-export const ACTION_MENU_HEADER = '=== WHAT YOU CAN DO RIGHT NOW ==='
 
 function sourceHeading(source: string): string {
   return Object.hasOwn(SOURCE_HEADING, source)
@@ -141,39 +144,28 @@ function sectionHeading(target: string, category: string): string {
  * ALONE does not name a line — a menu offers "Chat" once per Sim it can reach and "Travel" once
  * per lot — and an echo that cannot tell two lines apart cannot catch a slip between them (§9).
  */
-function menuWords(action: GroupableAction, heading: string): string {
-  const named = action.target === ''
-    || heading.toLowerCase().includes(action.target.toLowerCase())
-  return `${action.label}${named ? '' : ` — ${action.target}`}`
-}
-
+/**
+ * What one option is CALLED to the agent — and it must stand on its own.
+ *
+ * This used to drop the object whenever the section heading already named it, which was right
+ * when the menu was printed with its headings above the lines. The options now live in the tool's
+ * enum: a flat list of strings with no headings anywhere near them. Suppressing the object there
+ * hands the agent "Cook Hot Dogs" with no way to know WHICH grill, and collapses the same
+ * affordance on two objects into one value it cannot choose between.
+ */
 /** Case and punctuation are the agent's to get wrong when it copies a line back; words are not. */
 function spelling(words: string): string {
   return words.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
 }
 
-const REF_LETTERS = 'abcdefghijklmnopqrstuvwxyz'
-
-/**
- * The reference the menu prints for its nth line: `a0`…`a9`, `b0`… — two characters, never more
- * until `z9`, after which the letter block simply grows (`aa0`…) so a longer menu still names every
- * line exactly once.
- */
-function refAt(index: number): string {
-  const letters: string[] = []
-  for (let block = Math.floor(index / 10); block >= 0; block = Math.floor(block / 26) - 1) {
-    letters.unshift(REF_LETTERS.charAt(block % 26))
-  }
-  return `${letters.join('')}${index % 10}`
+function menuWords(action: GroupableAction): string {
+  // A target that only repeats the label names nothing extra, and printing it anyway produced
+  // "Francisco Orozco — Francisco Orozco" and "object_tvWallHIGH2x1_01 — object_tvWallHIGH2x1_01"
+  // in live turns: the same words twice, which reads as two things when it is one.
+  const named = action.target === '' || spelling(action.target) === spelling(action.label)
+  return named ? action.label : `${action.label} — ${action.target}`
 }
 
-/** One printed line: the reference the agent names it by, its words, and the action it means. */
-export interface MenuAction<T> {
-  ref: string
-  /** Exactly what the line printed after the reference — the agent echoes it, the gate reads it. */
-  words: string
-  action: T
-}
 
 /**
  * Group one flat menu the way a player sees it, so the prompt and the panel can never diverge.
@@ -227,7 +219,11 @@ export function groupActions<T extends GroupableAction>(
 export function offeredActions(actionMenu: unknown): GroupableAction[] {
   const menu = asRecord(actionMenu)
   if (menu === null) return []
-  return ['dynamic', 'life'].flatMap((branch) => {
+  // Every branch a RECORDED menu can carry, which is not the same set the mod emits today.
+  // `life` was a live owner until it was deleted for offering an infant five parties it could not
+  // host; turns recorded before that still have the branch, and the timeline must still render
+  // them. This is reading the historical record, not tolerating two live shapes.
+  return ['dialog', 'dynamic', 'life'].flatMap((branch) => {
     const entries = asRecord(menu[branch])?.['entries']
     return (Array.isArray(entries) ? entries : [])
       .map((entry) => offeredAction(entry, branch))
@@ -249,61 +245,24 @@ function offeredAction(value: unknown, branch: string): GroupableAction | null {
   }
 }
 
-/**
- * The one walk of the grouped menu: the lines it prints, and the reference each line carries.
- *
- * Both come out of the same loop, so the reference on a line and the action that line describes
- * cannot drift apart — there is no second traversal to keep in step.
- */
-function menuEntries<T extends GroupableAction>(
-  actions: readonly T[],
-): { lines: string[]; refs: MenuAction<T>[] } {
-  const lines: string[] = []
-  const refs: MenuAction<T>[] = []
-  for (const group of groupActions(actions)) {
-    lines.push(group.heading)
-    for (const section of group.sections) {
-      if (section.heading !== '') lines.push(section.heading)
-      for (const action of section.actions) {
-        const ref = refAt(refs.length)
-        const words = menuWords(action, section.heading)
-        refs.push({ ref, words, action })
-        lines.push(`[${ref}] ${words}`)
-      }
-    }
-  }
-  return { lines, refs }
-}
-
-/**
- * What this menu's references mean — read by the renderer, the tool's enum AND the gate.
- *
- * Menu-scoped, never descriptor-scoped: the same action is `a3` in one menu and `b1` in the next.
- * That costs nothing, because a reference only ever has to survive from the menu the agent read to
- * the answer it gave back, and the pure function that mints it is applied to the one `actions`
- * array all three share (§9).
- */
-export function menuRefs<T extends GroupableAction>(actions: readonly T[]): MenuAction<T>[] {
-  return menuEntries(actions).refs
-}
-
 /** Rendering needs no more than grouping does, so the panel can print a recorded menu verbatim. */
+/**
+ * What the prompt says about reach — which is now almost nothing.
+ *
+ * The options themselves live in the tool (`buildActTool`), where they are the only values the
+ * model may choose. Printing them here as well made the prompt carry a second copy of the same
+ * list purely as a legend for two-character handles, and that legend WAS the reason the agent had
+ * to be taught to copy lines back. All that is left is the honest caveat when the scan came back
+ * degraded, because a tool schema has nowhere to say "and some of this is missing".
+ */
 export function formatActionMenu(
-  actions: readonly GroupableAction[],
+  _actions: readonly GroupableAction[],
   health: 'ready' | 'partial' | 'unavailable',
 ): string {
-  const lines: string[] = []
-  if (actions.length > 0) {
-    lines.push('', ACTION_MENU_HEADER, ...menuEntries(actions).lines)
-    lines.push('Pick ONE with act(action_id=…, label=…) copied from its line, '
-      + 'or do nothing if none fits.')
-  }
-  if (health !== 'ready') {
-    lines.push('', health === 'unavailable'
-      ? 'Your immediate choices are unavailable right now.'
-      : 'Some immediate choices may be missing.')
-  }
-  return lines.join('\n')
+  if (health === 'ready') return ''
+  return health === 'unavailable'
+    ? '\nNothing around you is within reach just now.'
+    : '\nSome of what is around you is out of reach just now.'
 }
 
 export function combinedActionHealth(
@@ -316,7 +275,7 @@ export function combinedActionHealth(
 }
 
 export function hasAvailableActions(actions: AvailableActions): boolean {
-  return actions.dynamic.entries.length > 0 || actions.life.entries.length > 0
+  return actions.dynamic.entries.length > 0 || actions.dialog.entries.length > 0
 }
 
 /** All a denylist decision reads, and all every enumeration source has in common. */
@@ -352,7 +311,7 @@ export function isBlocked(
  * Branches are screened by iteration, never by name, so a source added to the wire contract later
  * is filtered by construction — there is no per-source call to forget.
  */
-export function screenAvailableActions(
+function screenAvailableActions(
   available: AvailableActions,
   blockedPatterns: readonly string[],
 ): { screened: AvailableActions; blocked: number } {
@@ -383,12 +342,14 @@ export function prepareAvailableActions(
   const fallback = bestAction(screened.dynamic.entries, needs, options)
   return {
     actions: [
+      // A standing window first: it is modal, so when it has entries it is the whole menu anyway,
+      // and motive ranking has no business reordering an answer the game is waiting on.
+      ...screened.dialog.entries.map(actionDescriptor),
       ...prepareDynamicActions(screened.dynamic.entries, needs, options),
-      ...prepareLifeActions(screened.life.entries),
     ],
     fallback: fallback === null ? null : actionDescriptor(fallback),
-    health: combinedActionHealth(available.dynamic.health, available.life.health),
-    unavailableReasons: [available.dynamic.health, available.life.health]
+    health: combinedActionHealth(available.dynamic.health, available.dialog.health),
+    unavailableReasons: [available.dynamic.health, available.dialog.health]
       .filter((ownerHealth) => ownerHealth.status === 'unavailable')
       .flatMap((ownerHealth) => ownerHealth.reasons),
     blocked,
@@ -400,27 +361,28 @@ export function buildActTool(actions: readonly AvailableAction[]) {
   return {
     name: 'act',
     description:
-      'Do one thing from the list of what you can do right now. Copy the action_id in brackets at ' +
-      'the start of its line, and everything printed after them on that same line — a pair taken ' +
-      'from two different lines is dropped, and nothing happens. If nothing fits, do not call ' +
-      'this tool.',
+      'Do one thing that is within your reach. Some of these are a thing you pick up, use or say; '
+      + 'others open into what that thing offers, and opening one costs you nothing and no time. '
+      + 'If nothing fits, do not call this at all.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action_id: { type: 'string', enum: menuRefs(actions).map((entry) => entry.ref) },
-        label: {
-          type: 'string',
-          description: 'Everything printed after the brackets on that line, copied exactly.',
-        },
+        // THE OPTIONS ARE HERE, not in a list the model has to cross-reference. They used to be
+        // two-character handles — `a0`, `b1` — which meant nothing on their own, so the prompt had
+        // to carry a printed legend mapping handle to thing, and the model had to copy the thing
+        // back so a drifted handle could be caught. Naming the thing itself makes all of that
+        // unnecessary: there is no handle to drift, and a value that is not on this list cannot be
+        // chosen at all.
+        doing: { type: 'string', enum: menuOptions(actions).map((option) => option.words) },
         reason: {
           type: 'string',
           description:
-            'One sentence, present tense, in your own voice — what you want and why, e.g. ' +
-            '"want to watch tv because I\'m bored". No menu labels, clocks, or technical jargon.',
+            'One sentence, present tense, in your own voice — what you want and why, e.g. '
+            + '"want to watch tv because I\'m bored". No clocks, no technical words.',
         },
       },
-      required: ['action_id', 'label', 'reason'],
+      required: ['doing', 'reason'],
     },
   } as const
 }
@@ -436,15 +398,15 @@ export function safeActCalls<T extends CandidateToolCall>(
   calls: readonly T[],
   actions: readonly AvailableAction[],
 ): T[] {
-  const offered = new Set(menuRefs(actions).map((entry) => entry.ref))
+  const offered = new Set(menuOptions(actions).map((option) => spelling(option.words)))
   return calls
     .filter((call) => call.name === 'act'
-      && typeof call.args?.['action_id'] === 'string'
-      && offered.has(call.args['action_id']))
+      && typeof call.args?.['doing'] === 'string'
+      && offered.has(spelling(call.args['doing'])))
     .slice(0, 1)
 }
 
-export type ActionSelection =
+type ActionSelection =
   | { kind: 'selected'; id: string; label: string; reason: string }
   | { kind: 'rejected'; reason: string }
   | { kind: 'malformed'; error: string }
@@ -458,25 +420,52 @@ export type ActionSelection =
  * own opaque id, which is what the record, recency, dedupe and the mod's own resolvers all key on;
  * the reference never leaves this menu.
  */
+/**
+ * Every option this menu offers, each named by the thing it is.
+ *
+ * Uniqueness matters: two Sims both offer "Chat", so a value carries what it acts on. Built from
+ * the ONE actions array the tool schema, the gate and the researcher's view all share, so the set
+ * the model may choose from and the set the server will accept cannot disagree.
+ */
+export function menuOptions<T extends GroupableAction>(
+  actions: readonly T[],
+): { words: string; action: T }[] {
+  const options: { words: string; action: T }[] = []
+  const taken = new Set<string>()
+  for (const group of groupActions(actions)) {
+    for (const section of group.sections) {
+      for (const action of section.actions) {
+        let words = menuWords(action)
+        if (taken.has(spelling(words))) {
+          // Two things that read identically are still two things; the surface separates them.
+          const qualified = `${words} (${group.source})`
+          words = taken.has(spelling(qualified)) ? `${qualified} ${options.length}` : qualified
+        }
+        taken.add(spelling(words))
+        options.push({ words, action })
+      }
+    }
+  }
+  return options
+}
+
 export function interpretActArgs(
   value: unknown,
   actions: readonly AvailableAction[],
 ): ActionSelection {
   const args = asRecord(value) ?? {}
-  const ref = args['action_id']
-  if (typeof ref !== 'string' || ref === '' || ref !== ref.trim()) {
-    return { kind: 'malformed', error: 'act call missing action_id' }
-  }
-  const echo = typeof args['label'] === 'string' ? args['label'].trim() : ''
-  if (echo === '') return { kind: 'malformed', error: 'act call missing the label it read' }
+  const doing = typeof args['doing'] === 'string' ? args['doing'].trim() : ''
+  if (doing === '') return { kind: 'malformed', error: 'act call missing what it is doing' }
   const reason = typeof args['reason'] === 'string' ? args['reason'].trim() : ''
   if (reason === '') return { kind: 'malformed', error: 'act call missing authored reason' }
-  if (Object.keys(args).length !== 3 || !Object.hasOwn(args, 'action_id')
-      || !Object.hasOwn(args, 'label') || !Object.hasOwn(args, 'reason')) {
+  if (Object.keys(args).length !== 2
+      || !Object.hasOwn(args, 'doing') || !Object.hasOwn(args, 'reason')) {
     return { kind: 'malformed', error: 'act call has invalid arguments' }
   }
-  const line = menuRefs(actions).find((entry) => entry.ref === ref)
-  return line === undefined || spelling(line.words) !== spelling(echo)
+  // The value IS the identity, so there is nothing to cross-check it against — a thing that was
+  // never offered simply is not here.
+  const chosen = menuOptions(actions).find((option) => spelling(option.words) === spelling(doing))
+  return chosen === undefined
     ? { kind: 'rejected', reason }
-    : { kind: 'selected', id: line.action.id, label: line.action.label, reason }
+    : { kind: 'selected', id: chosen.action.id, label: chosen.action.label, reason }
 }

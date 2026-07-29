@@ -466,7 +466,7 @@ export interface TurnRow {
   hasLlm: boolean
 }
 
-export interface ListTurnsOptions {
+interface ListTurnsOptions {
   /**
    * Keyset anchor (decision.id). EXCLUSIVE: the next page starts strictly past it, never overlaps.
    * Paging is one-directional by design — returning to a newer page is the browser Back button,
@@ -552,7 +552,7 @@ export async function listTurns(
 
 /* ─── Q8 + Q9: the full turn ───────────────────────────────────────────────── */
 
-export interface TurnDecision {
+interface TurnDecision {
   id: string
   playerId: string
   simId: string
@@ -570,7 +570,7 @@ export interface TurnDecision {
   simHour: number | null
 }
 
-export interface TurnGameEvent {
+interface TurnGameEvent {
   type: string
   dedupeKey: string | null
   onLot: boolean

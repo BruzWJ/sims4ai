@@ -1,7 +1,7 @@
 import { asRecord } from './json'
 
 /** The small, browser-safe slice of OpenRouter's model catalog used by the picker. */
-export interface OpenRouterModelOption {
+interface OpenRouterModelOption {
   id: string
   name: string
 }

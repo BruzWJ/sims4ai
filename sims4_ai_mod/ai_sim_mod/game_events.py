@@ -33,23 +33,63 @@ from . import driven, event_hooks, game_thread, sim_context
 
 _log = logging.getLogger("sims4ai.game_events")
 
-# Life-meaningful STATE events. Interactions are deliberately EXCLUDED — the world hook owns those,
-# and re-registering InteractionComplete here would double every act. Members are named directly
-# from the target-build TestEvent DynamicEnum; if any required member is absent, the complete bus is
-# invalid for that zone and no partial subscription remains. This is a salience filter over the
-# game's OWN vocabulary, not an invented catalogue.
-SALIENCE_EVENTS = (
-    "BuffBeganEvent", "BuffEndedEvent", "MoodChange",
-    "SkillValueChange", "SkillLevelChange", "TraitAddEvent", "TraitRemoveEvent",
-    "RelationshipChanged", "AddRelationshipBit", "RemoveRelationshipBit",
-    "CareerEvent", "CareerPromoted", "WorkdayComplete", "WorkdayStart",
-    "WhimCompleted", "AspirationChanged", "MilestoneCompleted", "MainSituationGoalComplete",
-    "SituationStarted", "SituationEnded", "FestivalStarted",
-    "ReadyToAge", "AgedUp", "SimDeathTypeSet", "OffspringCreated", "HouseholdChanged",
-    "ItemCrafted", "OnInventoryChanged", "BillsDelivered", "SimoleonsEarned", "BucksEarned",
-    "ObjectStateChange", "StatValueUpdate", "UtilityStatusChanged", "LoudNoise",
-    "SeasonChanged", "SeasonChangedNoSim",
-)
+# WHAT WE SUBSCRIBE TO: everything this build emits, minus what another owner already carries.
+#
+# This used to be a hand-written tuple of 36 names. The shipped build has 159 TestEvent members, so
+# 77% of the game's own vocabulary reached the mod and stopped there — including MoneyLoot and
+# OnLootMoneyChange, i.e. the Sim could find money and never notice. Worse, a curated list is
+# invisible to every future pack by construction, which contradicts the one rule this system has
+# (ARCHITECTURE.md 3: "no catalogue of event types ... read live from the game's own vocabulary").
+#
+# The exclusions below are STRUCTURAL, not a taste list. Each names a reason that stays true for
+# members nobody has seen yet, which is what makes this survive a pack.
+
+# The world hook already fires for every interaction; re-registering these would double every act.
+_OWNED_BY_THE_WORLD_HOOK = ("Interaction",)
+
+# The HUMAN'S client, not the Sim's life: a panel the player opened, a button they pressed. A Sim
+# cannot perceive a UI, and forwarding one would put the game's interface in its head.
+_THE_OPERATORS_SCREEN = ("UI", "Ui")
+
+# Bus machinery: sentinels and bookkeeping ticks that are not things that happen to anybody.
+_MACHINERY = frozenset((
+    "Invalid",
+    "UpdateAllEvent",
+    "UpdateObjectiveData",
+    "TestTotalTime",
+    "TestedGameOptionChanged",
+    "LoadingScreenLifted",
+    "OnBuildBuyReset",
+    "OnExitBuildBuy",
+    "ExitedPhotoMode",
+    "HouseholdSplitPanelClosed",
+    "LiveEventStatesProcessed",
+))
+
+
+def salience_members(test_event):
+    """Every member of this build's TestEvent that is a thing that happens to a Sim.
+
+    Enumerated from the enum itself, so a pack that adds an event needs no code change here.
+    """
+    names = []
+    for name in dir(test_event):
+        if not name or not name[0].isupper():
+            continue
+        if name.startswith(_OWNED_BY_THE_WORLD_HOOK) or name.startswith(_THE_OPERATORS_SCREEN):
+            continue
+        if name in _MACHINERY:
+            continue
+        try:
+            member = getattr(test_event, name)
+        except Exception:
+            continue
+        # A member carries its own name; a nested class or helper does not.
+        if getattr(member, "name", None) is None:
+            continue
+        names.append(name)
+    return tuple(sorted(names))
+
 
 _UNSERIALIZABLE = object()
 _JS_MAX_SAFE_INTEGER = 9007199254740991
@@ -58,6 +98,7 @@ _JS_MAX_SAFE_INTEGER = 9007199254740991
 def _fresh_health(zone_generation):
     return {
         "zone_generation": zone_generation,
+        "subscribed_members": [],
         "missing_members": [],
         "counters": {"handled": 0, "emitted": 0, "filtered": 0},
         "errors": [],
@@ -105,8 +146,7 @@ def health(zone_generation=None):
             "zone_generation": _health["zone_generation"],
             "installed": installed,
             "healthy": installed and not _health["missing_members"] and not _health["errors"],
-            "required_members": list(SALIENCE_EVENTS),
-            "registered_members": list(SALIENCE_EVENTS) if installed else [],
+            "subscribed_members": list(_health["subscribed_members"]) if installed else [],
             "missing_members": list(_health["missing_members"]),
             "counters": dict(_health["counters"]),
             "errors": [dict(item) for item in _health["errors"]],
@@ -116,9 +156,8 @@ def health(zone_generation=None):
             "zone_generation": zone_generation,
             "installed": False,
             "healthy": False,
-            "required_members": list(SALIENCE_EVENTS),
-            "registered_members": [],
-            "missing_members": list(SALIENCE_EVENTS),
+            "subscribed_members": [],
+            "missing_members": [],
             "counters": {"handled": 0, "emitted": 0, "filtered": 0},
             "errors": [{
                 "stage": "generation_fence",
@@ -282,13 +321,12 @@ class _EventSink:
             _log.warning("[Sims4AI] game_events: handler failed for %s: %s", event, e)
 
 
-def _registered_names(manager, sink, members):
-    names = []
-    for index, name in enumerate(SALIENCE_EVENTS):
-        member = members[index]
-        if manager.is_registered_for_event(sink, member):
-            names.append(name)
-    return names
+def _registered_names(manager, sink, names, members):
+    return [
+        name
+        for name, member in zip(names, members)
+        if manager.is_registered_for_event(sink, member)
+    ]
 
 
 def _rollback(manager, sink, members, zone_generation, stage):
@@ -337,19 +375,15 @@ def install(zone_generation=None):
         _log.warning("[Sims4AI] game_events: services.get_event_manager() returned None")
         return False
 
-    missing = [name for name in SALIENCE_EVENTS if not hasattr(TestEvent, name)]
-    if missing:
-        with _STATE_LOCK:
-            if _health_matches(zone_generation):
-                _health["missing_members"] = list(missing)
-        for name in missing:
-            _record_error(zone_generation, "resolve_member", "required TestEvent member missing", name)
-        _log.warning(
-            "[Sims4AI] game_events: missing required TestEvent members: %s", ", ".join(missing),
-        )
+    # Whatever THIS build emits. There is no required list to be missing from: a member that does
+    # not exist here simply is not part of this build's vocabulary, which is a fact about the
+    # install, not a fault in it.
+    names = salience_members(TestEvent)
+    if not names:
+        _record_error(zone_generation, "resolve_member", "TestEvent exposes no usable members")
+        _log.warning("[Sims4AI] game_events: TestEvent exposes no usable members")
         return False
-
-    members = tuple(getattr(TestEvent, name) for name in SALIENCE_EVENTS)
+    members = tuple(getattr(TestEvent, name) for name in names)
     sink = _EventSink(zone_generation)
     try:
         # Canonical EA EventManagerService contract. There are no aliases, reflective method
@@ -364,16 +398,16 @@ def install(zone_generation=None):
         return False
 
     try:
-        registered_names = _registered_names(em, sink, members)
+        registered_names = _registered_names(em, sink, names, members)
     except Exception as e:
         _rollback(em, sink, members, zone_generation, "rollback_unverifiable_registration")
         _record_error(zone_generation, "verify_registration", e)
         _log.warning("[Sims4AI] game_events: could not verify registration: %s", e)
         return False
 
-    if registered_names != list(SALIENCE_EVENTS):
+    if registered_names != list(names):
         registered_set = set(registered_names)
-        missing = [name for name in SALIENCE_EVENTS if name not in registered_set]
+        missing = [name for name in names if name not in registered_set]
         _rollback(em, sink, members, zone_generation, "rollback_incomplete_registration")
         with _STATE_LOCK:
             if _health_matches(zone_generation):
@@ -387,7 +421,7 @@ def install(zone_generation=None):
 
     with _STATE_LOCK:
         if _health_matches(zone_generation):
-            _health["missing_members"] = []
+            _health["subscribed_members"] = list(names)
             _registration = (zone_generation, em, sink, members)
     _log.info("[Sims4AI] game_events: subscribed to %d game events", len(members))
     return True

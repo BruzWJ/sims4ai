@@ -310,10 +310,9 @@ def cmd_status(_connection=None):
             "healthy" if local_health.get("healthy") else "UNHEALTHY"
         ))
         state_bus = (local_health.get("components") or {}).get("state_bus") or {}
-        lines.append("  state bus: %s (%s/%s events)" % (
+        lines.append("  state bus: %s (%s events)" % (
             "ok" if state_bus.get("healthy") else "FAIL",
-            len(state_bus.get("registered_members") or ()),
-            len(state_bus.get("required_members") or ()),
+            len(state_bus.get("subscribed_members") or ()),
         ))
         for entry in st["chain"]:
             if entry["healthy"]:

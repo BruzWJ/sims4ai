@@ -1,24 +1,40 @@
 /**
- * L3 — the turn panel, the reason this whole surface exists: what the model was OFFERED, what it
- * ASKED for, and what actually RAN, then the prompt, the reasoning, the raw reply, and the per-
- * attempt accounting. It only ever RENDERS the heavy columns `getTurn` already fetched — it issues
- * no query of its own, so the column allowlist that keeps the list route cheap is never at risk.
+ * L3 — the turn panel: what the Sim said, what it did, and then every piece of machinery that
+ * produced it. It only ever RENDERS the heavy columns `getTurn` already fetched — it issues no query
+ * of its own, so the column allowlist that keeps the list query cheap is never at risk.
  *
- * Ordered by what a researcher asks first: the verdict, then the evidence (offered/asked/ran), then
- * the inputs (perception, reasoning, reply, prompt), then the accounting. Heavy text sits inside
- * native `<details>` so it is collapsed by default and needs no client JavaScript to expand.
+ * ─── ORDER: THE ACCOUNT FIRST, THE MACHINERY AFTER ──────────────────────────
+ * Two halves, separated by a labelled rule.
+ *
+ *   THE ACCOUNT — what happened, in terms a person reads: the Sim's own words, the verdict, what
+ *   woke it, what it perceived, how it reasoned. Short, and it answers "what did this Sim just do
+ *   and why" without a click.
+ *
+ *   THE MACHINERY — the evidence you scroll to when you doubt the account, compact first: the reply
+ *   as it arrived, the per-attempt accounting, the prompt as it was sent, and last the raw action
+ *   menu, which is by far the longest thing here (thirty-odd affordances under six headings) and so
+ *   folds behind one `<details>`.
+ *
+ * The menu used to sit fourth, above the perception, the reasoning, the reply and the accounting, so
+ * everything a person actually reads was either squeezed above it or stranded a long scroll below it.
+ * Nothing is summarised away by the move: the counts, the health flags and any action the model named
+ * that was never offered all stay in the open, outside the fold.
+ *
+ * ─── AND NOTHING IS SAID TWICE ──────────────────────────────────────────────
+ * The quote, the verdict and the reply are three views of one round trip, so each one shows only what
+ * the others cannot. `decision.description` IS the reply's `reason` (act path) or its prose (decide
+ * path), and `action_label` is the label it echoed — so §1 owns the words, §2 owns the settled result,
+ * and §6 shows what settlement DROPPED: every call the model made rather than only the one that ran,
+ * and the exact stored bytes.
+ *
+ * Heavy text sits inside native `<details>` so it is collapsed by default and needs no client
+ * JavaScript to expand.
  */
 import Link from 'next/link'
 
-import {
-  ACTION_MENU_HEADER, groupActions, offeredActions, type GroupableAction,
-} from '../../lib/actions'
+import { groupActions, offeredActions, type GroupableAction } from '../../lib/actions'
 import { asRecord } from '../../lib/json'
 import type { TurnDetail, TurnLlmCall } from '../../lib/life'
-import {
-  CHARACTER_SHEET_HEADER, EVENT_HEADER, LIVE_STATE_HEADER, MEMORIES_HEADER,
-  RECENT_LIFE_HEADER, WHERE_HEADER,
-} from '../../lib/prompts'
 import { Badge } from '../ui/badge'
 import { absoluteUtc, costLabel, groupDigits, simClock } from './format'
 import { DispatchStatusPill, OutcomeBadge, outcomeMeta } from './outcome'
@@ -41,20 +57,123 @@ export function TurnPanel({
 }) {
   return (
     <div className="flex flex-col gap-5">
-      <WhatWokeIt householdId={householdId} simId={simId} params={params} turn={turn} siblingId={siblingId} />
-      <Verdict turn={turn} />
+      {/* The account. `InItsOwnWords` renders nothing for an outcome that authored no reason, so a
+          refusal simply opens on its verdict rather than on an empty quote. */}
       <InItsOwnWords turn={turn} />
-      <OfferedAskedRan turn={turn} />
+      <Verdict turn={turn} />
+      <WhatWokeIt householdId={householdId} simId={simId} params={params} turn={turn} siblingId={siblingId} />
       <WhatItPerceived turn={turn} />
       <Reasoning turn={turn} />
+
+      <MachineryRule />
+
+      {/* The machinery, compact first: the reply is a handful of rows, the accounting a grid of
+          numbers, and the prompt and the menu are the two long ones. */}
       <RawReply turn={turn} />
-      <PromptByLayer turn={turn} />
       <Attempts turn={turn} />
+      <PromptByLayer turn={turn} />
+      <OfferedAskedRan turn={turn} />
     </div>
   )
 }
 
-/* ─── §1 what woke it ────────────────────────────────────────────────────────── */
+/** Where the human account of the turn ends and the raw evidence begins. */
+function MachineryRule() {
+  return (
+    <div className="flex items-center gap-3 pt-1">
+      <span className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+        Machinery
+      </span>
+      <span className="h-px flex-1 bg-border" />
+      <span className="text-[11px] text-muted-foreground">
+        the reply, the accounting, the prompt, the menu
+      </span>
+    </div>
+  )
+}
+
+/* ─── §1 in its own words ────────────────────────────────────────────────── */
+
+function InItsOwnWords({ turn }: { turn: TurnDetail }) {
+  const { decision } = turn
+  const narrates = outcomeMeta(decision.outcome).narrates
+  // `drive` has no authored reason; render nothing synthetic to fill it (ARCHITECTURE §5).
+  if (!narrates || decision.description === null) {
+    if (decision.outcome === 'drive') {
+      return (
+        <Section title="In its own words">
+          <p className="text-sm text-muted-foreground italic">
+            Autopilot — a survival drive chose this. There is no authored reason.
+          </p>
+        </Section>
+      )
+    }
+    return null
+  }
+  // Prose the model wrote ALONGSIDE the call — rendered only when the quote is not already it.
+  const aside = asideProse(turn)
+  return (
+    <Section title="In its own words">
+      <blockquote className="border-l-2 border-primary/40 pl-3 text-lg leading-snug text-foreground">
+        “{decision.description}”
+      </blockquote>
+      {aside !== null && (
+        <p
+          className="mt-2 text-sm whitespace-pre-wrap text-muted-foreground"
+          title="Text the reply carried next to its tool call. Settlement keeps the reason, not this."
+        >
+          {aside}
+        </p>
+      )}
+    </Section>
+  )
+}
+
+/**
+ * The reply's `text` field, and ONLY when it is not the quote above it.
+ *
+ * The quote is `decision.description`, and which part of the reply that is depends on the path: the
+ * act path stores the tool call's `reason` (agent.ts), the decide path stores the prose reply itself
+ * (decide.ts). So on a whole class of turns the prose and the reason are the same sentence, and
+ * printing both — as the old "raw reply" section did, right under this quote — showed it twice.
+ */
+function asideProse(turn: TurnDetail): string | null {
+  const reply = turn.llmCalls.at(-1)?.responseText ?? null
+  const text = reply === null ? null : parseReply(reply)?.text?.trim() ?? null
+  if (text === null || text === '') return null
+  return text === (turn.decision.description ?? '').trim() ? null : text
+}
+
+/* ─── §2 the verdict ─────────────────────────────────────────────────────── */
+
+function Verdict({ turn }: { turn: TurnDetail }) {
+  const { decision } = turn
+  return (
+    <Section title="The verdict">
+      <div className="flex flex-wrap items-center gap-2">
+        <OutcomeBadge outcome={decision.outcome} />
+        {decision.actionLabel !== null && <span className="font-medium">{decision.actionLabel}</span>}
+        {decision.status !== null && <DispatchStatusPill status={decision.status} />}
+        {decision.latencyMs > 0 && (
+          <span className="text-xs text-muted-foreground">{Math.round(decision.latencyMs)} ms (whole request)</span>
+        )}
+      </div>
+      {decision.status === 'opened' && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          <span className="font-medium text-foreground">opened</span> means it drilled into its own
+          choices and ran nothing — the action id and label were stripped at settlement.
+        </p>
+      )}
+      {decision.error !== null && (
+        <p className="mt-2 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive">
+          {decision.error}
+        </p>
+      )}
+    </Section>
+  )
+}
+
+/* ─── §3 what woke it ────────────────────────────────────────────────────── */
 
 function WhatWokeIt({
   householdId,
@@ -124,161 +243,7 @@ function WhatWokeIt({
   )
 }
 
-/* ─── §2 the verdict ─────────────────────────────────────────────────────────── */
-
-function Verdict({ turn }: { turn: TurnDetail }) {
-  const { decision } = turn
-  return (
-    <Section title="The verdict">
-      <div className="flex flex-wrap items-center gap-2">
-        <OutcomeBadge outcome={decision.outcome} />
-        {decision.actionLabel !== null && <span className="font-medium">{decision.actionLabel}</span>}
-        {decision.status !== null && <DispatchStatusPill status={decision.status} />}
-        {decision.latencyMs > 0 && (
-          <span className="text-xs text-muted-foreground">{Math.round(decision.latencyMs)} ms (whole request)</span>
-        )}
-      </div>
-      {decision.status === 'opened' && (
-        <p className="mt-2 text-xs text-muted-foreground">
-          <span className="font-medium text-foreground">opened</span> means it drilled into its own
-          choices and ran nothing — the action id and label were stripped at settlement.
-        </p>
-      )}
-      {decision.error !== null && (
-        <p className="mt-2 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive">
-          {decision.error}
-        </p>
-      )}
-    </Section>
-  )
-}
-
-/* ─── §3 in its own words ────────────────────────────────────────────────────── */
-
-function InItsOwnWords({ turn }: { turn: TurnDetail }) {
-  const { decision } = turn
-  const narrates = outcomeMeta(decision.outcome).narrates
-  // `drive` has no authored reason; render nothing synthetic to fill it (ARCHITECTURE §5).
-  if (!narrates || decision.description === null) {
-    if (decision.outcome === 'drive') {
-      return (
-        <Section title="In its own words">
-          <p className="text-sm text-muted-foreground italic">
-            Autopilot — a survival drive chose this. There is no authored reason.
-          </p>
-        </Section>
-      )
-    }
-    return null
-  }
-  return (
-    <Section title="In its own words">
-      <blockquote className="border-l-2 border-primary/40 pl-3 text-lg leading-snug text-foreground">
-        “{decision.description}”
-      </blockquote>
-    </Section>
-  )
-}
-
-/* ─── §4 offered vs asked vs ran ─────────────────────────────────────────────── */
-
-/**
- * The offered menu under the very same headings the prompt used — one `groupActions` call, one set
- * of heading strings, so what a researcher reads here is the structure the model read there.
- */
-export function OfferedActionGroups({
-  offered,
-  askedLabels,
-  ran,
-}: {
-  offered: readonly GroupableAction[]
-  /** What the model echoed back — the menu reference it used was scoped to the screened menu. */
-  askedLabels: ReadonlySet<string>
-  ran: string | null
-}) {
-  return (
-    <div className="flex flex-col gap-3">
-      {groupActions(offered).map((group) => (
-        <div key={group.source} className="flex flex-col gap-1">
-          <p className="text-xs font-medium text-foreground">{group.heading}</p>
-          {group.sections.map((section) => (
-            <div key={`${section.target}\n${section.category}`} className="flex flex-col gap-1">
-              {section.heading !== '' && (
-                <p className="text-[11px] text-muted-foreground">{section.heading}</p>
-              )}
-              <ul className="flex flex-col divide-y divide-border/60 overflow-hidden rounded-lg border text-sm">
-                {section.actions.map((action) => (
-                  <li key={action.id} className="flex items-center gap-2 px-3 py-1.5">
-                    <span className="min-w-0 flex-1 truncate">{action.label}</span>
-                    {/* The room's object is already in the heading; every other surface names it here. */}
-                    {section.target === '' && action.target !== '' && (
-                      <span className="hidden shrink-0 text-[11px] text-muted-foreground sm:inline">{action.target}</span>
-                    )}
-                    <span className="hidden font-mono text-[10px] text-muted-foreground sm:inline">{shortId(action.id)}</span>
-                    {askedLabels.has(action.label) && <Badge variant="secondary" title="The model named this action.">asked</Badge>}
-                    {action.id === ran && <Badge variant="default" title="This action executed.">ran</Badge>}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ))}
-        </div>
-      ))}
-    </div>
-  )
-}
-
-function OfferedAskedRan({ turn }: { turn: TurnDetail }) {
-  const offered = offeredActions(turn.event?.actionMenu)
-  const asked = askedActionLabels(turn.llmCalls)
-  const ran = turn.decision.actionId
-  const offeredLabels = new Set(offered.map((o) => o.label))
-  const health = extractActionsHealth(turn.event?.actionsHealth)
-
-  // Actions the model named that were never in the offered menu — hallucinated or stripped.
-  const askedNotOffered = [...asked].filter((label) => !offeredLabels.has(label))
-
-  return (
-    <Section title="Offered vs asked vs ran" subtitle="the raw game menu, what the model named, and what actually executed">
-      {health.length > 0 && (
-        <div className="mb-2 flex flex-wrap gap-2">
-          {health.map((h) => (
-            <Badge key={h.source} variant={h.status === 'ready' ? 'outline' : 'destructive'} title={h.reasons.join(' · ') || undefined}>
-              {h.source}: {h.status}
-            </Badge>
-          ))}
-        </div>
-      )}
-      {offered.length === 0 && askedNotOffered.length === 0 ? (
-        <p className="text-sm text-muted-foreground">The game offered no actions this turn.</p>
-      ) : (
-        <div className="flex flex-col gap-3">
-          <OfferedActionGroups offered={offered} askedLabels={asked} ran={ran} />
-          {askedNotOffered.length > 0 && (
-            <ul className="flex flex-col divide-y divide-border/60 overflow-hidden rounded-lg border text-sm">
-              {askedNotOffered.map((label) => (
-                <li key={label} className="flex items-center gap-2 px-3 py-1.5">
-                  <Badge variant="destructive" className="shrink-0 text-[10px]">not offered</Badge>
-                  <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground line-through">{label}</span>
-                  <Badge variant="destructive" title="Named by the model but never in the offered menu — hallucinated, or stripped by the safety layer before dispatch.">
-                    asked · dropped
-                  </Badge>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
-      <p className="mt-2 text-[11px] text-muted-foreground">
-        The menu is the RAW pre-denylist set the game produced. The screened set the model actually
-        saw — and the [reference] it answered with, which is numbered within that screened set — is
-        in the prompt&apos;s ACTION MENU layer below.
-      </p>
-    </Section>
-  )
-}
-
-/* ─── §5 what it perceived ───────────────────────────────────────────────────── */
+/* ─── §4 what it perceived ───────────────────────────────────────────────── */
 
 function WhatItPerceived({ turn }: { turn: TurnDetail }) {
   const ctx = asRecord(turn.event?.simContext)
@@ -352,7 +317,7 @@ function NeedBar({ name, value }: { name: string; value: number | null }) {
   )
 }
 
-/* ─── §6 reasoning ───────────────────────────────────────────────────────────── */
+/* ─── §5 reasoning ───────────────────────────────────────────────────────── */
 
 function Reasoning({ turn }: { turn: TurnDetail }) {
   const reasoning = turn.llmCalls.map((c) => c.reasoningText).find((t) => t !== null && t.trim() !== '')
@@ -369,76 +334,74 @@ function Reasoning({ turn }: { turn: TurnDetail }) {
   )
 }
 
-/* ─── §7 the raw reply ───────────────────────────────────────────────────────── */
+/* ─── §6 the reply, verbatim ─────────────────────────────────────────────── */
 
+/**
+ * The reply AS IT ARRIVED — and deliberately only the parts of it that nothing above already says.
+ *
+ * This section used to print the prose and then a badge per tool call reading
+ * `act(action_id · label)`. Both were restatements: the prose is the quote at the top of the panel
+ * (`decision.description` IS the reply's `reason`, or on the decide path its prose), and the label is
+ * the verdict's action. A reader comparing the three could not tell whether they were three facts or
+ * one fact three times.
+ *
+ * What is genuinely only here: EVERY call the model made rather than only the one that settled, which
+ * of them the turn actually dispatched, and the exact bytes stored in `response_text`.
+ */
 function RawReply({ turn }: { turn: TurnDetail }) {
-  // The settled attempt's reply is the last one; show it as its two parts.
+  // The settled attempt's reply is the last one.
   const last = turn.llmCalls.at(-1)
   if (last === undefined || last.responseText === null) return null
   const parsed = parseReply(last.responseText)
-  return (
-    <Section title="The raw reply">
-      {parsed === null ? (
-        <pre className="overflow-x-auto rounded-lg border px-3 py-2 text-xs whitespace-pre-wrap">{last.responseText}</pre>
-      ) : (
-        <div className="flex flex-col gap-3">
-          {parsed.text === null ? (
-            <p className="text-xs text-muted-foreground italic">
-              No prose — the model chose to act (a tool-call reply has null text).
-            </p>
-          ) : (
-            <p className="text-sm whitespace-pre-wrap">{parsed.text}</p>
-          )}
-          {parsed.toolCalls.length > 0 && (
-            <div className="flex flex-wrap gap-2">
-              {parsed.toolCalls.map((tc, i) => (
-                <Badge key={i} variant="secondary" className="font-mono" title={JSON.stringify(tc.args)}>
-                  {tc.name}({tc.named ?? '…'})
-                </Badge>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-    </Section>
-  )
-}
-
-/* ─── §8 the prompt, by layer ────────────────────────────────────────────────── */
-
-const DEFAULT_OPEN = new Set<string>([MEMORIES_HEADER, RECENT_LIFE_HEADER, EVENT_HEADER])
-
-function PromptByLayer({ turn }: { turn: TurnDetail }) {
-  const promptText = turn.llmCalls.map((c) => c.promptText).find((t) => t !== null)
-  if (promptText === undefined || promptText === null) return null
-  const sections = splitPromptLayers(promptText)
+  const ran = turn.decision.actionId
 
   return (
-    <Section title="The prompt, by layer" subtitle="split on the exact header strings the prompt builder emits">
-      <div className="flex flex-col gap-1.5">
-        {sections.map((s, i) => (
-          <details key={i} open={s.header !== null && DEFAULT_OPEN.has(s.header)} className="rounded-lg border">
-            <summary className="cursor-pointer list-none px-3 py-2 font-mono text-xs text-muted-foreground hover:bg-muted/40">
-              {s.header ?? 'preamble'}
-            </summary>
-            <div className="border-t">
-              {s.header === CHARACTER_SHEET_HEADER && (
-                <p className="border-b bg-muted/30 px-3 py-1.5 text-[11px] text-muted-foreground">
-                  This section contains the soul verbatim — the GROUND TRUTH for what the Sim believed
-                  about itself then. The memory rail is a derived approximation; where they disagree,
-                  the prompt wins.
-                </p>
-              )}
-              <pre className="overflow-x-auto px-3 py-2 text-xs whitespace-pre-wrap">{s.body.trim()}</pre>
-            </div>
-          </details>
-        ))}
+    <Section title="The reply, verbatim" subtitle="what the model returned, before settlement read it">
+      <div className="flex flex-col gap-2">
+        {parsed !== null && parsed.toolCalls.length > 0 && (
+          <ul className="flex flex-col divide-y divide-border/60 overflow-hidden rounded-lg border">
+            {parsed.toolCalls.map((tc, i) => {
+              const dispatched = tc.actionId !== null && tc.actionId === ran
+              return (
+                <li key={i} className="flex items-center gap-2 px-3 py-1.5 text-xs">
+                  <span className="shrink-0 font-mono text-foreground">{tc.name}</span>
+                  <span className="min-w-0 flex-1 truncate text-muted-foreground">{tc.named ?? '…'}</span>
+                  {dispatched ? (
+                    <Badge variant="default" title="The call the verdict above settled on.">
+                      dispatched
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" title="Named in this reply, but not what the turn settled on — a second call, or one the safety layer stripped.">
+                      not dispatched
+                    </Badge>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        )}
+
+        {parsed !== null && parsed.text === null && (
+          <p className="text-xs text-muted-foreground italic">
+            No prose — the model chose to act, and a tool-call reply carries null text.
+          </p>
+        )}
+
+        {/* Unparseable replies are shown open: the raw text is then the only record there is. */}
+        <details className="rounded-lg border" open={parsed === null}>
+          <summary className="cursor-pointer list-none px-3 py-2 text-xs text-muted-foreground hover:bg-muted/40">
+            {parsed === null
+              ? 'Not the { text, tool_calls } shape — the stored text, raw'
+              : `The stored text, raw — ${groupDigits(String(last.responseText.length))} characters`}
+          </summary>
+          <pre className="overflow-x-auto border-t px-3 py-2 text-xs whitespace-pre-wrap">{last.responseText}</pre>
+        </details>
       </div>
     </Section>
   )
 }
 
-/* ─── §9 attempts and accounting ─────────────────────────────────────────────── */
+/* ─── §7 attempts and accounting ─────────────────────────────────────────── */
 
 function Attempts({ turn }: { turn: TurnDetail }) {
   if (turn.llmCalls.length === 0) {
@@ -517,6 +480,164 @@ function AttemptRow({ call, index, total }: { call: TurnLlmCall; index: number; 
   )
 }
 
+/* ─── §8 the prompt, by layer ────────────────────────────────────────────── */
+
+/** The standing self is collapsed by default; every turn of the conversation opens. */
+const STANDING_SELF = 'who it is, standing'
+
+function PromptByLayer({ turn }: { turn: TurnDetail }) {
+  const promptText = turn.llmCalls.map((c) => c.promptText).find((t) => t !== null)
+  if (promptText === undefined || promptText === null) return null
+  const sections = splitPromptLayers(promptText)
+
+  return (
+    <Section title="The prompt, as the model received it" subtitle="the standing self, then each turn in order">
+      <div className="flex flex-col gap-1.5">
+        {sections.map((s, i) => (
+          <details key={i} open={s.header !== STANDING_SELF} className="rounded-lg border">
+            <summary className="cursor-pointer list-none px-3 py-2 font-mono text-xs text-muted-foreground hover:bg-muted/40">
+              {s.header ?? 'preamble'}
+            </summary>
+            <div className="border-t">
+              {s.header === STANDING_SELF && (
+                <p className="border-b bg-muted/30 px-3 py-1.5 text-[11px] text-muted-foreground">
+                  This section contains the soul verbatim — the GROUND TRUTH for what the Sim believed
+                  about itself then. The memory rail is a derived approximation; where they disagree,
+                  the prompt wins.
+                </p>
+              )}
+              <pre className="overflow-x-auto px-3 py-2 text-xs whitespace-pre-wrap">{s.body.trim()}</pre>
+            </div>
+          </details>
+        ))}
+      </div>
+    </Section>
+  )
+}
+
+/* ─── §9 offered vs asked vs ran ─────────────────────────────────────────── */
+
+/**
+ * The offered menu under the very same headings the prompt used — one `groupActions` call, one set
+ * of heading strings, so what a researcher reads here is the structure the model read there.
+ */
+export function OfferedActionGroups({
+  offered,
+  askedLabels,
+  ran,
+}: {
+  offered: readonly GroupableAction[]
+  /** What the model echoed back — the menu reference it used was scoped to the screened menu. */
+  askedLabels: ReadonlySet<string>
+  ran: string | null
+}) {
+  return (
+    <div className="flex flex-col gap-3">
+      {groupActions(offered).map((group) => (
+        <div key={group.source} className="flex flex-col gap-1">
+          <p className="text-xs font-medium text-foreground">{group.heading}</p>
+          {group.sections.map((section) => (
+            <div key={`${section.target}\n${section.category}`} className="flex flex-col gap-1">
+              {section.heading !== '' && (
+                <p className="text-[11px] text-muted-foreground">{section.heading}</p>
+              )}
+              <ul className="flex flex-col divide-y divide-border/60 overflow-hidden rounded-lg border text-sm">
+                {section.actions.map((action) => (
+                  <li key={action.id} className="flex items-center gap-2 px-3 py-1.5">
+                    <span className="min-w-0 flex-1 truncate">{action.label}</span>
+                    {/* The room's object is already in the heading; every other surface names it here. */}
+                    {section.target === '' && action.target !== '' && (
+                      <span className="hidden shrink-0 text-[11px] text-muted-foreground sm:inline">{action.target}</span>
+                    )}
+                    <span className="hidden font-mono text-[10px] text-muted-foreground sm:inline">{shortId(action.id)}</span>
+                    {askedLabels.has(action.label) && <Badge variant="secondary" title="The model named this action.">asked</Badge>}
+                    {action.id === ran && <Badge variant="default" title="This action executed.">ran</Badge>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function OfferedAskedRan({ turn }: { turn: TurnDetail }) {
+  const offered = offeredActions(turn.event?.actionMenu)
+  const asked = askedActionLabels(turn.llmCalls)
+  const ran = turn.decision.actionId
+  const offeredLabels = new Set(offered.map((o) => o.label))
+  const health = extractActionsHealth(turn.event?.actionsHealth)
+
+  // Actions the model named that were never in the offered menu — hallucinated or stripped.
+  const askedNotOffered = [...asked].filter((label) => !offeredLabels.has(label))
+
+  return (
+    <Section title="Offered vs asked vs ran" subtitle="the raw game menu, what the model named, and what actually executed">
+      {health.length > 0 && (
+        <div className="mb-2 flex flex-wrap gap-2">
+          {health.map((h) => (
+            <Badge key={h.source} variant={h.status === 'ready' ? 'outline' : 'destructive'} title={h.reasons.join(' · ') || undefined}>
+              {h.source}: {h.status}
+            </Badge>
+          ))}
+        </div>
+      )}
+      {offered.length === 0 && askedNotOffered.length === 0 ? (
+        <p className="text-sm text-muted-foreground">The game offered no actions this turn.</p>
+      ) : (
+        <div className="flex flex-col gap-3">
+          {/* The shape of the menu, before the menu itself: how much was on offer, how much of it the
+              model named, whether anything ran. It is the part worth reading every time. */}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            <span><span className="font-mono text-foreground">{offered.length}</span> offered</span>
+            <span><span className="font-mono text-foreground">{asked.size}</span> asked</span>
+            <span><span className="font-mono text-foreground">{ran === null ? 0 : 1}</span> ran</span>
+          </div>
+
+          {/* Hallucinated asks stay OUT of the fold: an action the model named that the game never
+              offered is a finding, not a detail, and it must not need a click to be seen. */}
+          {askedNotOffered.length > 0 && (
+            <ul className="flex flex-col divide-y divide-border/60 overflow-hidden rounded-lg border text-sm">
+              {askedNotOffered.map((label) => (
+                <li key={label} className="flex items-center gap-2 px-3 py-1.5">
+                  <Badge variant="destructive" className="shrink-0 text-[10px]">not offered</Badge>
+                  <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground line-through">{label}</span>
+                  <Badge variant="destructive" title="Named by the model but never in the offered menu — hallucinated, or stripped by the safety layer before dispatch.">
+                    asked · dropped
+                  </Badge>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {/* Folded, because it is the single longest thing in the panel — thirty-odd rows under six
+              headings. Nothing is summarised away: the counts, the health flags and any action the
+              model named but was never offered are all above this line, in the open. Expanding gives
+              the same grouped list, byte for byte the headings the prompt used. */}
+          {offered.length > 0 && (
+            <details className="rounded-lg border">
+              <summary className="cursor-pointer list-none px-3 py-2 text-xs text-muted-foreground hover:bg-muted/40">
+                The raw menu, grouped the way the prompt grouped it — {offered.length}{' '}
+                {offered.length === 1 ? 'action' : 'actions'}
+              </summary>
+              <div className="border-t p-3">
+                <OfferedActionGroups offered={offered} askedLabels={asked} ran={ran} />
+              </div>
+            </details>
+          )}
+        </div>
+      )}
+      <p className="mt-2 text-[11px] text-muted-foreground">
+        The menu is the RAW pre-denylist set the game produced. The screened set the model actually
+        saw — and the [reference] it answered with, which is numbered within that screened set — is
+        in the prompt&apos;s ACTION MENU layer, in the section above this one.
+      </p>
+    </Section>
+  )
+}
+
 /* ─── section chrome + small parts ───────────────────────────────────────────── */
 
 function Section({
@@ -580,7 +701,14 @@ function extractActionsHealth(actionsHealth: unknown): { source: string; status:
 
 interface ParsedReply {
   text: string | null
-  toolCalls: { name: string; named: string | null; label: string | null; args: unknown }[]
+  toolCalls: {
+    name: string
+    named: string | null
+    /** The raw `action_id` arg — compared against `decision.action_id` to say which call dispatched. */
+    actionId: string | null
+    label: string | null
+    args: unknown
+  }[]
 }
 
 function parseReply(responseText: string): ParsedReply | null {
@@ -603,6 +731,7 @@ function parseReply(responseText: string): ParsedReply | null {
     return {
       name: c !== null && typeof c['name'] === 'string' ? c['name'] : 'call',
       named: named === '' ? null : named,
+      actionId: text('action_id'),
       label: text('label'),
       args: c?.['args'] ?? null,
     }
@@ -634,16 +763,14 @@ interface PromptSection {
   body: string
 }
 
-const PROMPT_HEADERS = [
-  CHARACTER_SHEET_HEADER, LIVE_STATE_HEADER, WHERE_HEADER, MEMORIES_HEADER,
-  RECENT_LIFE_HEADER, ACTION_MENU_HEADER, EVENT_HEADER,
-]
-
 /**
- * Split `prompt_text` into its layers on the exact header strings. In production the column is
- * `stableStringify({ system, messages })`; we split the `system` string (which carries every
- * context layer) and append the message contents (the EVENT / REFLECTION block). Anything that is
- * not that JSON shape (e.g. a test fixture) is returned as one raw section.
+ * Show `prompt_text` the way the model received it: the standing self, then each turn of the
+ * conversation in order.
+ *
+ * The column is `stableStringify({ system, messages })`, so the turns are already there — this
+ * reads the structure rather than hunting for header strings inside a flattened blob, which is
+ * what it used to do. Turns carry no headers now, and an archived turn whose text still contains
+ * them simply displays them inline. Anything that is not that JSON shape is shown raw.
  */
 function splitPromptLayers(promptText: string): PromptSection[] {
   let parsed: unknown
@@ -656,40 +783,20 @@ function splitPromptLayers(promptText: string): PromptSection[] {
   if (obj === null || typeof obj['system'] !== 'string') {
     return [{ header: null, body: promptText }]
   }
-  let combined = obj['system']
+  const sections: PromptSection[] = [{ header: 'who it is, standing', body: obj['system'] }]
   if (Array.isArray(obj['messages'])) {
+    let turn = 0
     for (const m of obj['messages']) {
       const mr = asRecord(m)
-      if (mr !== null && typeof mr['content'] === 'string') combined += `\n${mr['content']}`
+      if (mr === null || typeof mr['content'] !== 'string') continue
+      turn += 1
+      const role = mr['role'] === 'assistant' ? 'the Sim' : 'what reached it'
+      sections.push({ header: `${turn}. ${role}`, body: mr['content'] })
     }
   }
-  return sectionsByHeaders(combined, PROMPT_HEADERS)
+  return sections
 }
 
-function sectionsByHeaders(text: string, headers: string[]): PromptSection[] {
-  const found = headers
-    .map((h) => ({ h, i: text.indexOf(h) }))
-    .filter((x) => x.i >= 0)
-    .sort((a, b) => a.i - b.i)
-  if (found.length === 0) return [{ header: null, body: text }]
-
-  const out: PromptSection[] = []
-  if (found[0]!.i > 0) {
-    const pre = text.slice(0, found[0]!.i).trim()
-    if (pre !== '') out.push({ header: null, body: pre })
-  }
-  for (let k = 0; k < found.length; k += 1) {
-    const start = found[k]!.i
-    const end = k + 1 < found.length ? found[k + 1]!.i : text.length
-    const segment = text.slice(start, end)
-    const nl = segment.indexOf('\n')
-    out.push({
-      header: found[k]!.h,
-      body: nl >= 0 ? segment.slice(nl + 1) : '',
-    })
-  }
-  return out
-}
 
 function attemptState(call: TurnLlmCall): { label: string; variant: 'default' | 'secondary' | 'destructive' | 'outline'; explain: string } {
   if (call.outcome === 'ok') return { label: 'ok', variant: 'default', explain: 'The attempt returned a reply.' }

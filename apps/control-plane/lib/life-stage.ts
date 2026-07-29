@@ -21,13 +21,13 @@
  * ordinals below encode. Baby and Infant collapse to one "infant" memory stage — neither lasts long
  * enough to accumulate its own weekly memories.
  */
-export const MEMORY_STAGES = [
-  'infant', 'toddler', 'child', 'teen', 'youngadult', 'adult', 'elder',
-] as const
-export type MemoryStage = (typeof MEMORY_STAGES)[number]
+// The ordered list has ONE owner, shared with the SQL that buckets memories by stage — see
+// packages/db/life-stage.ts. Re-exported here so callers keep reading it from the stage module.
+import {
+  MEMORY_STAGES, TEEN_ORDINAL, type MemoryStage,
+} from '../../../packages/db/life-stage'
 
-/** Aspiration is chosen at teen — the first stage the game requires one. */
-export const TEEN_ORDINAL = 3
+export { MEMORY_STAGES, TEEN_ORDINAL, type MemoryStage }
 
 // Sequential order (baby+infant → 0), NOT the raw enum ints.
 const AGE_TO_ORDINAL: Record<string, number> = {

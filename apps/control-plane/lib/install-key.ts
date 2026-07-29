@@ -12,12 +12,12 @@ import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { gameHome, installName } from './game-home'
 import { installPackagedMod, type ModResult } from './mod-package'
 
-export interface MintedKey {
+interface MintedKey {
   key: string
   id: string
 }
 
-export interface InstallDeps {
+interface InstallDeps {
   /** Mint a key named `name`, returning its plaintext exactly once. */
   mint: (name: string) => Promise<MintedKey>
   /** Every key this account holds — used to retire the previous key for THIS machine. */
@@ -27,7 +27,7 @@ export interface InstallDeps {
   installMod?: () => ModResult
 }
 
-export interface InstallResult {
+interface InstallResult {
   id: string
   name: string
   /** Where the key was written. Never the key itself. */

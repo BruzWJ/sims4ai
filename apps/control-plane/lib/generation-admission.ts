@@ -18,13 +18,13 @@ import {
 } from './llm'
 import { generationTimeoutMs, type RequestDeadline } from './request-deadline'
 
-export type GenerationAdmission =
+type GenerationAdmission =
   | { kind: 'admitted'; timeoutMs: number }
   | { kind: 'budget'; error: string }
   | { kind: 'deadline' }
   | { kind: 'no_lease' }
 
-export interface GenerationAdmissionInput {
+interface GenerationAdmissionInput {
   fence: ExecutionFence
   budgetUsd: string | null
   deadline: RequestDeadline
@@ -33,7 +33,7 @@ export interface GenerationAdmissionInput {
   renewLease(fence: ExecutionFence, ttlSeconds: number): Promise<boolean>
 }
 
-export type OperationalGenerationInput = Omit<GenerateOptions, 'beginAttempt' | 'finishAttempt'> & {
+type OperationalGenerationInput = Omit<GenerateOptions, 'beginAttempt' | 'finishAttempt'> & {
   fence: ExecutionFence
   maxLlmCallsPerHour: number
   provider: ProviderConfig

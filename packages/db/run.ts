@@ -18,7 +18,7 @@ export interface RunIdentity {
   configDigest: string
 }
 
-export type RunMeta = Omit<RunIdentity, 'configDigest'>
+type RunMeta = Omit<RunIdentity, 'configDigest'>
 
 /** Everything behavioural except the model name, reduced to a stable comparison key. */
 export function configDigest(meta: RunMeta): string {

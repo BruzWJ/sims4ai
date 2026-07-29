@@ -7,7 +7,7 @@
  * result request gets a fresh transport window.
  */
 export const REQUEST_GENERATION_BUDGET_MS = 20_000
-export const LEASE_SETTLEMENT_RESERVE_MS = 5_000
+const LEASE_SETTLEMENT_RESERVE_MS = 5_000
 
 export interface RequestDeadline {
   readonly expiresAtMs: number

@@ -30,7 +30,7 @@ export const wireScopeSchema = z.strictObject({
   sim_id: wireSimIdSchema,
 })
 
-export const worldClockSchema = z.strictObject({
+const worldClockSchema = z.strictObject({
   day: nullableWeekdaySchema,
   sim_time: nullableSimTimeSchema,
   abs_ticks: nullableAbsTicksSchema,

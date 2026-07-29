@@ -22,8 +22,9 @@
  * ─── HEIGHT ────────────────────────────────────────────────────────────────
  * The list fills the height its column gives it (`h-full`) and scrolls INSIDE that box, so opening a
  * turn beside it never makes the page taller and never moves the list under the cursor. The pager
- * sits below the scroll area rather than inside it, so "load older" stays reachable without
- * scrolling to the end first.
+ * sits below the scroll area rather than inside it, so "load older" stays reachable without scrolling
+ * to the end first — and when there is nothing to page it is not rendered at all, so the scroll box
+ * takes the whole column and its bottom edge lines up exactly with the turn panel's.
  */
 import Link from 'next/link'
 
@@ -33,7 +34,7 @@ import { simClock, ticksSpan } from './format'
 import { DispatchStatusPill, OutcomeBadge, outcomeMeta } from './outcome'
 import { lifeQueryHref, turnHref } from './routes'
 
-export interface TurnListProps {
+interface TurnListProps {
   householdId: string
   simId: string
   /** Current searchParams, normalized to strings — the base for every pagination link. */
@@ -91,8 +92,13 @@ export function TurnList({
   }
   flush('tail')
 
+  // Rows come back newest-first, so the LAST one is the oldest on screen and the anchor for the
+  // next page. The pager row renders only when it has a link in it: an empty one still costs its
+  // top margin, which would leave the list's bottom edge a few pixels above the panel's.
   const oldestId = rows.at(-1)?.id ?? null
+  const olderCursor = hasMore && oldestId !== null ? oldestId : null
   const paged = params.cursor !== undefined
+  const pager = paged || olderCursor !== null
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -108,27 +114,30 @@ export function TurnList({
         )}
       </div>
 
-      <div className="mt-3 flex shrink-0 flex-wrap items-center justify-between gap-2 text-xs">
-        {/* One-directional paging: "Newest" clears the cursor; browser Back returns to a newer page. */}
-        {paged ? (
-          <Link
-            href={lifeQueryHref(householdId, simId, params, { cursor: null })}
-            className="rounded-md border px-2.5 py-1 hover:bg-muted"
-          >
-            ↑ Newest
-          </Link>
-        ) : (
-          <span />
-        )}
-        {hasMore && oldestId !== null && (
-          <Link
-            href={lifeQueryHref(householdId, simId, params, { cursor: oldestId })}
-            className="rounded-md border px-2.5 py-1 hover:bg-muted"
-          >
-            Load older ↓
-          </Link>
-        )}
-      </div>
+      {pager && (
+        <div className="mt-3 flex shrink-0 flex-wrap items-center justify-between gap-2 text-xs">
+          {/* One-directional paging: "Newest" clears the cursor; browser Back returns to a newer
+              page. The empty `span` holds the left slot so a lone "Load older" stays right-aligned. */}
+          {paged ? (
+            <Link
+              href={lifeQueryHref(householdId, simId, params, { cursor: null })}
+              className="rounded-md border px-2.5 py-1 hover:bg-muted"
+            >
+              ↑ Newest
+            </Link>
+          ) : (
+            <span />
+          )}
+          {olderCursor !== null && (
+            <Link
+              href={lifeQueryHref(householdId, simId, params, { cursor: olderCursor })}
+              className="rounded-md border px-2.5 py-1 hover:bg-muted"
+            >
+              Load older ↓
+            </Link>
+          )}
+        </div>
+      )}
     </div>
   )
 }

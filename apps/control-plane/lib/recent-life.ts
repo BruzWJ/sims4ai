@@ -24,6 +24,7 @@
 import { sql } from 'drizzle-orm'
 
 import { LIVED_OUTCOMES, type Db } from '../../../packages/db/index'
+import type { LifeMessage } from './prompts'
 
 export interface LifeEntry {
   /** The agent's own first-person line; `null` for an autopilot act. */
@@ -93,6 +94,61 @@ export async function loadRecentLife(
       simDay: r.sim_day,
       simHour: r.sim_hour,
     }))
+}
+
+/** A dispatch id is a uuid; it is machinery, and must never be spoken as if it were a thing done. */
+const SPEAKABLE = (value: string | null): value is string =>
+  value !== null && value.trim() !== ''
+  && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.trim())
+
+/**
+ * The lived past as the conversation it actually was.
+ *
+ * The Sim's recorded sentence is an ASSISTANT turn, because it is the thing the Sim itself said —
+ * replaying it as narration inside the system prompt is what made the whole context read as a
+ * dossier about someone else. What prompted it, and how it turned out, are USER turns, because
+ * the world is what says those.
+ *
+ * An adverse outcome is reported by the world rather than folded into the Sim's own sentence: it
+ * used to render as `I put the dish on [failed]`, which puts a status code in the Sim's mouth.
+ */
+export function lifeAsTurns(entries: readonly LifeEntry[]): LifeMessage[] {
+  const turns: LifeMessage[] = []
+  for (const entry of entries) {
+    const said = (entry.reason ?? '').trim()
+    const did = SPEAKABLE(entry.actionLabel) ? entry.actionLabel : null
+    // A row that is neither a sentence nor a thing done is not part of a remembered life, and
+    // must not even prompt a turn.
+    if (said === '' && did === null) continue
+
+    if (said !== '') {
+      // SOMETHING prompted this, and the world is what says it. Where the causal chain is known
+      // it says so; otherwise all we truthfully know is that time moved. Saying nothing is not an
+      // option: every entry would become an assistant turn, `conversation` would merge them into
+      // one, that one would lead, and a leading assistant turn is dropped — which is how
+      // twenty-four remembered turns reached the model as none at all.
+      turns.push({
+        role: 'user',
+        content: SPEAKABLE(entry.causedBy)
+          ? `You finished ${entry.causedBy} — what now?`
+          : 'A while later.',
+      })
+      turns.push({ role: 'assistant', content: said })
+    } else {
+      // Autopilot: the body moved without deliberation. The world reporting it IS the prompt, so
+      // nothing synthetic is put in the Sim's voice and no extra turn is invented.
+      turns.push({
+        role: 'user',
+        content: `Without deciding to, you found yourself doing ${did}.`,
+      })
+    }
+
+    const settled = entry.status === null || entry.status === 'acted'
+    if (!settled && did !== null) {
+      turns.push({ role: 'user', content: `${did} did not work.` })
+    }
+  }
+  return turns
 }
 
 /**

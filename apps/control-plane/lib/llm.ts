@@ -30,7 +30,7 @@ import {
 } from '../../../packages/db/index'
 import { asRecord } from './json'
 
-export interface TokenUsage {
+interface TokenUsage {
   promptTokens: number
   completionTokens: number
   totalTokens: number

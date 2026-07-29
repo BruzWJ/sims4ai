@@ -12,11 +12,16 @@ from . import sim_context as _sc
 from .queued_actions import result as _result  # the one owner-result envelope
 
 OWNER = "dynamic"
-_MAX_OBJECTS = 60
+# There is no cap on what the agent may reach. There used to be — 60 objects, 40 actions — and it
+# fired on 26 of 26 recorded snapshots, so every menu the Sim ever saw had been silently cut by
+# raw proximity. That was forced by FLATTENING: printing every leaf of every object made a list
+# so long it had to be chopped. A screen is now one line per thing, and everything under it is one
+# hop away, so there is nothing left to bound.
+
 _MAX_PICKER_ROWS = 100
 _DIALOG_RESPONSE_OK = 10001
 _DIALOG_RESPONSE_CANCEL = 10002
-_DEFAULT_LIMIT = 40
+
 _CATEGORY_PREFIX = "piemenucategory_"
 # EA's own deepest category chain is three; the cap is what stops a modded one unrolling into
 # the prompt, and what makes even a chain that points at itself finish.
@@ -267,17 +272,17 @@ def _category_name(category):
     return name.replace("_", " ").strip().lower()
 
 
-def _category_for(affordance, parameters):
-    """Name the pie-menu group this affordance sits in, root first, up its own parent chain.
+def _category_chain(affordance, parameters):
+    """The pie-menu categories this affordance sits under, root first, as a LIST.
 
-    The category an affordance tunes is a leaf: `pieMenuCategory_Instrument_PlaySong_Jazz` is a
-    child of the "Play Song" the menu shows, which is a child of "Instrument". Naming the leaf
-    alone scatters one object across headings nobody grouped, so the whole chain is read and the
-    root leads — and a child that only extends its parent's name says the new part only.
+    The tree is the point. `pieMenuCategory_Instrument_PlaySong_Jazz` is a child of "Play Song",
+    which is a child of "Instrument" — three levels a player walks one at a time. Joining them
+    into one breadcrumb and emitting every leaf at once is what buried a piano's whole menu in a
+    flat list and then let the cap chop it; the chain is kept so the levels stay levels.
     """
+    names = []
     try:
         category = affordance.get_pie_menu_category(**parameters)
-        names = []
         seen = set()
         for _depth in range(_MAX_CATEGORY_DEPTH):
             if category is None or id(category) in seen:
@@ -287,15 +292,20 @@ def _category_for(affordance, parameters):
             if name:
                 names.append(name)
             category = getattr(category, "_parent", None)
-        path = []
-        parent = ""
-        for name in reversed(names):
-            path.append(name[len(parent) + 1:] if name.startswith(parent + " ") else name)
-            parent = name
-        return " / ".join(path)
     except Exception:
-        pass
-    return ""
+        return []
+    # Root first, and a child that only extends its parent's name says the new part only.
+    chain = []
+    parent = ""
+    for name in reversed(names):
+        chain.append(name[len(parent) + 1:] if name.startswith(parent + " ") else name)
+        parent = name
+    return [step for step in chain if step]
+
+
+def _category_for(affordance, parameters):
+    """Where a LEAF came from, as one readable path. Navigation uses `_category_chain`."""
+    return " / ".join(_category_chain(affordance, parameters))
 
 
 def _commodities_for(affordance):
@@ -341,8 +351,46 @@ def _iter_interaction_pairs(obj, context, scan_state=None):
         _mark_incomplete(scan_state, "potential_interactions_unavailable")
 
 
+def _phone_reachable(sim):
+    """Whether this Sim may use a phone at all — the engine's own question, asked its own way.
+
+    Every OTHER surface gates itself: you cannot interact with a fridge that is not there, and
+    `aop.test(context)` decides the rest. The phone has no such implicit gate, because in the game
+    it is a UI button rather than a thing the Sim owns — so EA gates it separately, and
+    `generate_phone_choices` (server_commands/interaction_commands.py) runs exactly this loop
+    BEFORE it will enumerate anything:
+
+        resolver = SingleSimResolver(sim.sim_info)
+        for phone_test in PhoneTuning.DISABLE_PHONE_TESTS:
+            if phone_test.test(resolver):      # any test passing DISABLES the phone
+                <return the disabled tooltip, and never enumerate>
+
+    Skipping it is why an infant was offered "Phone Open Dialog Bills": the per-affordance test
+    passes — paying bills has no age requirement of its own — and the thing an infant actually
+    lacks is a phone. `ui_commands.test_phone_notifications` runs the same loop, so the engine
+    asks this twice and we asked it never.
+
+    FAILS CLOSED. A build without PhoneTuning, without the test list, or a test that raises, all
+    mean "no phone surface" — offering an action the Sim cannot take is worse than offering none.
+    """
+    try:
+        from event_testing.resolver import SingleSimResolver
+        from sims.phone_tuning import PhoneTuning
+
+        resolver = SingleSimResolver(sim.sim_info)
+        for phone_test in PhoneTuning.DISABLE_PHONE_TESTS:
+            if phone_test.test(resolver):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def _phone_pairs(sim, context, scan_state=None):
     """Yield the native carried phone menu, independently of nearby objects."""
+    if not _phone_reachable(sim):
+        # Not a degraded scan: this Sim genuinely has no phone, exactly as the game decides it.
+        return
     gen = getattr(sim, "potential_phone_interactions", None)
     if gen is None:
         _mark_incomplete(scan_state, "phone_menu_unavailable")
@@ -449,7 +497,7 @@ def _proximity_sorted(objs, sim):
         return objs
 
 
-def _gather(sources, limit):
+def _gather(sources):
     """Build this owner's ordered descriptors and resolvers on the Sim thread.
 
     Each branch below names the surface it enumerates — phone, carrying, go, here — and every
@@ -471,6 +519,10 @@ def _gather(sources, limit):
         _mark_incomplete(state, "inventory_scan_failed")
     context = queued_actions.interaction_context(sim, False)
 
+    # One openable line per (surface, target, top category) — the level a player would click —
+    # holding everything beneath it. Insertion order is preserved, so proximity still leads.
+    levels = {}
+
     def _record(affordance, target, aop, source):
         if (aop is None
                 or affordance is not getattr(aop, "affordance", None)
@@ -481,10 +533,19 @@ def _gather(sources, limit):
         if pair is None:
             return
         entry, resolver = pair
-        if entry["id"] in seen:
-            return
-        entries.append((entry, resolver))
-        seen.add(entry["id"])
+        # NOTHING is flattened onto this screen. What a player clicks is a THING — an object, a
+        # person, the phone in their pocket — and its menu opens from there; the categories inside
+        # it open again. So every offered action sits under the thing it belongs to, and the agent
+        # walks in exactly as many steps as a hand would.
+        key = (source, entry["target"])
+        bucket = levels.get(key)
+        if bucket is None:
+            bucket = {
+                "kind": "level", "source": source, "target": entry["target"],
+                "label": entry["target"] or source, "depth": 0, "members": [],
+            }
+            levels[key] = bucket
+        bucket["members"].append((resolver.get("chain") or (), entry, resolver))
 
     if context is None:
         _mark_incomplete(state, "interaction_context_unavailable")
@@ -512,39 +573,62 @@ def _gather(sources, limit):
 
     if context is not None:
         try:
-            nearby_count = 0
-            for affordance, target, aop in _iter_interaction_pairs(
-                    sim, context, state):
-                if nearby_count >= limit:
-                    _mark_incomplete(state, "nearby_action_cap")
-                    break
-                before = len(entries)
-                _record(affordance, target, aop, "here")
-                if len(entries) > before:
-                    nearby_count += 1
+            # The Sim is simply the first thing in the room. Nothing is counted and nothing is cut:
+            # each thing costs ONE line, so the whole room fits, and what a thing offers is one hop
+            # below it.
             if not sources["objects_complete"]:
                 _mark_incomplete(state, "nearby_object_scan_failed")
             nearest = _proximity_sorted(
                 [obj for obj in sources["objects"] if obj is not sim],
                 sim,
             )
-            if len(nearest) > _MAX_OBJECTS:
-                _mark_incomplete(state, "nearby_object_cap")
-            for obj in nearest[:_MAX_OBJECTS]:
-                if nearby_count >= limit:
-                    _mark_incomplete(state, "nearby_action_cap")
-                    break
+            for obj in (sim, *nearest):
                 for affordance, target, aop in _iter_interaction_pairs(
                         obj, context, state):
-                    if nearby_count >= limit:
-                        _mark_incomplete(state, "nearby_action_cap")
-                        break
-                    before = len(entries)
                     _record(affordance, target, aop, "here")
-                    if len(entries) > before:
-                        nearby_count += 1
         except Exception:
             _mark_incomplete(state, "aop_scan_failed")
+
+    # A level that offers ONE choice is not a level. The phone is the case that proves it: every
+    # phone action targets the Sim carrying it, so "the thing" is the same for all of them and
+    # naming it would cost a hop that a player never spends — they take the phone out and see its
+    # categories. Where a source has many things (a room full of objects), the thing IS the level.
+    # This is a property of the tree, not a fact about any surface.
+    by_source = {}
+    for (source, _target), bucket in levels.items():
+        by_source.setdefault(source, []).append(bucket)
+    for buckets in by_source.values():
+        if len(buckets) == 1:
+            promoted = _level_menu(buckets[0])
+            if promoted is not None:
+                for entry, resolver in promoted["entries"]:
+                    if entry["id"] in seen:
+                        continue
+                    seen.add(entry["id"])
+                    entries.append((entry, resolver))
+                continue
+        for bucket in buckets:
+            action_id = _stable_id("level", _canonical_json(
+                [bucket["source"], bucket["target"], bucket["label"], bucket["depth"]],
+            ))
+            if action_id in seen:
+                continue
+            seen.add(action_id)
+            entries.append((
+                {
+                    "id": action_id,
+                    "label": bucket["label"],
+                    # EMPTY on purpose: a level IS the thing, it does not point at one. Naming a
+                    # target here made the renderer print the object as a section heading and then
+                    # again as the only line under it.
+                    "target": "",
+                    "source": bucket["source"],
+                    # A level is not filed under anything else; it IS the filing.
+                    "category": "",
+                    "commodities": [],
+                },
+                bucket,
+            ))
     return entries, _health(state)
 
 
@@ -565,7 +649,7 @@ def _friendly_target(obj):
 def snapshot(sim_info, sources):
     """Return this owner's descriptors and opaque resolvers."""
     try:
-        entries, health = _gather(sources, _DEFAULT_LIMIT)
+        entries, health = _gather(sources)
         return {"entries": entries, "health": health}
     except Exception:
         return {
@@ -1037,6 +1121,51 @@ def _answer_stray_dialogs():
             continue
 
 
+def _level_menu(bucket):
+    """One step down a pie-menu category, the way clicking it steps down.
+
+    Members are (chain, entry, resolver). Anything whose chain ends here is a leaf and is offered
+    as itself; anything with more chain becomes the NEXT level, offered as its own openable line.
+    Nothing is dropped and nothing is flattened — the tree is walked one level per turn, which is
+    the same number of clicks a player spends.
+    """
+    depth = bucket["depth"]
+    entries = []
+    seen = set()
+    deeper = {}
+    for chain, entry, resolver in bucket["members"]:
+        if len(chain) <= depth:
+            if entry["id"] in seen:
+                continue
+            seen.add(entry["id"])
+            entries.append((entry, resolver))
+            continue
+        name = chain[depth]
+        child = deeper.get(name)
+        if child is None:
+            child = {
+                "kind": "level", "source": bucket["source"], "target": bucket["target"],
+                "label": name, "depth": depth + 1, "members": [],
+            }
+            deeper[name] = child
+        child["members"].append((chain, entry, resolver))
+
+    for name, child in deeper.items():
+        action_id = _stable_id("level", _canonical_json(
+            [child["source"], child["target"], name, child["depth"]],
+        ))
+        if action_id in seen:
+            continue
+        seen.add(action_id)
+        entries.append(({
+            "id": action_id, "label": name, "target": "",
+            "source": child["source"], "category": "", "commodities": [],
+        }, child))
+    if not entries:
+        return None
+    return {"entries": entries, "health": {"status": "ready", "reasons": []}}
+
+
 def _prepare_choice(context, aop, scan_state, source):
     """Bind and re-test one exact AOP for a snapshot or submenu continuation."""
     if aop is None:
@@ -1064,6 +1193,8 @@ def _prepare_choice(context, aop, scan_state, source):
         "kind": "affordance",
         "aop": aop,
         "label": entry["label"],
+        # The categories the game filed this under, root first — how the levels stay levels.
+        "chain": _category_chain(aop.affordance, _aop_parameters(aop) or {}),
         # Carried so whatever this parent opens is offered under the surface it was reached
         # through: a recipe under a fridge is still the room, a phone sub-menu still the phone.
         "source": source,
@@ -1157,6 +1288,11 @@ def _register_continuation(sim_info, dispatch_id, continuation):
     _continuations[(_sc.wire_sim_id(sim_info), dispatch_id)] = continuation
 
 
+def holds(_sim_info):
+    """This owner holds the Sim only through a continuation it opened, which snapshot() handles."""
+    return False
+
+
 def consume_continuation(sim_info, dispatch_id):
     """Consume only the dynamic menu opened by this exact tool dispatch."""
     return _continuations.pop(
@@ -1182,6 +1318,14 @@ def execute(
         return _result("unavailable")
     kind = prepared.get("kind")
     aop = prepared.get("aop")
+    if kind == "level":
+        # Opening a category runs NOTHING, so the Sim stays exactly as free as it was — which is
+        # why the one-contract rule hands back the next menu straight away (ARCHITECTURE.md 3).
+        continuation = _level_menu(prepared)
+        if continuation is None:
+            return _result("gone")
+        _register_continuation(sim_info, dispatch_id, continuation)
+        return _result("opened")
     if kind == "navigate":
         pick = prepared.get("pick")
         group_id = prepared.get("group_id")

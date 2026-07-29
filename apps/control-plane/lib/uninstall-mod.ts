@@ -4,7 +4,7 @@ import { join } from 'node:path'
 
 import { gameHome, modsDir } from './game-home'
 
-export interface UninstallResult {
+interface UninstallResult {
   /** Every file actually removed, absolute paths — so the UI can show what happened. */
   removed: string[]
 }

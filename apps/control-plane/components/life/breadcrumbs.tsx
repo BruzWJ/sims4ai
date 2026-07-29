@@ -13,7 +13,7 @@ import {
   BreadcrumbSeparator,
 } from '../ui/breadcrumb'
 
-export interface Crumb {
+interface Crumb {
   label: string
   /** Omitted for the final, current crumb (rendered as plain text, not a link). */
   href?: string

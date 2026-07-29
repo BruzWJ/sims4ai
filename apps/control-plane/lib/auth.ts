@@ -63,7 +63,7 @@ export async function resolveTenant(req: Request): Promise<Tenant | null> {
   }
 }
 
-export type OwnershipResult =
+type OwnershipResult =
   | { ok: true }
   | { ok: false; reason: 'unclaimed' | 'owned_by_another_tenant' }
 

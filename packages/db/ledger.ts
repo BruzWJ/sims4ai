@@ -15,6 +15,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { SIM_DAY_TICKS } from './clock'
+import { MEMORY_STAGES } from './life-stage'
 
 import { sql, type SQL } from 'drizzle-orm'
 
@@ -32,8 +33,8 @@ import { DECISION_OUTCOMES, type DecisionOutcome } from './schema'
  * bookkeeping, not its life.
  */
 export const REFUSAL_OUTCOMES = ['budget', 'no_lease', 'capacity', 'deadline'] as const
-export type RefusalOutcome = (typeof REFUSAL_OUTCOMES)[number]
-export type LivedOutcome = Exclude<DecisionOutcome, RefusalOutcome>
+type RefusalOutcome = (typeof REFUSAL_OUTCOMES)[number]
+type LivedOutcome = Exclude<DecisionOutcome, RefusalOutcome>
 
 /**
  * Everything else: the outcomes that mean the Sim actually lived a beat.
@@ -102,6 +103,16 @@ const jsonbText = (value: unknown): string => JSON.stringify(jsonSafe(value))
  * same id — including after a human switches model away and back, which is correct: the same
  * configuration is the same experimental condition. There is no open/close lifecycle to write.
  */
+/**
+ * `stage` text -> its ordinal, generated from the one ordered list rather than restated in SQL.
+ * An unknown stage is -1, which no comparison against a real ordinal can satisfy.
+ */
+const stageOrdinalSql = sql.join([
+  sql`CASE stage`,
+  ...MEMORY_STAGES.map((stage, ordinal) => sql`WHEN ${stage} THEN ${ordinal}`),
+  sql`ELSE -1 END`,
+], sql` `)
+
 export async function resolveRun(
   db: Db,
   scope: Scope,
@@ -1022,8 +1033,8 @@ export interface ScheduleState {
 }
 
 
-export type ScheduleLane = 'memory' | 'soul' | 'stage'
-export type SchedulePhase = 'generate' | 'await_memory' | 'stage_summary'
+type ScheduleLane = 'memory' | 'soul' | 'stage'
+type SchedulePhase = 'generate' | 'await_memory' | 'stage_summary'
 
 export interface ScheduleReservation {
   jobId: string
@@ -1202,11 +1213,7 @@ export async function prepareSchedules(
         WHERE player_id = ${scope[0]} AND sim_id = ${scope[1]} AND valid = true
           AND (abs_ticks >= ${nowTicks}
             OR (${observedStage}::integer IS NOT NULL AND kind = 'stage' AND
-              CASE stage
-                WHEN 'infant' THEN 0 WHEN 'toddler' THEN 1 WHEN 'child' THEN 2
-                WHEN 'teen' THEN 3 WHEN 'youngadult' THEN 4 WHEN 'adult' THEN 5
-                WHEN 'elder' THEN 6 ELSE -1
-              END >= ${observedStage})
+              ${stageOrdinalSql} >= ${observedStage})
             -- A soul/aspiration row slips past both tests above: it is kind='soul', and its write
             -- tick can predate the boundary, yet the job that wrote it was just canceled with the
             -- discarded future (a soul depends_on a stage the rewind undid). The soul the Sim keeps

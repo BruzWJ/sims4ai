@@ -39,7 +39,7 @@ import {
   type WireResponse,
 } from './dispatch'
 import { defaultOperationalGenerationPorts } from './generation-admission'
-import { formatRecentLife, loadRecentLife, type LifeEntry } from './recent-life'
+import { lifeAsTurns, loadRecentLife, type LifeEntry } from './recent-life'
 import type { RequestDeadline } from './request-deadline'
 import {
   nullableAbsTicksSchema,
@@ -67,7 +67,7 @@ const parkedToolCallSchema = z.union([
   }),
 ])
 type CurrentToolResult = WireToolResult
-export type CurrentToolResults = Record<string, CurrentToolResult>
+type CurrentToolResults = Record<string, CurrentToolResult>
 type CurrentToolStatus = CurrentToolResult['status']
 
 export const toolResultEnvelopeSchema = z.strictObject({
@@ -121,10 +121,12 @@ export const agentStateSchema = z.object({
   )
       .refine(hasAtMostOneBodyCall, 'at most one pending body tool call is allowed')
       .refine(hasAtMostOneAspirationCall, 'at most one pending aspiration tool call is allowed'),
+  // The lived past is NOT parked. It is re-read from the ledger on resume against the same
+  // window bounds, so parking a copy only risked the two disagreeing — and the copy was never
+  // read by anything.
   prompt: z.object({
     soul: z.string(),
     memories: z.string(),
-    recentJournal: z.string(),
     sinceAbsTicks: nullableAbsTicksSchema,
     sinceDecisionId: z.number().nullable(),
   }).strict(),
@@ -196,7 +198,7 @@ export interface PendingClaim {
   state: AgentState
 }
 
-export type PendingClaimResult =
+type PendingClaimResult =
   | { kind: 'claimed'
       claim: PendingClaim
       envelope: CurrentToolResultEnvelope
@@ -209,7 +211,7 @@ export type PendingClaimResult =
   | { kind: 'incomplete'; expected: string[]; received: string[] }
   | ({ kind: 'invalid' } & InvalidToolResult)
 
-export type ResumeTurnResult =
+type ResumeTurnResult =
   | { kind: 'settled' | 'replay'; outcome: ResumeOutcome }
   | { kind: 'revoked'; outcome: ResumeOutcome }
   | { kind: 'forbidden' }
@@ -635,7 +637,6 @@ export interface ResumeDeps {
   ports: ResumePorts
   tenant: Tenant
   deadline: RequestDeadline
-  maxHops?: number
 }
 
 const ended = (requestId: string, reply = '', provider = 'drive'): ResumeOutcome =>
@@ -739,18 +740,16 @@ async function runResume(
   }
 
   const hop = state.hop + 1
-  if (hop > (deps.maxHops ?? MAX_TOOL_HOPS)) {
+  if (hop > MAX_TOOL_HOPS) {
     return complete(ended(state.requestId))
   }
 
   const faults = new Faults()
-  const recentJournal = formatRecentLife(
-    await deps.ports.recentLife(scope, {
+  const history = lifeAsTurns(await deps.ports.recentLife(scope, {
     upToAbsTicks: clock.absTicks,
     sinceAbsTicks: state.prompt.sinceAbsTicks,
     afterDecisionId: state.prompt.sinceDecisionId,
-    }),
-  )
+  }))
   const apiKey = await deps.ports.providerCredential(state.credentialKey)
   const choice = await decideBodyTurn({
     fence: {
@@ -765,7 +764,7 @@ async function runResume(
     prompt: {
       soul: state.prompt.soul,
       memories: state.prompt.memories,
-      recentJournal,
+      history,
     },
     event: {
       kind: 'body_result',
@@ -790,13 +789,13 @@ async function runResume(
     ports: deps.ports,
   })
   if (choice.kind === 'no_lease') {
-    return complete(ended(state.requestId), resumedDecision(state, hop, clock, {
+    return complete(ended(state.requestId), resumedDecision(state, clock, {
       outcome: 'no_lease',
       error: faults.joined(choice.error),
     }))
   }
   if (choice.kind === 'terminal') {
-    const decision = resumedDecision(state, hop, clock, {
+    const decision = resumedDecision(state, clock, {
       outcome: choice.outcome,
       ...(choice.actionId === undefined ? {} : { actionId: choice.actionId }),
       ...(choice.actionLabel === undefined ? {} : { actionLabel: choice.actionLabel }),
@@ -858,7 +857,7 @@ async function dispatch(
   ))) {
     return {
       kind: 'no_lease',
-      decision: resumedDecision(state, hop, clock, {
+      decision: resumedDecision(state, clock, {
         outcome: 'no_lease',
         error: faults.joined('lease expired before dispatch'),
       }),
@@ -868,7 +867,7 @@ async function dispatch(
     kind: 'dispatch',
     plan: {
       nextState: stateForDispatch(state, call, label, hop, clock),
-      decision: resumedDecision(state, hop, clock, {
+      decision: resumedDecision(state, clock, {
         outcome,
         dispatchId: call.id,
         actionId: call.args.action_id,
@@ -925,7 +924,6 @@ function freshStateForBody(
 
 function resumedDecision(
   state: AgentState,
-  hop: number,
   clock: SimClock,
   fields: OperationalDecision,
 ): OperationalDecision {

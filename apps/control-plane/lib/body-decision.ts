@@ -89,7 +89,7 @@ interface BodyResultBase {
   error?: string | undefined
 }
 
-export type BodyDecisionResult =
+type BodyDecisionResult =
   | (BodyResultBase & {
       kind: 'dispatch'
       call: ActDispatch
@@ -151,6 +151,8 @@ export async function decideBodyTurn(input: BodyDecisionInput): Promise<BodyDeci
       actionMenu: formatActionMenu(actions, prepared.health),
     },
     event: input.event,
+    // The Sim's own thresholds, so the prose and the survival fallback cannot disagree.
+    thresholds: { critical: input.policy.criticalNeed, comfort: input.policy.comfortNeed },
   })
   const admission = await admitGeneration({
     fence: input.fence,

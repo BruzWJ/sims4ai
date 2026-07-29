@@ -15,13 +15,13 @@ export const bodyStateSchema = z.strictObject({
   available_actions: availableActionsSchema,
 })
 
-export interface ModelToolCall {
+interface ModelToolCall {
   id?: string
   name?: string
   args?: Record<string, unknown>
 }
 
-export type BodyOutput =
+type BodyOutput =
   | { kind: 'act'; id: string; label: string; sentence: string }
   | { kind: 'noop'; sentence: string }
   | { kind: 'rejected_action'; sentence: string }
@@ -56,7 +56,7 @@ export function interpretBodyOutput(
   }
 }
 
-export const wireToolCallSchema = z.discriminatedUnion('name', [
+const wireToolCallSchema = z.discriminatedUnion('name', [
   actDispatchSchema,
   setAspirationDispatchSchema,
 ])
@@ -89,7 +89,7 @@ export const wireToolCallsSchema = z
     'the body tool call must be last',
   )
 
-export const wireDecisionSchema = z.enum([
+const wireDecisionSchema = z.enum([
   'noop',
   'off_lot',
   'deduped',

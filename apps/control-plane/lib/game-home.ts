@@ -90,7 +90,7 @@ export function installName(dir: string): string {
   return `mod@${hostname().slice(0, 21)}-${tag}`
 }
 
-export interface GameHome {
+interface GameHome {
   /** Absolute path to the `.sims4ai` directory the mod reads. */
   dir: string
   /** Absolute path to the key file itself. */
@@ -128,7 +128,7 @@ export function gameHome(): GameHome {
 
 /* ─── The Mods folder ──────────────────────────────────────────────────────── */
 
-export interface ModsProbe {
+interface ModsProbe {
   platform: NodeJS.Platform
   /** Home of the OS running the SERVER. */
   home: string

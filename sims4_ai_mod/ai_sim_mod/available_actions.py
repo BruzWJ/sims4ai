@@ -4,7 +4,7 @@
 import re
 import time
 
-from . import dynamic_actions, life_actions
+from . import dialog_events, dynamic_actions, queued_actions
 from . import sim_context as _sc
 
 TOOL_NAME = "act"
@@ -13,8 +13,26 @@ MAX_CALLS = 1
 
 _SNAPSHOT_TTL_S = 2.0
 _PREPARED_CAP = 512
-_OWNERS = (dynamic_actions, life_actions)
+# Order matters only for rendering. A standing window makes its owner exclusive anyway — see the
+# modal rule in snapshot() — so the dialog owner is listed first to read first when it has one.
+#
+# There is no "always available" owner. There was: it hand-built descriptors for rewards, clubs,
+# a calendar and inventory sales, and NONE of them ever ran `aop.test(context)` — so an infant was
+# offered five "Schedule a Party" actions it could not possibly take, and an inventory sale whose
+# label was a raw definition id. Everything real those surfaces claimed to reach is already
+# enumerated and TESTED here: clubs ride the phone (the engine's own
+# `provided_clubs_and_interactions_for_phone_gen`), inventory affordances ride `carrying`.
+_OWNERS = (dialog_events, dynamic_actions)
 _ACTION_ID_RE = re.compile(r"[0-9a-f]{64}")
+
+# What an owner offers while a DIFFERENT owner holds the Sim in an open choice. Not a degraded
+# scan — there is genuinely nothing to reach for until the standing choice is answered — so the
+# status stays `ready` and the reason exists for the researcher reading the timeline, never for
+# the model, which only ever sees the menu itself.
+_HELD_ASIDE = {
+    "entries": (),
+    "health": {"status": "ready", "reasons": ("held_by_open_choice",)},
+}
 
 # Combined snapshots are short-lived; prepared owner resolvers survive newer snapshots.
 _last_snapshot = {}
@@ -61,7 +79,17 @@ def _store_prepared(key, prepared):
 
 
 def snapshot(sim_info, sources, fresh=False, continuation_id=None):
-    """Merge owner snapshots without allowing one owner to gate the other."""
+    """Merge owner snapshots without allowing one owner to gate the other.
+
+    ONE EXCEPTION, and it is the game's own rule: an open choice is MODAL. While a window or a
+    sub-menu is standing, the phone, the inventory and the fridge across the room are all
+    unreachable until it is answered, so the owner holding it owns the WHOLE menu and every other
+    owner offers nothing. Merging them would be a menu no player could ever see, and it invites
+    the agent to wander off mid-choice and strand the window it just opened.
+
+    The rule is per-continuation and owner-agnostic — whoever answers for this dispatch is
+    exclusive. Nothing here knows what a picker, a recipe or a sub-menu is.
+    """
     now = time.time()
     key = _sim_key(sim_info)
     cached = _last_snapshot.get(key)
@@ -69,16 +97,32 @@ def snapshot(sim_info, sources, fresh=False, continuation_id=None):
             and now - cached["ts"] < _SNAPSHOT_TTL_S):
         return _payload(cached["states"])
 
+    held = None
+    if continuation_id is not None:
+        for owner in _OWNERS:
+            # consume_continuation POPS, so it is asked exactly once per owner.
+            opened = owner.consume_continuation(sim_info, continuation_id)
+            if opened is not None:
+                held = (owner, opened)
+                break
+    if held is None:
+        # A window the GAME opened holds the Sim just as firmly, and arrives with no dispatch of
+        # ours to carry a continuation. So the question is not "did we open something" but "is
+        # anything holding this Sim" — asked of every owner, answered by whichever one is.
+        for owner in _OWNERS:
+            if owner.holds(sim_info):
+                held = (owner, owner.snapshot(sim_info, sources))
+                break
+
     states = {}
     prepared = {}
     for owner in _OWNERS:
-        result = (
-            owner.consume_continuation(sim_info, continuation_id)
-            if continuation_id is not None
-            else None
-        )
-        if result is None:
+        if held is None:
             result = owner.snapshot(sim_info, sources)
+        elif owner is held[0]:
+            result = held[1]
+        else:
+            result = _HELD_ASIDE
         entries = []
         for entry, resolver in result["entries"]:
             entries.append(entry)
@@ -102,7 +146,7 @@ def execute(
         execute_current):
     """Route an offered id back to the owner that produced it."""
     if prepared is None:
-        return {"status": "unavailable"}
+        return queued_actions.result("unavailable")
     owner, resolver = prepared
     try:
         result = owner.execute(

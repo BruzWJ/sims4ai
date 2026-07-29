@@ -16,7 +16,7 @@ import { Badge } from '../ui/badge'
 
 type Variant = 'default' | 'secondary' | 'destructive' | 'outline' | 'ghost' | 'link'
 
-export interface OutcomeMeta {
+interface OutcomeMeta {
   label: string
   variant: Variant
   /** Dim the badge — the Sim barely lived this beat, or the platform (not the model) ended it. */

@@ -11,7 +11,7 @@ export const setAspirationDispatchSchema = z.strictObject({
 })
 export type SetAspirationDispatch = z.infer<typeof setAspirationDispatchSchema>
 
-export function createSetAspirationDispatch(aspiration: string): SetAspirationDispatch {
+function createSetAspirationDispatch(aspiration: string): SetAspirationDispatch {
   return {
     id: randomUUID(),
     name: 'set_aspiration',
@@ -24,7 +24,7 @@ export function hasAtMostOneAspirationCall(calls: readonly { name?: string }[]):
   return calls.filter((call) => call.name === 'set_aspiration').length <= 1
 }
 
-export interface Ambition {
+interface Ambition {
   aspiration: string
   label: string
   category: string | null

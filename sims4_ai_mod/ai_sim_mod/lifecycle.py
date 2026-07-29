@@ -15,6 +15,7 @@ import threading
 from . import (
     available_actions,
     capture,
+    dialog_events,
     dispatch_coordinator,
     driven,
     event_hooks,
@@ -207,6 +208,7 @@ def _on_zone_ready():
     capture.begin(zone_generation)
     sim_context.reset_contract_health()
     event_hooks.clear_runtime_state()
+    dialog_events.clear()
     # Remain suppressed until all component outcomes are captured. The first event therefore carries
     # a complete health snapshot rather than racing installation.
     event_hooks.set_suppressed(True)
@@ -229,6 +231,17 @@ def _on_zone_ready():
         _log.warning("[Sims4AI] zone-ready: state bus install raised: %s", e)
     if not state_installed:
         _log.warning("[Sims4AI] zone-ready: required state-event bus is unavailable")
+
+    try:
+        dialog_installed = dialog_events.install()
+    except Exception as e:
+        dialog_installed = False
+        _record_lifecycle_error(zone_generation, "dialog_capture_install", e)
+        _log.warning("[Sims4AI] zone-ready: dialog capture install raised: %s", e)
+    if not dialog_installed:
+        # Degraded, not fatal: the Sim still lives through interactions and the state bus. What it
+        # loses is the choices the GAME opens on its own, which then wait for a human.
+        _log.warning("[Sims4AI] zone-ready: dialog capture is unavailable")
 
     try:
         heartbeat_installed = heartbeat.start(zone_generation=zone_generation)

@@ -9,6 +9,7 @@ from . import (
     available_actions,
     capture,
     decision_snapshot,
+    dialog_events,
     driven,
     game_thread,
     http_client,
@@ -198,7 +199,7 @@ def _start_validated_batch(
             and outcome.code == "CONTROL_REVOKED"):
         raise outcome
     batch["results"] = {
-        call["id"]: {"status": "failed", "error": str(outcome)[:200]}
+        call["id"]: queued_actions.result("failed", outcome)
         for call in calls
     }
     batch["cursor"] = len(calls)
@@ -780,6 +781,15 @@ def submit_response(
         )
     current = _validate_response(response, request_id)
     if not current["tool_calls"]:
+        # The Sim was asked and answered with nothing. If a window was holding it and the window
+        # permits being walked away from, that IS the answer — let it go, so the modal stops
+        # holding the clock.
+        try:
+            dialog_events.release_unanswered(sim_info)
+        except Exception:
+            # release_unanswered logs its own failure; this guard exists only so a window that
+            # cannot be released can never stop the turn from settling.
+            pass
         _require_current(
             sim_info,
             generation,

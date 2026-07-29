@@ -16,7 +16,7 @@
  * This module holds no session or database logic on purpose: it must stay importable from every
  * route without dragging one route's dependencies into another's.
  */
-export interface ControlError {
+interface ControlError {
   error: { code: string; message: string; hint?: string; detail?: unknown }
 }
 

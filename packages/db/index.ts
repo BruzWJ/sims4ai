@@ -8,6 +8,7 @@
  * every relation name unambiguous in one flat namespace.
  */
 export * from './clock'
+export * from './life-stage'
 export * from './schema'
 export * from './auth-schema'
 export * from './encoding'

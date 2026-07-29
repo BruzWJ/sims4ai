@@ -38,7 +38,7 @@ export const turnHref = (
  * `null` in the patch deletes that key. This is how every zoom/page/view control on the life page
  * stays a plain link — all navigation state is in the URL, so the page is one server render.
  */
-export function mergeQuery(
+function mergeQuery(
   current: Record<string, string | undefined>,
   patch: Record<string, string | null>,
 ): string {

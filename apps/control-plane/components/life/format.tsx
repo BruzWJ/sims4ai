@@ -8,8 +8,6 @@
  * place the experimental record rounds (ARCHITECTURE.md §7). Grouping and trimming are done with
  * string ops; tick arithmetic uses `BigInt`, which is lossless past 2^53.
  */
-import * as React from 'react'
-
 import { SIM_DAY_TICKS, SIM_HOUR_TICKS } from '../../../../packages/db/clock'
 
 /**
@@ -38,7 +36,7 @@ export function groupDigits(value: string): string {
 }
 
 /** Trim only FRACTIONAL trailing zeros (value-preserving); integer zeros are load-bearing. */
-export function trimFractionZeros(value: string): string {
+function trimFractionZeros(value: string): string {
   const dot = value.indexOf('.')
   if (dot === -1) return value
   const frac = value.slice(dot + 1).replace(/0+$/, '')
@@ -86,7 +84,7 @@ export function absoluteUtc(iso: string | null): string {
  * so there is no client/server mismatch to guard against (the way the roster's client `LastSeen`
  * must) — the label is simply as-of page load, with the exact stamp in the title.
  */
-export function agoLabel(iso: string): string {
+function agoLabel(iso: string): string {
   const at = Date.parse(iso)
   if (Number.isNaN(at)) return iso
   const seconds = Math.round((Date.now() - at) / 1000)

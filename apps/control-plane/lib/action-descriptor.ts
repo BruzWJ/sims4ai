@@ -10,7 +10,11 @@ export const actionIdSchema = z.string().regex(/^[0-9a-f]{64}$/)
  * the entry, which is what a player's own hand reaches for: the phone, its pockets, the map, the
  * room in front of it. A pack's additions land in an existing branch, so they group on day one.
  */
-export const actionSourceSchema = z.enum(['phone', 'carrying', 'go', 'here', 'life'])
+// Every source the mod enumerates, and each one is a real place the Sim can reach: its phone
+// (gated by the engine's own DISABLE_PHONE_TESTS), what it carries, what is in the room, where it
+// can walk, and a window the game opened. There is no synthetic surface — `life` was one, and it
+// offered an infant five parties it could not host.
+const actionSourceSchema = z.enum(['phone', 'carrying', 'go', 'here', 'dialog'])
 export type ActionSource = z.infer<typeof actionSourceSchema>
 
 /** What every enumeration source states about an action on the wire. */
@@ -21,12 +25,18 @@ export const actionWireSchema = z.strictObject({
   source: actionSourceSchema,
 })
 
-/** The only action shape visible after owner-specific processing. */
-export const actionDescriptorSchema = actionWireSchema.extend({
+/**
+ * The only action shape visible after owner-specific processing.
+ *
+ * Derived from the wire schema rather than restated, so a field added there cannot be forgotten
+ * here — but as a TYPE, not a zod object: nothing ever parses this shape (it is produced by our own
+ * code, from already-validated wire data), and building a schema at module load to feed `z.infer`
+ * implied a runtime check that never happens.
+ */
+export type ActionDescriptor = z.infer<typeof actionWireSchema> & {
   /** The game's own category, resolved to its root path — '' when the affordance tunes none. */
-  group: z.string(),
-})
-export type ActionDescriptor = z.infer<typeof actionDescriptorSchema>
+  group: string
+}
 
 export const actionHealthSchema = z.strictObject({
   status: z.enum(['ready', 'partial', 'unavailable']),

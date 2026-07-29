@@ -11,7 +11,6 @@ import {
   commitMemoryWork,
   commitSoulWork,
   commitStageWork,
-  configDigest,
   consecutiveSameAction,
   ExecutionRevokedError,
   ingressExecutionFence,
@@ -21,10 +20,10 @@ import {
   recordTurn,
   releaseLease,
   releaseScheduledWork,
+  runIdentity,
   reserveScheduledWork,
   resolveRun,
   ticksSinceLastDecision,
-  stableStringify,
   type DecisionOutcome,
   type DecisionRecord,
   type EventRecord,
@@ -85,10 +84,12 @@ import {
   buildGeneration,
   capMemory,
   capSoul,
-  type ModelFacingEvent,
+  formatWhoYouAre,
   type GenerationSpec,
+  type LifeMessage,
+  type ModelFacingEvent,
 } from './prompts'
-import { formatRecentLife, loadRecentLife, type LifeEntry } from './recent-life'
+import { formatRecentLife, lifeAsTurns, loadRecentLife, type LifeEntry } from './recent-life'
 import type { RequestDeadline } from './request-deadline'
 import {
   admitGeneration,
@@ -117,8 +118,10 @@ const stateBusHealthSchema = z.object({
   zone_generation: z.number().int().nonnegative(),
   installed: z.boolean(),
   healthy: z.boolean(),
-  required_members: z.array(z.string()),
-  registered_members: z.array(z.string()),
+  // What THIS build's event bus actually carries. There is no "required" list: the vocabulary is
+  // enumerated from the game's own enum, so a member a build does not emit is a fact about the
+  // build, not a fault.
+  subscribed_members: z.array(z.string()),
   missing_members: z.array(z.string()),
   counters: z.object({
     handled: z.number().int().nonnegative(),
@@ -172,7 +175,7 @@ export type OperationalGameEvent = z.infer<typeof gameEventSchema>
 
 export type EventResponseBody = WireResponse
 
-export interface ErrorResponseBody {
+interface ErrorResponseBody {
   error: { code: string; message: string; hint?: string; retryable?: boolean }
 }
 
@@ -189,7 +192,7 @@ export function deriveDedupeKey(event: OperationalGameEvent): string {
   return `${event.type}:${event.scope.sim_id}:${day}:${hour}`
 }
 
-export interface DecideConfig extends BodyDecisionPolicy {
+interface DecideConfig extends BodyDecisionPolicy {
   leaseTtlSeconds: number
   dedupeTtlSeconds: number
   maxTokens: number
@@ -197,7 +200,7 @@ export interface DecideConfig extends BodyDecisionPolicy {
   credentialKey: string | null
 }
 
-export const DEFAULT_CONFIG: DecideConfig = {
+const DEFAULT_CONFIG: DecideConfig = {
   comfortNeed: 55,
   criticalNeed: 20,
   maxConsecutive: 8,
@@ -210,8 +213,8 @@ export const DEFAULT_CONFIG: DecideConfig = {
   credentialKey: null,
 }
 
-export function resolveConfig(sim: SimConfig, base: Partial<DecideConfig> = {}): DecideConfig {
-  const cfg = { ...DEFAULT_CONFIG, ...base }
+export function resolveConfig(sim: SimConfig): DecideConfig {
+  const cfg = DEFAULT_CONFIG
   const p = sim.params
   const num = (key: string, fallback: number): number => {
     const value = p[key]
@@ -349,7 +352,6 @@ export interface DecideDeps {
   tenant: Tenant
   deadline: RequestDeadline
   ingress: IngressClaim
-  config?: Partial<DecideConfig>
 }
 
 function responseResult(
@@ -545,7 +547,7 @@ async function authorizedDecide(
   if (sim.status !== 'enabled' || sim.controlEpoch !== event.control_epoch) {
     return unrecordedNoop(eventId)
   }
-  const config = resolveConfig(sim, deps.config ?? {})
+  const config = resolveConfig(sim)
 
   // THE RECORDING BOUNDARY. Past ownership, status and tempo — which `tempoRefusal` already ran
   // above the ingress claim — everything this turn does — the event, its decisions, the calls it
@@ -609,17 +611,16 @@ function eventRecord(event: OperationalGameEvent, dedupeKey: string): EventRecor
     // because the set of things the Sim could even do is gone.
     actionMenu: event.available_actions,
     actionsHealth: {
+      dialog: event.available_actions.dialog.health,
       dynamic: event.available_actions.dynamic.health,
-      life: event.available_actions.life.health,
     },
-    // The slow half of who the Sim is; the volatile half rides whole in `simContext`.
-    characterSheet: stableStringify({
-      traits: ctx.traits,
-      skills: ctx.skills,
-      relationships: ctx.relationships,
-      career: ctx.career,
-      age: ctx.age,
-    }),
+    // Who the Sim is, in the exact words the Sim is given — not a second, machine-shaped copy of
+    // it. This used to be `stableStringify({traits, skills, relationships, career, age})`, which
+    // meant identity existed twice: once as prose for the model and once as JSON for the record,
+    // free to drift. The raw fields are already preserved verbatim one line below in
+    // `simContext`, so nothing is lost by recording the prose — and the timeline now shows what
+    // the Sim was actually told rather than a dump nobody ever said to it.
+    characterSheet: formatWhoYouAre(ctx),
     simContext: ctx,
     absTicks: clock.absTicks,
     simDay: clock.simDay,
@@ -879,7 +880,8 @@ async function settle(
 interface PromptState {
   soul: string
   memories: string
-  recentJournal: string
+  /** The lived past as the turns it was, bounded — see RECENT_LIFE_TURNS. */
+  history: LifeMessage[]
   sinceAbsTicks: number | null
   sinceDecisionId: number | null
 }
@@ -970,7 +972,7 @@ async function initialBodyDecision(
     prompt: {
       soul: snapshot.soul,
       memories: snapshot.memories,
-      recentJournal: snapshot.recentJournal,
+      history: snapshot.history,
     },
     event: modelFacingEvent(event),
     provider: sim.provider ?? 'openrouter',
@@ -1101,7 +1103,17 @@ async function parkDispatches(
     leaseTtlSeconds: config.leaseTtlSeconds,
     dispatchedAtMs: Date.now(),
     pendingToolCalls,
-    prompt,
+    // Parked FIELD BY FIELD, never spread. The lived past is not parked — it is re-read from the
+    // ledger on resume against these same window bounds, so a parked copy could only ever
+    // disagree with it. Spreading `prompt` also defeats TypeScript's excess-property check, which
+    // only fires on object literals: a field added to PromptState then reached the strict parked
+    // schema at RUNTIME and failed every park.
+    prompt: {
+      soul: prompt.soul,
+      memories: prompt.memories,
+      sinceAbsTicks: prompt.sinceAbsTicks,
+      sinceDecisionId: prompt.sinceDecisionId,
+    },
     policy: {
       comfortNeed: config.comfortNeed,
       criticalNeed: config.criticalNeed,
@@ -1209,7 +1221,7 @@ async function promptState(
   return {
     soul: currentSoul(memories),
     memories: formatMemories(currentStageView(memories, ordinal, nowTicks)),
-    recentJournal: formatRecentLife(recent),
+    history: lifeAsTurns(recent),
     sinceAbsTicks: since,
     sinceDecisionId,
   }
@@ -1359,7 +1371,7 @@ async function runMemoryFlush(
     kind: 'period_memory',
     prompt: {
       simContext: ctx.event.sim_context,
-      recentJournal: formatRecentLife(recent),
+      history: lifeAsTurns(recent),
     },
     days: windowDays,
   })
@@ -1703,7 +1715,7 @@ export function runIdentityFor(sim: SimConfig, config: DecideConfig): RunIdentit
         config.baseUrl === null ? null : createHash('sha256').update(config.baseUrl).digest('hex'),
     },
   }
-  return { ...identity, configDigest: configDigest(identity) }
+  return runIdentity(identity)
 }
 
 const brief = (error: unknown): string =>

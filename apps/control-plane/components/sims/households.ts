@@ -5,7 +5,7 @@
  * keeps its one continuous life and simply appears under a different heading next time.
  */
 
-export interface HouseholdGroup<T> {
+interface HouseholdGroup<T> {
   /** Stable React key. Not the household id: two installs can share one — see below. */
   key: string
   playerId: string

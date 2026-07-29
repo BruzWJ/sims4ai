@@ -65,6 +65,13 @@ class _CapabilityPayload:
         self.completion = completion
 
 
+def note_reason(reasons, reason):
+    """Record one reason for a partial answer, once. Owners share this so a repeated cause reads
+    once in health rather than once per attempt."""
+    if reason not in reasons:
+        reasons.append(reason)
+
+
 def result(status, error=None):
     """The one owner-result envelope: a status, and a truncated reason only when there is one."""
     envelope = {"status": status}

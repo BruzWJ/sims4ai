@@ -33,12 +33,12 @@ def execute(
     """Queue the setter at the same user-intent boundary as every synthetic write."""
     sim = sim_info.get_sim_instance()
     if sim is None:
-        return {"status": "unavailable"}
+        return queued_actions.result("unavailable")
 
     def _set():
         # This setter initialises the tracker, fires AspirationChanged and applies provided traits.
         sim_info.primary_aspiration = track
-        return {"status": "acted"}
+        return queued_actions.result("acted")
 
     return queued_actions.push_capability(
         sim,

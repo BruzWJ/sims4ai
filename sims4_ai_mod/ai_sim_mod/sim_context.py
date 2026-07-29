@@ -190,6 +190,36 @@ def motive_key(value):
     return re.sub(r"[^a-zA-Z0-9]+", "_", raw).strip("_").lower() if raw else ""
 
 
+# Trait types a Sim would never say about itself, by the engine's OWN classification.
+#
+# Every `is_*_trait` predicate on EA's Trait is literally `trait_type == TraitType.X`, so
+# trait_type is the one discriminator and there is nothing else to consult. A Sim carries dozens
+# of equipped traits the player never sees: CAS gender plumbing, species, handedness, orientation
+# and hidden milestone flags. An infant was being told it was "Gender Options Pregnancy Can Not
+# Impregnate, Rel Expectations Physical Exclusivity Yes, Occult No Occult" — machine rows read
+# back at a person as though they were personality.
+#
+# Each exclusion is either invisible by definition or ALREADY said somewhere it belongs:
+#   GENDER_OPTIONS / HIDDEN            EA's own words for "not shown to the player"
+#   ASPIRATION                         said as the life goal (_get_aspiration)
+#   LIKE / DISLIKE / *_PREFERENCE      said as taste (_get_preferences)
+# Everything else survives — personality, gameplay rewards, fears, lifestyles, temperaments — so
+# new trait types from future packs are spoken by default rather than silently swallowed.
+_UNSPOKEN_TRAIT_TYPES = frozenset((
+    "GENDER_OPTIONS", "HIDDEN", "ASPIRATION",
+    "LIKE", "DISLIKE", "GAMEPLAY_OBJECT_PREFERENCE",
+))
+
+
+def _trait_is_spoken(trait):
+    """True when the game itself would show this trait as part of who the Sim is."""
+    trait_type = getattr(trait, "trait_type", None)
+    if trait_type is None:
+        # No classification to go on: say it rather than silently drop something real.
+        return True
+    return getattr(trait_type, "name", str(trait_type)) not in _UNSPOKEN_TRAIT_TYPES
+
+
 def _get_traits(sim_info):
     out = []
     try:
@@ -197,7 +227,8 @@ def _get_traits(sim_info):
         if tracker is None:
             return out
         for trait in tracker.equipped_traits:
-            out.append(humanize_tuning_name(tuning_name(trait)))
+            if _trait_is_spoken(trait):
+                out.append(humanize_tuning_name(tuning_name(trait)))
     except Exception:
         pass
     return out
@@ -335,7 +366,7 @@ def _get_skills(sim_info):
             return out
         for skill in tracker:
             n = skill.stat_type.__name__ if hasattr(skill.stat_type, "__name__") else str(skill.stat_type)
-            n = n.replace("skill_", "").replace("Skill_", "").replace("_", " ").title()
+            n = humanize_tuning_name(n.replace("skill_", "").replace("Skill_", ""))
             level = int(skill.get_user_value())
             if level > 0:
                 out[n] = level
@@ -409,9 +440,10 @@ def queue_state(sim_info, limit=5):
         running = getattr(queue, "running", None)
         out["is_idle"] = running is None and len(queued) == 0
         if running is not None:
-            out["current_action"] = running.__class__.__name__.replace("_", " ").title()
+            out["current_action"] = humanize_tuning_name(
+                tuning_name(running.__class__))
         out["queued_actions"] = [
-            item.__class__.__name__.replace("_", " ").title() for item in queued[:limit]
+            humanize_tuning_name(tuning_name(item.__class__)) for item in queued[:limit]
         ]
         commodities = set()
         for interaction in queued + ([] if running is None else [running]):
