@@ -84,7 +84,6 @@ describe("durable parked turns (postgres)", () => {
       prompt: {
         soul: "",
         memories: "",
-        recentJournal: "",
         sinceAbsTicks: 0,
         sinceDecisionId: 0,
       },

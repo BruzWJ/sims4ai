@@ -1,6 +1,6 @@
 import type { CallMeta, GenerateResult } from '../llm'
 
-export const CALL_META: CallMeta = {
+const CALL_META: CallMeta = {
   provider: 'openrouter',
   model: 'served/model',
   generationId: 'generation-1',

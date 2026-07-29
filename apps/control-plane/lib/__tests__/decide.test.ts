@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import type { NewAgentState } from '../agent'
+import { agentStateSchema, type NewAgentState } from '../agent'
 import type { SimConfig } from '../control'
 import type {
   DecisionRecord,
@@ -270,6 +270,17 @@ function harness(
     releaseLease: async () => {},
     renewLease: async () => true,
     parkTurn: async (state, turn, ingress) => {
+      // The REAL parkTurn validates against this strict schema and, on failure, logs and returns
+      // false — so a malformed state strands the dispatch SILENTLY and the Sim's chain just stops.
+      // A stub that accepted anything is how a spread `PromptState` shipped an unrecognized-key
+      // rejection to production with every suite green. The stub owes the same contract.
+      const valid = agentStateSchema.safeParse(state)
+      if (!valid.success) {
+        throw new Error(
+          `parkTurn was handed a state the real one would refuse: ${valid.error.issues
+            .map((i) => `${i.path.join('.')} ${i.message}`).join('; ')}`,
+        )
+      }
       parkedState = state
       record('parkTurn', turn, ingress)
       return true
@@ -912,7 +923,7 @@ describe('lease-loss settlement', () => {
         text: 'I eat because I am hungry.',
         toolCalls: [{
           id: 'eat-now',
-          ...actCall(options.system, EAT.label, 'I eat because I am hungry.'),
+          ...actCall(options, EAT.label, 'I eat because I am hungry.'),
         }],
       }),
     })
@@ -926,7 +937,7 @@ describe('lease-loss settlement', () => {
         text: 'I eat because I am hungry.',
         toolCalls: [{
           id: 'eat-now',
-          ...actCall(options.system, EAT.label, 'I eat because I am hungry.'),
+          ...actCall(options, EAT.label, 'I eat because I am hungry.'),
         }],
       }),
     })
@@ -969,8 +980,8 @@ describe('one model-first loop', () => {
     const h = harness({
       generate: async (options) => {
         tools = ((options.tools ?? []) as { name: string }[]).map((tool) => tool.name)
-        const call = actCall(options.system, SELL_APPLE.label, 'I sell the apple.')
-        answered = call.args.action_id
+        const call = actCall(options, SELL_APPLE.label, 'I sell the apple.')
+        answered = call.args.doing
         return reply({
           text: 'I sell the apple because I no longer need it.',
           toolCalls: [call],
@@ -979,13 +990,15 @@ describe('one model-first loop', () => {
     })
 
     const result = await decideEvent(event({
-      available_actions: availableActions([EAT, NAP], [SELL_APPLE]),
+      available_actions: availableActions([EAT, NAP, SELL_APPLE]),
     }), h.deps)
 
     expect(tools).toEqual(['act'])
-    // The model answered with the short reference its menu printed; everything the Sim's record,
-    // its recency and its loop guard key on is the durable id that reference resolved back to.
-    expect(answered).toMatch(/^[a-z]+[0-9]$/)
+    // The model answered by NAMING the thing; everything the Sim's record, its recency and its
+    // loop guard key on is the durable id those words resolved back to — which the model never
+    // sees, never utters, and cannot guess.
+    expect(answered).toBe(`${SELL_APPLE.label} — ${SELL_APPLE.target}`)
+    expect(answered).not.toContain(SELL_APPLE.id)
     expect(wire(result)).toMatchObject({
       decision: 'act',
       tool_calls: [{
@@ -1012,7 +1025,7 @@ describe('one model-first loop', () => {
   it('never routes a life-management entry through dynamic survival', async () => {
     const h = harness({ providerCredential: async () => null })
     const result = await decideEvent(event({
-      available_actions: availableActions([], [SELL_APPLE]),
+      available_actions: availableActions([SELL_APPLE]),
       sim_context: { needs: { hunger: 5 } },
     }), h.deps)
 
@@ -1102,10 +1115,10 @@ describe('safe dispatch and durable continuation', () => {
   it('records rejection for an action that was never on the menu', async () => {
       const reason = 'I go.'
       const h = harness({
-        // A complete, well-formed call for something the menu never printed: refused, not run.
+        // A complete, well-formed call for something never offered: refused, not run.
         generate: async () => reply({
           text: 'I try.',
-          toolCalls: [{ name: 'act', args: { action_id: 'z9', label: 'Teleport', reason } }],
+          toolCalls: [{ name: 'act', args: { doing: 'Teleport — Anywhere', reason } }],
         }),
         releaseLease: async () => { throw new Error('lease cleanup failed') },
       })
@@ -1128,7 +1141,7 @@ describe('safe dispatch and durable continuation', () => {
         text: 'I am going to eat.',
         toolCalls: [{
           id: 'tool-1',
-          ...actCall(options.system, EAT.label, 'I eat because I am hungry.'),
+          ...actCall(options, EAT.label, 'I eat because I am hungry.'),
         }],
       }),
     })
@@ -1155,7 +1168,7 @@ describe('request-wide generation deadline', () => {
           text: 'I eat because I am hungry.',
           toolCalls: [{
             id: 'before-cutoff',
-            ...actCall(options.system, EAT.label, 'I eat because I am hungry.'),
+            ...actCall(options, EAT.label, 'I eat because I am hungry.'),
           }],
         })
       },
@@ -1682,7 +1695,7 @@ describe('independent scheduled memory', () => {
           text: 'I eat because I am hungry.',
           toolCalls: [{
             id: 'call_0',
-            ...actCall(options.system, EAT.label, 'I eat because I am hungry.'),
+            ...actCall(options, EAT.label, 'I eat because I am hungry.'),
           }],
         }),
     }, teenConfig(now))

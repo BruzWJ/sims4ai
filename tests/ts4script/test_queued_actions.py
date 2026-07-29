@@ -4,14 +4,11 @@ import sys
 import types
 
 import pytest
-from ai_sim_mod import dispatch_coordinator, http_client, life_actions, queued_actions
+from ai_sim_mod import dispatch_coordinator, queued_actions
 
 from .test_tool_executor import (
-    _current_fence,
-    _drain,
     _enqueue_result,
     _runtime,
-    _sim_info,
     _SimInstance,
 )
 
@@ -197,35 +194,3 @@ def test_cancel_is_authoritative_when_disarmed_interaction_kill_raises(monkeypat
     assert interaction.run() is False
     assert mutations == []
 
-
-def test_life_operation_reproves_full_execution_at_its_queued_mutation_boundary(
-        monkeypatch):
-    _runtime(monkeypatch)
-    info = _sim_info(_SimInstance([]))
-    generation, control_epoch = _current_fence(info)
-    mutations = []
-    current = [True]
-
-    def execute_current(operation):
-        if not current[0]:
-            raise http_client.ControlPlaneError(
-                "capture superseded", code="CONTROL_REVOKED",
-            )
-        return operation()
-
-    monkeypatch.setattr(
-        life_actions, "_operation",
-        lambda *_args: mutations.append(True) or {"status": "acted"},
-    )
-    result = life_actions.execute(
-        info, {"kind": "reward"}, "life-dispatch",
-        {"preempt": False}, generation, control_epoch, execute_current,
-    )
-
-    current[0] = False
-    _drain(info)
-
-    assert mutations == []
-    assert result.poll() == {
-        "status": "unavailable", "error": "control execution revoked",
-    }

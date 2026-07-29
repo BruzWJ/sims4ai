@@ -8,9 +8,9 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 
 import { OfferedActionGroups, askedActionLabels } from '../../components/life/turn-panel'
-import { formatActionMenu, offeredActions } from '../actions'
+import { groupActions, offeredActions } from '../actions'
 import type { TurnLlmCall } from '../life'
-import { EAT, SELL_APPLE, menuHeadings } from './game-event.fixture'
+import { EAT, SELL_APPLE } from './game-event.fixture'
 
 const RECORDED_MENU = {
   dynamic: {
@@ -34,9 +34,14 @@ describe('the offered menu in the turn panel', () => {
     offered, askedLabels: new Set([EAT.label]), ran: EAT.id,
   }))
 
-  it('heads the researcher\'s list byte for byte the way the prompt headed the model\'s', () => {
+  it('heads the researcher\'s list byte for byte the way the menu was grouped', () => {
+    // The prompt no longer prints a menu — the options live in the tool schema — so the shared
+    // truth the panel must match is the grouping itself, which is what the tool is built from.
     const headings = renderedHeadings(html)
-    expect(headings).toEqual(menuHeadings(formatActionMenu(offered, 'ready')))
+    expect(headings).toEqual(groupActions(offered).flatMap((group) => [
+      group.heading,
+      ...group.sections.map((section) => section.heading).filter((heading) => heading !== ''),
+    ]))
     expect(headings).toHaveLength(6)
   })
 

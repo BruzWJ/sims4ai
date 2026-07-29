@@ -342,3 +342,68 @@ def test_aspiration_omits_progress_rather_than_fabricating():
     tracker = _AspTracker(completed=[], objectives={m1: []}, done=[])
     tracker.active_track = track
     assert sc._get_aspiration(type("S", (), {"aspiration_tracker": tracker})())["progress"] is None
+
+
+def _trait(name, trait_type):
+    """A trait as the engine hands it over: a tuning class carrying its TraitType."""
+    return type(name, (), {"trait_type": type("TT", (), {"name": trait_type})()})
+
+
+def test_a_sim_is_told_only_the_traits_a_player_would_see():
+    """The live infant was reciting its own CAS plumbing back to itself.
+
+    Its 22 equipped traits included "Gender Options Pregnancy Can Not Impregnate", "Occult No
+    Occult" and "Hidden Infant Milestones Bgunlock Core" — machine rows, handed to the model as
+    though they were personality. Exactly ONE of the 22 was a trait a player would ever see.
+    """
+    import ai_sim_mod.sim_context as sc
+    importlib.reload(sc)
+    equipped = [
+        _trait("trait_Infant_Cautious", "PERSONALITY"),
+        _trait("trait_GenderOptions_Pregnancy_CanNotImpregnate", "GENDER_OPTIONS"),
+        _trait("trait_Hidden_InfantMilestones_BGUnlock_Core", "HIDDEN"),
+        _trait("trait_Likes_Music_Pop", "LIKE"),
+        _trait("trait_Dislikes_Fitness", "DISLIKE"),
+        _trait("trait_Aspiration_Bestselling_Author", "ASPIRATION"),
+    ]
+    sim = type("S", (), {"trait_tracker": type("T", (), {"equipped_traits": equipped})()})
+
+    assert sc._get_traits(sim()) == ["Infant Cautious"]
+
+
+def test_an_unclassified_trait_is_spoken_rather_than_silently_swallowed():
+    """A pack or a mod can ship a trait type this build never heard of.
+
+    Dropping what we cannot classify would quietly erase real personality; saying it costs at
+    worst one odd phrase, which the researcher can see and fix.
+    """
+    import ai_sim_mod.sim_context as sc
+    importlib.reload(sc)
+    equipped = [
+        type("trait_SomeNewPackTrait", (), {}),                 # no trait_type at all
+        _trait("trait_Werewolf_Temperament_Hunger", "TEMPERAMENT"),   # a type we never listed
+        _trait("trait_Fear_Of_The_Dark", "FEAR"),
+    ]
+    sim = type("S", (), {"trait_tracker": type("T", (), {"equipped_traits": equipped})()})
+
+    assert sc._get_traits(sim()) == [
+        "Some New Pack Trait", "Werewolf Temperament Hunger", "Fear Of The Dark",
+    ]
+
+
+def test_the_running_interaction_reaches_the_sim_as_words_not_a_tuning_token():
+    """`InfantActions_PreSleep_Cry` was reaching the model as "Infantactions Presleep Cry".
+
+    A bare .title() flattens the internal capitals a tuning name is built out of, so the phrase
+    the Sim reads about its own body was an unreadable token.
+    """
+    import ai_sim_mod.sim_context as sc
+    importlib.reload(sc)
+    running = type("InfantActions_PreSleep_Cry", (), {})()
+    queue = type("Q", (), {
+        "running": running, "__len__": lambda self: 0, "__iter__": lambda self: iter(()),
+    })()
+    sim = type("S", (), {"queue": queue})()
+    sim_info = type("SI", (), {"get_sim_instance": lambda self: sim})()
+
+    assert sc.queue_state(sim_info)["current_action"] == "Infant Actions Pre Sleep Cry"

@@ -52,7 +52,7 @@ const parked = (over: Partial<AgentState> = {}): AgentState => agentStateSchema.
     label: 'Eat Leftovers',
   }],
   prompt: {
-    soul: 'I value calm.', memories: 'I moved here.', recentJournal: '',
+    soul: 'I value calm.', memories: 'I moved here.',
     sinceAbsTicks: 0, sinceDecisionId: 0,
   },
   policy: {
@@ -95,7 +95,8 @@ interface Harness {
     system: string
     messages: { role: string; content: string }[]
     hasTools: boolean
-    actionIds: string[]
+    offered: string[]
+    tools?: unknown
     runId: string
   }[]
   attempts: () => readonly string[]
@@ -170,9 +171,10 @@ function harness(
         system: options.system,
         messages: options.messages,
         hasTools: options.tools !== undefined,
-        actionIds: ((options.tools ?? []) as {
-          parameters: { properties: { action_id?: { enum?: string[] } } }
-        }[]).flatMap((tool) => tool.parameters.properties.action_id?.enum ?? []),
+        tools: options.tools,
+        offered: ((Array.isArray(options.tools) ? options.tools : []) as {
+          parameters: { properties: { doing?: { enum?: string[] } } }
+        }[]).flatMap((tool) => tool.parameters.properties.doing?.enum ?? []),
         runId: options.runId,
       })
       // Every physical attempt is admitted before the request and attributed at settlement.
@@ -239,7 +241,7 @@ const resultWithoutIdleState = (): ToolResultEnvelope => ({
 
 const lifeActionIdleResult = (): ToolResultEnvelope => {
   const envelope = idleResult()
-  envelope.idle_state!.available_actions = availableActions([EAT, NAP], [CLAIM_REWARD])
+  envelope.idle_state!.available_actions = availableActions([EAT, NAP, CLAIM_REWARD])
   return envelope
 }
 
@@ -399,18 +401,20 @@ describe('result contract', () => {
     await resumeTurn(REQUEST_ID, result, h.deps)
 
     expect(h.generated).toHaveLength(1)
-    expect(h.generated[0]?.system).toContain('Resume 12')
-    // Offered as the references that fresh menu printed — one per line, and the 13th is on it.
-    expect(h.generated[0]?.actionIds).toHaveLength(13)
-    expect(h.generated[0]?.actionIds).toContain(
-      actCall(h.generated[0]?.system ?? '', 'Resume 12', 'I resume.').args.action_id,
+    // Offered as the enum that fresh menu built — one value each, and the 13th is on it.
+    expect(h.generated[0]?.offered).toHaveLength(13)
+    expect(h.generated[0]?.offered).toContain(
+      actCall(h.generated[0]!, 'Resume 12', 'I resume.').args.doing,
     )
     // The resumed call is evidence for the run the turn STARTED under, never a newer one.
     expect(h.generated[0]?.runId).toBe(RUN_ID)
     const messages = h.generated[0]?.messages ?? []
     expect(messages).toHaveLength(1)
-    expect(messages.at(-1)?.content).toContain('EVENT')
+    expect(messages.at(-1)?.role).toBe('user')
+    // The event is the last thing said, with no banner over it.
     expect(messages.at(-1)?.content).toContain('finished Eat Leftovers')
+    expect(messages.at(-1)?.content.trimEnd().endsWith('finished Eat Leftovers — what now?'))
+      .toBe(true)
     expect(h.log.indexOf('renewLease')).toBeLessThan(h.log.indexOf('generate'))
   })
 
@@ -478,7 +482,7 @@ describe('resumed decisions', () => {
           text: 'I want a quick nap because I am tired.',
           toolCalls: [{
             id: 'call_0',
-            ...actCall(options.system, NAP.label, 'I want a quick nap because I am tired.'),
+            ...actCall(options, NAP.label, 'I want a quick nap because I am tired.'),
           }],
         })
       },
@@ -503,7 +507,7 @@ describe('resumed decisions', () => {
           text: 'I want a quick nap because I am tired.',
           toolCalls: [{
             id: '00000000-0000-4000-8000-000000000002',
-            ...actCall(options.system, NAP.label, 'I want a quick nap because I am tired.'),
+            ...actCall(options, NAP.label, 'I want a quick nap because I am tired.'),
           }],
         })
       },
@@ -547,7 +551,7 @@ describe('resumed decisions', () => {
           text: 'I pick the leaf.',
           toolCalls: [{
             id: '00000000-0000-4000-8000-000000000002',
-            ...actCall(options.system, NAP.label, 'I pick the leaf.'),
+            ...actCall(options, NAP.label, 'I pick the leaf.'),
           }],
         })
       },
@@ -575,7 +579,7 @@ describe('resumed decisions', () => {
           text: 'I want a quick nap because I am tired.',
           toolCalls: [{
             id: '00000000-0000-4000-8000-000000000002',
-            ...actCall(options.system, NAP.label, 'I want a quick nap because I am tired.'),
+            ...actCall(options, NAP.label, 'I want a quick nap because I am tired.'),
           }],
         })
       },
@@ -635,8 +639,8 @@ describe('resumed decisions', () => {
   })
 
   it('stops at the hop limit and releases the lease', async () => {
+    // hop 4 IS the limit (MAX_TOOL_HOPS), so no override is needed to reach it.
     const h = harness({}, parked({ hop: 4 }))
-    h.deps.maxHops = 4
     const out = await settledOutcome(REQUEST_ID, idleResult(), h.deps)
     expect(out.tool_calls).toEqual([])
     expect(h.log).not.toContain('generate')
@@ -658,7 +662,7 @@ describe('the record one resume writes', () => {
           text: 'I take a quick nap.',
           toolCalls: [{
             id: '00000000-0000-4000-8000-000000000004',
-            ...actCall(options.system, NAP.label, 'I take a quick nap.'),
+            ...actCall(options, NAP.label, 'I take a quick nap.'),
           }],
         })
       },

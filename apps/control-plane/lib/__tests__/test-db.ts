@@ -70,7 +70,7 @@ export async function seedPlayer(db: Executor, userId: string, playerId: string)
     ON CONFLICT (player_id) DO NOTHING`)
 }
 
-export interface SeedSimOptions {
+interface SeedSimOptions {
   status?: 'unconfigured' | 'paused' | 'enabled'
   controlEpoch?: number
   simName?: string | null

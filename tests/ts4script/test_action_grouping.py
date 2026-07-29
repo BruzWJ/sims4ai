@@ -15,10 +15,13 @@ it: root first, up the chain EA actually tuned, past the leaf no player ever see
 import types
 
 from ai_sim_mod import dynamic_actions
+from ai_sim_mod import sim_context as _sc
 
 from .test_tool_executor import (
     _AOP,
     _all_entries,
+    _current_fence,
+    _entries,
     _execute_owned_action,
     _owner_snapshot,
     _runtime,
@@ -76,8 +79,7 @@ def test_every_branch_names_the_surface_its_action_came_from(monkeypatch):
         "Check Calendar": "phone",
         "Read Book": "carrying",
         "Grill": "here",
-        "Sell Book for §30": "life",
-    }
+            }
 
 
 def test_a_sub_menu_belongs_to_the_surface_its_parent_came_from(monkeypatch):
@@ -155,3 +157,76 @@ def test_a_chain_that_never_ends_is_bounded_and_never_names_one_group_twice():
     assert dynamic_actions._category_for(
         _affordance(deep), {},
     ) == "step2 / step3 / step4 / step5"
+
+
+def test_a_category_is_a_level_the_agent_opens_not_a_breadcrumb_on_a_leaf(monkeypatch):
+    """The pie menu is a TREE and it stays one.
+
+    `pieMenuCategory_Instrument_PlaySong_Jazz` is a child of "Play Song", itself a child of
+    "Instrument" — three levels a player walks one click at a time. Flattening them into
+    `instrument / play song / jazz` and printing every leaf at once is what buried one object's
+    whole menu in a flat list, and then let the cap chop the tail off it. Live data showed the
+    nearby-action cap firing on 25 of 26 recorded snapshots — i.e. nearly every menu the agent
+    ever saw had been truncated.
+    """
+    instrument = _category("pieMenuCategory_Instrument")
+    play_song = _category("pieMenuCategory_Instrument_PlaySong", instrument)
+    jazz = _category("pieMenuCategory_Instrument_PlaySong_Jazz", play_song)
+    blues = _category("pieMenuCategory_Instrument_PlaySong_Blues", play_song)
+
+    class Piano:
+        id = 91
+
+        def __init__(self):
+            self.position = types.SimpleNamespace(x=0.0, z=0.0)
+
+        def potential_interactions(self, _context):
+            for guid, cat in ((9101, jazz), (9102, blues)):
+                aff = _affordance(cat)
+                aff.guid64 = guid          # tuning identity: `describe` refuses an AOP without one
+                yield _AOP(aff, self)
+
+    aa, _te, _gt = _runtime(monkeypatch, objects=(Piano(),))
+    sim = _SimInstance([])
+    sim.position = types.SimpleNamespace(x=0.0, z=0.0)
+    info = _sim_info(sim)
+
+    # FIRST SCREEN: the category a player would click, once — not two leaves carrying a path.
+    top = _entries(_snapshot(aa, info, fresh=True), "dynamic")
+    labels = [entry["label"] for entry in top]
+    assert "instrument" in labels
+    assert "jazz" not in labels and "blues" not in labels
+    for entry in top:
+        assert " / " not in entry["label"], "a level is a level, never a breadcrumb"
+
+    # OPENING IT runs nothing and hands back the next level, exactly as the pie menu does.
+    level = next(e for e in top if e["label"] == "instrument")
+    args = {"action_id": level["id"], "reason": "I want to play something.", "preempt": False}
+    generation, control_epoch = _current_fence(info)
+    result = aa.execute(
+        info, aa.prepare(info, args), "open-instrument", args, generation, control_epoch,
+        lambda operation: operation(),
+    )
+    assert result == {"status": "opened"}, "opening a category dispatches nothing"
+
+    # SECOND SCREEN: only what is under it, and the Sim was never occupied to get here.
+    second = _entries(
+        aa.snapshot(info, _sc.capture_decision_sources(info),
+                    fresh=True, continuation_id="open-instrument"),
+        "dynamic",
+    )
+    assert [e["label"] for e in second] == ["play song"]
+
+    # THIRD SCREEN: the leaves, reached without anything ever being flattened or dropped.
+    args2 = {"action_id": second[0]["id"], "reason": "Something with a bit of swing.",
+             "preempt": False}
+    assert aa.execute(
+        info, aa.prepare(info, args2), "open-playsong", args2, generation, control_epoch,
+        lambda operation: operation(),
+    ) == {"status": "opened"}
+    leaves = _entries(
+        aa.snapshot(info, _sc.capture_decision_sources(info),
+                    fresh=True, continuation_id="open-playsong"),
+        "dynamic",
+    )
+    assert sorted(e["label"] for e in leaves) == sorted(["jazz", "blues"])

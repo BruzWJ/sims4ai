@@ -41,13 +41,16 @@ describe('canonical body output', () => {
     expect(wireResponseSchema.safeParse({ ...response, tool_calls: [] }).success).toBe(false)
   })
 
+  const EATING = `${EAT.label} — ${EAT.target}`
+  const SELLING = `${SELL_APPLE.label} — ${SELL_APPLE.target}`
+
   it('drops unoffered and incomplete calls before selecting the first safe action', () => {
     expect(interpretBodyOutput(null, [
-      { name: 'act', args: { action_id: 'missing', label: EAT.label, reason: 'I vanish.' } },
-      { name: 'act', args: { label: EAT.label, reason: 'I try.' } },
-      { name: 'act', args: { action_id: 'a0', label: EAT.label, reason: 'I eat.' } },
+      { name: 'act', args: { doing: 'Raid the Fridge', reason: 'I vanish.' } },
+      { name: 'act', args: { reason: 'I try.' } },
+      { name: 'act', args: { doing: EATING, reason: 'I eat.' } },
     ], actions)).toEqual({
-      // The agent answered `a0`; what the body dispatches, and the record keeps, is the real id.
+      // The agent named the thing; what the body dispatches, and the record keeps, is the real id.
       kind: 'act',
       id: EAT.id,
       label: EAT.label,
@@ -55,23 +58,24 @@ describe('canonical body output', () => {
     })
   })
 
-  it('refuses an offered reference the agent labelled as something else', () => {
+  it('refuses words that name nothing it was offered', () => {
     expect(interpretBodyOutput(null, [
-      { name: 'act', args: { action_id: 'a0', label: SELL_APPLE.label, reason: 'I sell.' } },
+      // The bare label of a thing whose option carries its object: close, and still not on offer.
+      { name: 'act', args: { doing: SELL_APPLE.label, reason: 'I sell.' } },
     ], actions)).toEqual({ kind: 'rejected_action', sentence: 'I sell.' })
   })
 
   it('keeps an offered malformed call authoritative', () => {
     expect(interpretBodyOutput(null, [
-      { name: 'act', args: { action_id: 'a0', label: EAT.label } },
-      { name: 'act', args: { action_id: 'a1', label: SELL_APPLE.label, reason: 'I sell.' } },
+      { name: 'act', args: { doing: SELLING } },
+      { name: 'act', args: { doing: EATING, reason: 'I eat.' } },
     ], actions)).toEqual({ kind: 'malformed', error: 'act call missing authored reason' })
   })
 
   it.each([
     [[], '   ', { kind: 'malformed', error: 'noop missing authored sentence' }],
-    [[{ name: 'act', args: { label: EAT.label, reason: 'I try.' } }], null,
-      { kind: 'malformed', error: 'act call missing action_id' }],
+    [[{ name: 'act', args: { reason: 'I try.' } }], null,
+      { kind: 'malformed', error: 'act call missing what it is doing' }],
   ])('rejects malformed output instead of reinterpreting it', (calls, text, expected) => {
     expect(interpretBodyOutput(text, calls, actions)).toEqual(expected)
   })

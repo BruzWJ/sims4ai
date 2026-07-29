@@ -1,14 +1,14 @@
-import { ACTION_MENU_HEADER, type AvailableActions } from '../actions'
+import { type AvailableActions } from '../actions'
 import type { ActionHealth } from '../action-descriptor'
 import type { OperationalGameEvent } from '../decide'
 import type { DynamicAction } from '../dynamic-actions'
-import type { LifeAction } from '../life-actions'
+import type { DialogAction } from '../dialog-actions'
 import type { SimContext } from '../wire'
 
-export const READY_ACTION_HEALTH = {
+const READY_ACTION_HEALTH = {
+  dialog: { status: 'ready', reasons: [] },
   dynamic: { status: 'ready', reasons: [] },
-  life: { status: 'ready', reasons: [] },
-} satisfies { dynamic: ActionHealth; life: ActionHealth }
+} satisfies { dialog: ActionHealth; dynamic: ActionHealth }
 
 export const EAT: DynamicAction = {
   id: '1'.repeat(64), label: 'Eat Leftovers', target: 'Fridge',
@@ -20,23 +20,21 @@ export const NAP: DynamicAction = {
   source: 'here', category: 'object', commodities: ['energy'],
 }
 
-export const SELL_APPLE: LifeAction = {
-  id: '3'.repeat(64),
-  label: 'Sell Apple for §5', target: 'Inventory',
-  source: 'life', category: 'inventory',
+/**
+ * Things the Sim is carrying. These used to be SYNTHETIC "life" descriptors that no engine test
+ * ever saw; a real inventory affordance arrives through `carrying` like anything else, which is
+ * why they are ordinary dynamic actions now.
+ */
+export const SELL_APPLE: DynamicAction = {
+  id: '3'.repeat(64), label: 'Sell Apple', target: 'Apple',
+  source: 'carrying', category: 'object', commodities: [],
 }
 
-export const CLAIM_REWARD: LifeAction = {
-  id: '4'.repeat(64),
-  label: 'Claim Energized Potion', target: 'Rewards',
-  source: 'life', category: 'rewards',
+export const CLAIM_REWARD: DynamicAction = {
+  id: '4'.repeat(64), label: 'Drink Energized Potion', target: 'Potion',
+  source: 'carrying', category: 'object', commodities: ['energy'],
 }
 
-/** Every line of a rendered menu that is not an action, the header, or the closing instruction. */
-export function menuHeadings(menu: string): string[] {
-  return menu.split('\n').filter((line) => line !== '' && !line.startsWith('[')
-    && line !== ACTION_MENU_HEADER && !line.startsWith('Pick ONE'))
-}
 
 /**
  * Answer the way the model has to: find the line that label is on, and copy back the pair it reads.
@@ -46,30 +44,45 @@ export function menuHeadings(menu: string): string[] {
  * generated is the only faithful way to ask for something — and it throws rather than quietly
  * asking for nothing when the label is not on offer.
  */
-export function actCall(promptText: string, label: string, reason: string): {
-  name: string
-  args: { action_id: string; label: string; reason: string }
-} {
-  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const line = new RegExp(`^\\[([a-z]+[0-9])\\] (${escaped}.*)$`, 'm').exec(promptText)
-  if (line === null) throw new Error(`"${label}" is not on the menu it was given`)
-  // The whole line, object and all: the gate takes back exactly what it printed (§9).
-  return { name: 'act', args: { action_id: line[1]!, label: line[2]!, reason } }
+
+/**
+ * What a model that read the TOOL sends back — resolved against the enum it was actually offered.
+ *
+ * This used to regex a `[a3] Eat Leftovers — Fridge` line out of the prompt text, because that is
+ * where the menu lived. It lives in the tool schema now, so reading it from anywhere else would
+ * let a test name something the model was never offered. Naming one that is not on the enum
+ * throws here rather than quietly producing a call the gate then rejects for the wrong reason.
+ */
+export function actCall(
+  options: { tools?: unknown }, label: string, reason: string,
+): { name: string; args: { doing: string; reason: string } } {
+  const offered = (Array.isArray(options.tools) ? options.tools : []).flatMap((tool) => {
+    const act = tool as { name?: string; parameters?: { properties?: { doing?: { enum?: string[] } } } }
+    return act.name === 'act' ? act.parameters?.properties?.doing?.enum ?? [] : []
+  })
+  const doing = offered.find((words) => words === label || words.startsWith(`${label} — `))
+  if (doing === undefined) {
+    throw new Error(`"${label}" is not on the menu it was given: ${JSON.stringify(offered)}`)
+  }
+  return { name: 'act', args: { doing, reason } }
 }
 
 export function availableActions(
   dynamic: DynamicAction[] = [EAT],
-  life: LifeAction[] = [],
+  dialog: DialogAction[] = [],
 ): AvailableActions {
   return {
+    // A standing window is EXCLUSIVE, so a fixture carrying dialog entries should carry empty
+    // ones for the other two — the mod cannot offer both.
+    dialog: {
+      entries: structuredClone(dialog),
+      health: structuredClone(READY_ACTION_HEALTH.dialog),
+    },
     dynamic: {
       entries: structuredClone(dynamic),
       health: structuredClone(READY_ACTION_HEALTH.dynamic),
     },
-    life: {
-      entries: structuredClone(life),
-      health: structuredClone(READY_ACTION_HEALTH.life),
-    },
+
   }
 }
 
@@ -110,8 +123,7 @@ export const GAME_EVENT = {
         zone_generation: 1,
         installed: true,
         healthy: true,
-        required_members: ['BuffBeganEvent'],
-        registered_members: ['BuffBeganEvent'],
+        subscribed_members: ['BuffBeganEvent'],
         missing_members: [],
         counters: { handled: 0, emitted: 0, filtered: 0 },
         errors: [],

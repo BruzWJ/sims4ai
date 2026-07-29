@@ -10,10 +10,10 @@ import types
 
 import pytest
 from ai_sim_mod import (
+    dialog_events,
     driven,
     dynamic_actions,
     game_thread,
-    life_actions,
     queued_actions,
     sim_context,
 )
@@ -206,6 +206,19 @@ def _stub_game(monkeypatch, *, objects):
     )())
     services.get_club_service = staticmethod(lambda: None)
     monkeypatch.setitem(sys.modules, "services", services)
+
+    # THE PHONE GATE, modelled the way the engine actually gates it. `generate_phone_choices` runs
+    # `PhoneTuning.DISABLE_PHONE_TESTS` against a `SingleSimResolver(sim.sim_info)` and refuses to
+    # enumerate anything if ANY test passes — which is how an infant has no phone. A double that
+    # omitted this would let the suite pass while the mod skipped the gate, which is exactly the
+    # bug that shipped. Empty here means "no test disables it", i.e. this Sim has a phone.
+    phone_tuning = types.ModuleType("sims.phone_tuning")
+    phone_tuning.PhoneTuning = type("PhoneTuning", (), {"DISABLE_PHONE_TESTS": ()})
+    monkeypatch.setitem(sys.modules, "sims.phone_tuning", phone_tuning)
+    resolver_mod = types.ModuleType("event_testing.resolver")
+    resolver_mod.SingleSimResolver = lambda sim_info: types.SimpleNamespace(sim_info=sim_info)
+    monkeypatch.setitem(sys.modules, "event_testing", types.ModuleType("event_testing"))
+    monkeypatch.setitem(sys.modules, "event_testing.resolver", resolver_mod)
     monkeypatch.setitem(sys.modules, "sims", types.ModuleType("sims"))
     ssi = types.ModuleType("sims.sim_info")
     ssi.SimInfo = type("SI", (), {})
@@ -308,11 +321,16 @@ def _stub_game(monkeypatch, *, objects):
 
 
 def _sim_info(sim_instance):
-    return type("SI", (), {
+    info = type("SI", (), {
         "first_name": "Bella", "last_name": "Goth", "sim_id": 1234, "age": "ADULT",
         "career_tracker": None,
         "get_sim_instance": staticmethod(lambda: sim_instance),
     })()
+    # A Sim and its SimInfo point at each other in the engine. The phone gate reads
+    # `sim.sim_info` to build the resolver EA builds, so a double without the back-reference
+    # would silently report "no phone" for every Sim in the suite.
+    sim_instance.sim_info = info
+    return info
 
 
 def _runtime(monkeypatch, *, objects=()):
@@ -335,8 +353,6 @@ def _runtime(monkeypatch, *, objects=()):
     }
     importlib.reload(queued_actions)
     importlib.reload(dynamic_actions)
-    importlib.reload(life_actions)
-    life_actions.calendar_actions.enumerate_plans = lambda _info: ([], [])
     importlib.reload(aa)
     importlib.reload(te)
     te.driven.clear()
@@ -585,7 +601,7 @@ def _entries(snapshot, owner):
 def _all_entries(snapshot):
     return [
         entry
-        for owner in ("dynamic", "life")
+        for owner in ("dialog", "dynamic")
         for entry in _entries(snapshot, owner)
     ]
 
@@ -838,9 +854,11 @@ def test_decision_snapshot_materializes_shared_live_sources_once(monkeypatch):
     assert calls == {"inventory": 1, "objects": 1}
     assert seen == [((nearby,), True)]
     assert state["sim_context"]["inventory"] == [{"name": "Apple", "count": 1, "value": 3}]
-    assert set(state["available_actions"]) == {"dynamic", "life"}
+    assert set(state["available_actions"]) == {"dialog", "dynamic"}
     assert _entries(state, "dynamic")
-    assert any(action["category"] == "inventory" for action in _entries(state, "life"))
+    # Inventory reaches the Sim as REAL affordances on what it carries, tested like anything
+    # else — not as a synthetic "Sell X for §N" the owner invented and never tested.
+    assert any(action["source"] == "carrying" for action in _entries(state, "dynamic"))
     assert all("owner" not in action for action in _all_entries(state))
 
 
@@ -882,7 +900,9 @@ def test_dynamic_scan_orders_phone_then_self_then_other_objects_once(monkeypatch
     ]
 
     assert calls == ["phone", "self", "object"]
-    assert labels == ["Phone", "Self Action", "Object Action"]
+    # The phone has ONE thing behind it (the Sim carrying it), so it promotes straight to what it
+    # offers. The room has two things, and each is the level a player would click.
+    assert labels == ["Phone", "Bella Goth", "Target"]
 
 
 def test_snapshot_omits_objects_without_the_exact_menu_contract(monkeypatch):
@@ -1420,89 +1440,6 @@ def test_unencodable_aop_is_omitted_and_menu_reports_partial(monkeypatch):
     assert "affordance_identity_unencodable" in health["reasons"]
 
 
-def test_life_owner_survives_an_unavailable_dynamic_context(monkeypatch):
-    class Item:
-        id = 77
-        current_value = 4
-        non_deletable_by_user = False
-        catalog_name = "Apple"
-
-        @staticmethod
-        def stack_count():
-            return 1
-
-        @staticmethod
-        def potential_interactions(_context):
-            return iter(())
-
-    sim = _SimInstance([])
-    item = Item()
-    sim.inventory_component = [item]
-    aa, _te, _gt = _runtime(monkeypatch)
-    native_context = queued_actions.interaction_context
-    contexts = iter((None, native_context(sim, False)))
-    monkeypatch.setattr(
-        queued_actions,
-        "interaction_context",
-        lambda _sim, _preempt: next(contexts),
-    )
-
-    snapshot = _snapshot(aa, _sim_info(sim), fresh=True)
-
-    assert _entries(snapshot, "dynamic") == []
-    assert len(_entries(snapshot, "life")) == 1
-    sale = _entries(snapshot, "life")[0]
-    assert set(sale["id"]) <= set("0123456789abcdef")
-    assert len(sale["id"]) == 64
-    assert "owner" not in sale
-    assert sale["category"] == "inventory"
-    assert snapshot["available_actions"] == {
-        "dynamic": {
-            "entries": [],
-            "health": {
-                "status": "partial", "reasons": ["interaction_context_unavailable"],
-            },
-        },
-        "life": {
-            "entries": [sale],
-            "health": {"status": "ready", "reasons": []},
-        },
-    }
-
-
-def test_dynamic_owner_keeps_native_actions_when_sale_envelope_is_not_viable(monkeypatch):
-    class EspressoMachine:
-        id = 42
-
-        def potential_interactions(self, _context):
-            return iter((_AOP(MakeEspressoSuperInteraction, self),))
-
-    sim = _SimInstance([])
-    item = types.SimpleNamespace(
-        id=77, current_value=4, non_deletable_by_user=False,
-        catalog_name="Apple", stack_count=lambda: 1,
-        potential_interactions=lambda _context: iter(()),
-    )
-    sim.inventory_component = [item]
-    aa, _te, _gt = _runtime(monkeypatch, objects=[EspressoMachine()])
-    monkeypatch.setattr(
-        queued_actions, "capability_viable", lambda _sim, _context: False,
-    )
-
-    snapshot = _snapshot(aa, _sim_info(sim), fresh=True)
-
-    assert [action["label"] for action in _entries(snapshot, "dynamic")] == [
-        "Make Espresso",
-    ]
-    assert snapshot["available_actions"]["dynamic"]["health"] == {
-        "status": "ready", "reasons": [],
-    }
-    assert snapshot["available_actions"]["life"]["health"] == {
-        "status": "unavailable",
-        "reasons": ["queued_capability_unavailable"],
-    }
-
-
 def test_act_receipts_return_only_to_the_owner_that_registered_them(monkeypatch):
     aa, _te, _gt = _runtime(monkeypatch)
     info = _sim_info(_SimInstance([]))
@@ -1515,7 +1452,7 @@ def test_act_receipts_return_only_to_the_owner_that_registered_them(monkeypatch)
         dynamic_actions, "execute", lambda *_args: {"status": "acted"},
     )
     monkeypatch.setattr(
-        life_actions, "execute", lambda *_args: {"status": "acted"},
+        dialog_events, "execute", lambda *_args: {"status": "acted"},
     )
     args = {"action_id": _DYNAMIC_WIRE_ID, "reason": "test", "preempt": False}
     generation, control_epoch = _current_fence(info)
@@ -1524,7 +1461,7 @@ def test_act_receipts_return_only_to_the_owner_that_registered_them(monkeypatch)
         lambda operation: operation(),
     )
     aa.execute(
-        info, (life_actions, {}), "synthetic", args, generation, control_epoch,
+        info, (dialog_events, {}), "other-owner", args, generation, control_epoch,
         lambda operation: operation(),
     )
     aa.execute(
@@ -1541,171 +1478,6 @@ def test_act_receipts_return_only_to_the_owner_that_registered_them(monkeypatch)
     aa.after_receipt("synthetic", True)
 
     assert calls == [("revoked", "abandoned"), ("native", True)]
-
-@pytest.mark.parametrize(
-    ("zero_stack", "credit_delta", "stale", "expected"),
-    [
-        (True, 36, False, {"status": "acted"}),
-        (False, 36, False, {
-            "status": "failed",
-            "error": "inventory sale did not commit its exact postcondition",
-        }),
-        (True, 35, False, {
-            "status": "failed",
-            "error": "inventory sale did not commit its exact postcondition",
-        }),
-        (True, 36, True, {"status": "gone"}),
-    ],
-)
-def test_inventory_sale_respects_the_irreversible_native_boundary(
-        monkeypatch, zero_stack, credit_delta, stale, expected):
-    calls = {}
-
-    class Item:
-        id = 77
-        current_value = 12
-        non_deletable_by_user = False
-        catalog_name = "Wild Mushroom"
-
-        def __init__(self):
-            self.count = 3
-
-        def stack_count(self):
-            return self.count
-
-    item = Item()
-    inventory = [item]
-    sim = _SimInstance([])
-    sim.inventory_component = inventory
-
-    class Household:
-        def __init__(self):
-            self.balance = 100
-
-        def get_currency_amount(self, currency):
-            calls.setdefault("funds", []).append(currency)
-            return self.balance
-
-    household = Household()
-    info = _sim_info(sim)
-    info.household = household
-    _runtime(monkeypatch)
-    services = sys.modules["services"]
-    services.active_household = lambda: household
-
-    bucks_enums = types.ModuleType("bucks.bucks_enums")
-    bucks_enums.BucksType = types.SimpleNamespace(INVALID=0)
-    monkeypatch.setitem(sys.modules, "bucks", types.ModuleType("bucks"))
-    monkeypatch.setitem(sys.modules, "bucks.bucks_enums", bucks_enums)
-
-    class RepeatedItems(list):
-        def __init__(self):
-            super().__init__()
-
-        def add(self):
-            row = types.SimpleNamespace(id=None, count=None)
-            self.append(row)
-            return row
-
-    class InventorySellRequest:
-        def __init__(self):
-            self.sim_id = None
-            self.currency_type = None
-            self.items = RepeatedItems()
-
-    protocolbuffers = types.ModuleType("protocolbuffers")
-    ui = types.ModuleType("protocolbuffers.UI_pb2")
-    ui.InventorySellRequest = InventorySellRequest
-    protocolbuffers.UI_pb2 = ui
-    monkeypatch.setitem(sys.modules, "protocolbuffers", protocolbuffers)
-    monkeypatch.setitem(sys.modules, "protocolbuffers.UI_pb2", ui)
-
-    text_format = types.ModuleType("google.protobuf.text_format")
-    def serialize(request):
-        calls["request"] = request
-        return "sale"
-    text_format.MessageToString = serialize
-    google = types.ModuleType("google")
-    google.protobuf = types.ModuleType("google.protobuf")
-    google.protobuf.text_format = text_format
-    monkeypatch.setitem(sys.modules, "google", google)
-    monkeypatch.setitem(sys.modules, "google.protobuf", google.protobuf)
-    monkeypatch.setitem(sys.modules, "google.protobuf.text_format", text_format)
-
-    def sell_multiple(message):
-        calls["sell"] = message
-        if zero_stack:
-            item.count = 0
-        household.balance += credit_delta
-
-    inventory_commands = types.ModuleType("server_commands.inventory_commands")
-    inventory_commands.sim_inventory_sell_multiple = sell_multiple
-    monkeypatch.setitem(sys.modules, "server_commands", types.ModuleType("server_commands"))
-    monkeypatch.setitem(
-        sys.modules,
-        "server_commands.inventory_commands",
-        inventory_commands,
-    )
-
-    action, resolver = life_actions._sell_choice(item, [])
-    assert "owner" not in action
-    assert action["label"] == "Sell Wild Mushroom for §36"
-    if stale:
-        inventory.clear()
-    assert life_actions._execute_inventory_sale(info, sim, resolver) == expected
-    if stale:
-        assert "sell" not in calls
-        assert item.count == 3
-        assert household.balance == 100
-        return
-    request = calls["request"]
-    assert (request.sim_id, request.currency_type) == (1234, 0)
-    assert (request.items[0].id, request.items[0].count) == (77, 3)
-    assert calls["sell"] == "sale"
-    assert item.count == (0 if zero_stack else 3)
-    assert household.balance == 100 + credit_delta
-    assert calls["funds"] == [0, 0]
-
-
-def test_reward_is_revalidated_at_execution_and_refreshes_native_store(monkeypatch):
-    class Reward:
-        guid64 = 5150
-        __name__ = "Reward_EnergizedPotion"
-        is_valid = staticmethod(lambda _sim_info: True)
-
-    reward = Reward()
-
-    class Tracker:
-        def __init__(self):
-            self.SATISFACTION_STORE_ITEMS = {reward: types.SimpleNamespace(cost=25)}
-            self.points = 100
-            self.purchases = []
-            self.sent = 0
-
-        def get_satisfaction_points(self):
-            return self.points
-
-        def purchase_satisfaction_reward(self, reward_id):
-            self.purchases.append(reward_id)
-            self.points -= 25
-
-        def send_satisfaction_reward_list(self):
-            self.sent += 1
-
-    tracker = Tracker()
-    sim = _SimInstance([])
-    info = _sim_info(sim)
-    info.satisfaction_tracker = tracker
-    aa, _te, _gt = _runtime(monkeypatch)
-    action, _resolver = _offered_action(aa, info, "reward")
-
-    reward.guid64 = 5151
-    assert _execute_action(aa, info, action["id"], "reward-drift")["status"] == "gone"
-    reward.guid64 = 5150
-    assert _execute_action(aa, info, action["id"], "reward-2")["status"] == "acted"
-    assert tracker.purchases == [5150]
-    assert tracker.sent == 1
-
 
 def _club_runtime(monkeypatch):
     aa, _te, _gt = _runtime(monkeypatch)
@@ -1777,49 +1549,6 @@ def _club_runtime(monkeypatch):
         state=state, perk=perk, Tracker=Tracker, required=required,
         conflict=conflict, gate=gate,
     )
-
-
-def test_club_start_revalidates_membership_gathering_and_zone(monkeypatch):
-    rt = _club_runtime(monkeypatch)
-    action, _entry = _offered_action(rt.actions, rt.info, "club_start")
-    def execute():
-        return _execute_action(
-            rt.actions, rt.info, action["id"], "club-start",
-        )["status"]
-    assert execute() == "acted"
-    rt.service.clubs_to_gatherings_map.clear()
-    rt.state["members"] = []
-    assert execute() == "gone"
-    rt.state["members"] = [rt.club]
-    rt.service.clubs_to_gatherings_map[rt.club] = object()
-    assert execute() == "gone"
-    rt.service.clubs_to_gatherings_map.clear()
-    rt.state["zone_id"] = 999
-    assert execute() == "gone"
-
-
-def test_club_perk_revalidates_current_tracker_and_every_purchase_gate(monkeypatch):
-    rt = _club_runtime(monkeypatch)
-    action, _entry = _offered_action(rt.actions, rt.info, "club_perk")
-    previous = rt.club.bucks_tracker
-    def execute(tracker):
-        rt.club.bucks_tracker = tracker
-        return _execute_action(rt.actions, rt.info, action["id"], "club-perk")["status"]
-    current = rt.Tracker()
-    assert execute(current) == "acted" and current.purchases == 1
-    assert previous.purchases == 0
-    rt.state["members"] = []
-    assert execute(rt.Tracker()) == "gone"
-    rt.state["members"] = [rt.club]
-    for tracker in (
-        rt.Tracker(balance=9), rt.Tracker(unlocked=(rt.required, rt.perk)),
-        rt.Tracker(unlocked=()), rt.Tracker(unlocked=(rt.required, rt.conflict)),
-    ):
-        assert execute(tracker) == "gone" and tracker.purchases == 0
-    rt.gate.allowed = False
-    assert execute(rt.Tracker()) == "gone"
-    rt.gate.allowed = True
-    assert execute(rt.Tracker(error=True)) == "failed"
 
 
 def test_navigation_is_tested_in_snapshot_and_executes_the_cached_exact_aop(monkeypatch):
@@ -1953,7 +1682,7 @@ def test_navigation_is_tested_in_snapshot_and_executes_the_cached_exact_aop(monk
     )]
 
 
-def test_snapshot_keeps_distant_mapped_object_navigation_beyond_nearby_scan_cap(monkeypatch):
+def test_a_distant_object_is_offered_by_the_scan_and_by_navigation_alike(monkeypatch):
     class Poke:
         __name__ = "Poke"
         guid64 = 4001
@@ -1969,9 +1698,9 @@ def test_snapshot_keeps_distant_mapped_object_navigation_beyond_nearby_scan_cap(
     sim = _SimInstance([])
     sim.position = _vec(0.0)
     _aa, _te, _gt = _runtime(monkeypatch, objects=[far, near])
-    monkeypatch.setattr(
-        dynamic_actions, "_MAX_OBJECTS", 1
-    )  # only one object survives the cap
+    # Nothing is capped any more: BOTH objects are scanned, and the far one is additionally
+    # reachable as a place to walk to. The cap this test was named for fired on 26 of 26 recorded
+    # snapshots before it was removed.
     far_aop = _AOP(Poke, far)
     identity = dynamic_actions._aop_identity(far_aop)
     far_navigation_id = dynamic_actions._stable_id(
@@ -2009,12 +1738,14 @@ def test_snapshot_keeps_distant_mapped_object_navigation_beyond_nearby_scan_cap(
         for c in sim_cache.values()
         if c.get("kind") == "affordance"
     }
-    assert 1 in scanned          # the NEAR object was scanned despite being second in manager order
-    assert 2 not in scanned      # the far one was dropped by the cap
+    # BOTH are scanned. Nothing is dropped for being far away — proximity still ORDERS the
+    # screen, it just no longer decides what exists.
+    assert scanned == {1, 2}
+    # And the far one is additionally offered as somewhere to walk to, which is a different act
+    # from using it where it stands.
     assert any(item["id"] == far_navigation_id for item in actions)
     assert sim_cache[far_navigation_id]["aop"].target is far
-    assert health["status"] == "partial"
-    assert "nearby_object_cap" in health["reasons"]
+    assert health["status"] == "ready", "a complete scan is not a degraded one"
 
 
 def test_snapshot_is_cached_per_sim_never_served_across_sims(monkeypatch):
@@ -2040,9 +1771,12 @@ def test_snapshot_is_cached_per_sim_never_served_across_sims(monkeypatch):
             return iter([_AOP(CallBob, self)])
 
     def _info(sid, sim):
-        return type("SI", (), {"sim_id": sid, "first_name": "X", "last_name": "Y",
+        info = type("SI", (), {"sim_id": sid, "first_name": "X", "last_name": "Y",
                                "career_tracker": None,
                                "get_sim_instance": staticmethod(lambda: sim)})()
+        # The phone gate reads `sim.sim_info`, exactly as the engine does.
+        sim.sim_info = info
+        return info
 
     aa, _te, _gt = _runtime(monkeypatch)
     sim_a = _SimA([])

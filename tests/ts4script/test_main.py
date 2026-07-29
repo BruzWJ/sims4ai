@@ -108,12 +108,8 @@ def test_cmd_chat_posts_snapshot_and_marshals_reply(fake_game, monkeypatch):
                     "entries": [action],
                     "health": {
                         "status": "partial",
-                        "reasons": ["nearby_action_cap"],
+                        "reasons": ["nearby_object_scan_failed"],
                     },
-                },
-                "life": {
-                    "entries": [],
-                    "health": {"status": "ready", "reasons": []},
                 },
             },
         }
@@ -195,12 +191,8 @@ def test_cmd_chat_posts_snapshot_and_marshals_reply(fake_game, monkeypatch):
                 "entries": [action],
                 "health": {
                     "status": "partial",
-                    "reasons": ["nearby_action_cap"],
+                    "reasons": ["nearby_object_scan_failed"],
                 },
-            },
-            "life": {
-                "entries": [],
-                "health": {"status": "ready", "reasons": []},
             },
         }
         assert "available_actions_health" not in body

@@ -11,20 +11,20 @@ import {
   groupActions,
   interpretActArgs,
   isBlocked,
-  menuRefs,
+  menuOptions,
   offeredActions,
   prepareAvailableActions,
   safeActCalls,
 } from '../actions'
 import type { ActionDescriptor } from '../action-descriptor'
+import { dialogActionSchema } from '../dialog-actions'
 import {
   bestAction,
   dynamicActionSchema,
   prepareDynamicActions,
 } from '../dynamic-actions'
 import type { DynamicAction } from '../dynamic-actions'
-import { lifeActionSchema, prepareLifeActions } from '../life-actions'
-import { CLAIM_REWARD, EAT, SELL_APPLE, menuHeadings } from './game-event.fixture'
+import { EAT } from './game-event.fixture'
 
 const act = (o: Partial<DynamicAction> & { id: string }): DynamicAction => ({
   label: '', target: '', source: 'here', category: '', commodities: [], ...o,
@@ -122,17 +122,6 @@ describe('ranking and the drive layer', () => {
     const next = prepareDynamicActions(menu, needs, { recentIds: [first[0]!.id] })
     expect(next[0]?.id).not.toBe(first[0]?.id)
   })
-
-  it('keeps dynamic ranking and life projection inside their owners', () => {
-    const dynamic = prepareDynamicActions([
-      act({ id: 'tv', label: 'Watch TV', commodities: ['fun'] }),
-      act({ id: 'eat', label: 'Eat', commodities: ['hunger'] }),
-    ], { hunger: 5, fun: 90 }, {})
-    const life = prepareLifeActions([SELL_APPLE, CLAIM_REWARD])
-
-    expect(dynamic.map((action) => action.id)).toEqual(['eat', 'tv'])
-    expect(life.map((action) => action.id)).toEqual([SELL_APPLE.id, CLAIM_REWARD.id])
-  })
 })
 
 describe('available action contract', () => {
@@ -150,63 +139,56 @@ describe('available action contract', () => {
     expect(dynamicActionSchema.safeParse({
       id: 'a'.repeat(64), label: 'Nap', target: 'Bed', category: '', commodities: [],
     }).success).toBe(false)
-    expect(lifeActionSchema.safeParse({
-      id: 'b'.repeat(64), label: 'Sell', target: 'Inventory', category: 'inventory',
+    expect(dialogActionSchema.safeParse({
+      id: 'b'.repeat(64), label: 'Keep it', target: '', category: 'choice',
     }).success).toBe(false)
   })
 
   it('keeps owner contracts in separate wire branches without public owner metadata', () => {
     const state = availableActionsSchema.parse({
+      dialog: { entries: [], health: READY },
       dynamic: { entries: [EAT], health: READY },
-      life: { entries: [SELL_APPLE, CLAIM_REWARD], health: READY },
     })
     expect(state.dynamic.entries[0]).not.toHaveProperty('owner')
-    expect(state.life.entries[0]).not.toHaveProperty('owner')
-    expect(dynamicActionSchema.safeParse(SELL_APPLE).success).toBe(false)
-    expect(lifeActionSchema.safeParse(EAT).success).toBe(false)
+    // Each owner's branch is its own contract: an entry from one is refused by the other.
+    expect(dialogActionSchema.safeParse(EAT).success).toBe(false)
+    expect(dynamicActionSchema.safeParse({
+      id: 'c'.repeat(64), label: 'Keep it', target: '', source: 'dialog', category: 'choice',
+    }).success).toBe(false)
   })
 
-  it('combines only neutral projections without applying dynamic policy to life actions', () => {
+  it('combines only neutral projections from every owner', () => {
     const prepared = prepareAvailableActions({
+      dialog: { entries: [], health: { status: 'ready', reasons: [] } },
       dynamic: {
         entries: [{ ...EAT, label: 'Reset Sim' }],
         health: READY,
       },
-      life: {
-        entries: [SELL_APPLE],
-        health: READY,
-      },
     }, { hunger: 0 }, {}, [])
 
-    expect(prepared.actions).toEqual([{
-      id: SELL_APPLE.id,
-      label: SELL_APPLE.label,
-      target: SELL_APPLE.target,
-      source: 'life',
-      group: SELL_APPLE.category,
-    }])
+    // "Reset Sim" is denylisted, so nothing survives screening — and the denylist runs over every
+    // owner by iteration, never by name.
+    expect(prepared.actions).toEqual([])
     expect(prepared.fallback).toBeNull()
     expect(prepared.blocked).toBe(1)
   })
 
   it('keeps one owner usable when the other owner is unavailable', () => {
+    const choice = {
+      id: 'd'.repeat(64), label: 'Keep it', target: '' as const,
+      source: 'dialog' as const, category: 'choice' as const,
+    }
     const prepared = prepareAvailableActions({
+      dialog: { entries: [choice], health: READY },
       dynamic: {
         entries: [],
         health: { status: 'unavailable', reasons: ['dynamic scan failed'] },
       },
-      life: {
-        entries: [CLAIM_REWARD],
-        health: READY,
-      },
     }, {}, {}, [])
 
     expect(prepared.actions).toEqual([{
-      id: CLAIM_REWARD.id,
-      label: CLAIM_REWARD.label,
-      target: CLAIM_REWARD.target,
-      source: 'life',
-      group: CLAIM_REWARD.category,
+      id: choice.id, label: choice.label, target: choice.target,
+      source: 'dialog', group: choice.category,
     }])
     expect(prepared.health).toBe('partial')
     expect(prepared.unavailableReasons).toEqual(['dynamic scan failed'])
@@ -216,7 +198,7 @@ describe('available action contract', () => {
     expect(formatActionMenu([], combinedActionHealth(
       { status: 'unavailable', reasons: ['action_snapshot_failed'] },
       { status: 'unavailable', reasons: ['action_snapshot_failed'] },
-    ))).toBe('\nYour immediate choices are unavailable right now.')
+    ))).toBe('\nNothing around you is within reach just now.')
   })
 })
 
@@ -259,8 +241,11 @@ describe('the grouped menu', () => {
         ['Fridge', ['h2']],
         ['Piano · instrument / play song / jazz', ['h4']],
       ])
-    // The section named the object, so its lines do not pay to name it again.
-    expect(formatActionMenu(menu, 'ready')).toContain('\nGrill\n[a3] Cook Hot Dogs\n[a4] Turn Off\n')
+    // The panel gets the object from the section heading it draws; the tool's enum has no
+    // headings, so every option there carries its own object or the agent cannot tell them apart.
+    const words = menuOptions(menu).map((option) => option.words)
+    expect(words).toContain('Cook Hot Dogs — Grill')
+    expect(words).toContain('Turn Off — Grill')
   })
 
   it('keeps one object in one place however many pie menus it tunes', () => {
@@ -282,16 +267,17 @@ describe('the grouped menu', () => {
       .toEqual(['j', 'p', 's', 'w', 'e'])
   })
 
-  it('shows an action the game gave no category under the surface it came from', () => {
-    const text = formatActionMenu(menu, 'ready')
-    expect(text).toContain('\n[a1] Chat — Bella\n')
-    expect(text.indexOf('[a1]')).toBeGreaterThan(text.indexOf('PHONE — '))
-    expect(text.indexOf('[a1]')).toBeLessThan(text.indexOf('HERE — '))
+  it('offers an action the game gave no category under the surface it came from', () => {
+    const words = menuOptions(menu).map((option) => option.words)
+
+    expect(words).toContain('Chat — Bella')
+    // Surfaces keep SOURCE_ORDER, so the phone's options precede the room's in the offered set.
+    expect(words.indexOf('Chat — Bella')).toBeLessThan(words.indexOf('Cook Hot Dogs — Grill'))
   })
 
   it('orders the surfaces the same way every time, and mutates nothing', () => {
     const scrambled = [
-      shown({ id: 'l1', label: 'Claim Potion', target: 'Rewards', source: 'life', group: 'rewards' }),
+      shown({ id: 'd1', label: 'Keep it', target: '', source: 'dialog', group: 'choice' }),
       shown({ id: 'g1', label: 'Go to Kitchen', target: 'Kitchen', source: 'go' }),
       shown({ id: 'h1', label: 'Grab a Plate', target: 'Fridge' }),
       shown({ id: 'c1', label: 'Read', target: 'Book', source: 'carrying' }),
@@ -300,15 +286,16 @@ describe('the grouped menu', () => {
     const asGiven = [...scrambled]
 
     expect(groupActions(scrambled).map((group) => group.source))
-      .toEqual(['phone', 'carrying', 'here', 'go', 'life'])
+      .toEqual(['dialog', 'phone', 'carrying', 'here', 'go'])
     expect(groupActions(scrambled)).toEqual(groupActions([...scrambled]))
     expect(scrambled).toEqual(asGiven)
   })
 
   it('still closes on the one call the agent is allowed to make, and on the pair it needs', () => {
     expect(formatActionMenu(menu, 'ready'))
-      .toContain('\nPick ONE with act(action_id=…, label=…) copied from its line, '
-        + 'or do nothing if none fits.')
+      // The menu no longer narrates the call it is answered with. The guarantee that instruction
+      // protected — restate the line — lives in the tool description and in interpretActArgs.
+      .not.toContain('act(action_id')
   })
 
   it('screens the game\'s own category with every rule, not only the substring one', () => {
@@ -316,6 +303,7 @@ describe('the grouped menu', () => {
     // it, and the mod now sends a resolved PATH where it once sent a single leaf — so the words a
     // rule has to see can sit anywhere along it.
     const prepared = prepareAvailableActions({
+      dialog: { entries: [], health: { status: 'ready', reasons: [] } },
       dynamic: {
         entries: [
           act({ id: 'ok', label: 'Play Song', target: 'Piano', category: 'instrument' }),
@@ -326,7 +314,6 @@ describe('the grouped menu', () => {
         ],
         health: READY,
       },
-      life: { entries: [], health: READY },
     }, {}, {}, ['woohoo'])
     const menu = formatActionMenu(prepared.actions, prepared.health)
 
@@ -338,12 +325,22 @@ describe('the grouped menu', () => {
   })
 
   it('reads a recorded menu back for the panel without losing the game category', () => {
+    // `life` is a branch NO LONGER EMITTED — the owner was deleted — but turns recorded before
+    // that still carry it, and the timeline must render what actually happened.
     expect(offeredActions({
       dynamic: { entries: [{ ...EAT, category: 'appliance / fridge' }] },
-      life: { entries: [SELL_APPLE] },
+      life: {
+        entries: [{
+          id: '3'.repeat(64), label: 'Sell Apple for §5',
+          target: 'Inventory', source: 'life', category: 'inventory',
+        }],
+      },
     })).toEqual([
       { id: EAT.id, label: EAT.label, target: 'Fridge', source: 'here', group: 'appliance / fridge' },
-      { id: SELL_APPLE.id, label: SELL_APPLE.label, target: 'Inventory', source: 'life', group: 'inventory' },
+      {
+        id: '3'.repeat(64), label: 'Sell Apple for §5',
+        target: 'Inventory', source: 'life', group: 'inventory',
+      },
     ])
   })
 
@@ -354,27 +351,26 @@ describe('the grouped menu', () => {
       .toBe('DYNAMIC')
   })
 
-  it('writes every heading in the menu through the same grouping the panel renders', () => {
-    const headings = menuHeadings(formatActionMenu(menu, 'ready'))
-    expect(headings).toEqual(groupActions(menu).flatMap((group) => [
-      group.heading,
-      ...group.sections.map((section) => section.heading).filter((heading) => heading !== ''),
-    ]))
-    expect(headings.length).toBe(7)
+  it('builds the tool from the very grouping the panel renders', () => {
+    // ONE walk. The panel draws groupActions and the tool's enum is minted from it, so what the
+    // researcher sees and what the agent could choose cannot describe different menus.
+    expect(menuOptions(menu).map((option) => option.action.id)).toEqual(
+      groupActions(menu).flatMap((group) =>
+        group.sections.flatMap((section) => section.actions.map((action) => action.id))))
   })
 })
 
 /**
- * The §9 gate, on the reference the menu printed rather than the id the record keeps.
+ * The §9 gate, on the words the agent is offered rather than a handle it has to copy.
  *
  * Its strength was never that a 64-hex id is unguessable — it is that the answer is resolved
- * against THE SAME array that was rendered. A set of references is exactly as closed as a set of
- * hashes. What a two-character reference DOES change is where a slip lands: on a live neighbour
- * rather than nowhere at all, which is what the echoed label closes back up.
+ * against THE SAME array that was rendered. Now the offered set IS the tool's enum, so an answer
+ * off the menu is not merely rejected downstream, it is unspellable: there is no handle to slip,
+ * and nothing for the agent to cross-reference against a printed legend.
  */
-describe('the reference the agent answers with', () => {
+describe('the words the agent answers with', () => {
   const hash = (seed: string): string => seed.repeat(64)
-  // Interleaved, like the game hands them over — so a reference minted in THIS order is caught.
+  // Interleaved, like the game hands them over — so options minted in THIS order are caught.
   const offered = [
     shown({ id: hash('3'), label: 'Cook Hot Dogs', target: 'Grill', group: 'grill' }),
     shown({ id: hash('1'), label: 'Check Calendar', target: 'Phone', source: 'phone' }),
@@ -382,124 +378,108 @@ describe('the reference the agent answers with', () => {
     shown({ id: hash('2'), label: 'Chat', target: 'Bella', source: 'phone' }),
     shown({ id: hash('4'), label: 'Turn Off', target: 'Grill', group: 'grill' }),
   ]
-  /** What a model that read the menu sends back: the pair on one line, and why it wants it. */
-  const pair = (ref: string, label: string) =>
-    ({ name: 'act', args: { action_id: ref, label, reason: 'I want this.' } })
+  /** What a model that read the tool sends back: the thing itself, and why it wants it. */
+  const says = (doing: string) => ({ name: 'act', args: { doing, reason: 'I want this.' } })
 
-  it('prints a two-character reference where the line used to carry an id', () => {
-    const printed = formatActionMenu(offered, 'ready')
-      .split('\n').filter((line) => line.startsWith('['))
-
-    expect(printed.map((line) => line.slice(1, line.indexOf(']')))).toEqual([
-      'a0', 'a1', 'a2', 'a3', 'a4',
-    ])
-    expect(menuRefs(offered).map((entry) => entry.action.label))
-      .toEqual(['Check Calendar', 'Chat', 'Cook Hot Dogs', 'Turn Off', 'Nap'])
-  })
-
-  it('never puts the durable id in front of the agent, on the line or in the tool', () => {
+  it('never puts the durable id in front of the agent', () => {
     const read = formatActionMenu(offered, 'ready') + JSON.stringify(buildActTool(offered))
 
     for (const action of offered) expect(read).not.toContain(action.id)
   })
 
-  it('offers exactly the references it printed, and asks for the label beside one', () => {
+  it('offers the things themselves as the only choosable values', () => {
+    // The menu IS the tool schema. There is no printed legend to cross-reference and no opaque
+    // handle to drift, so a value that is not on this enum cannot be chosen at all.
     const tool = buildActTool(offered)
 
-    expect(tool.parameters.properties.action_id.enum).toEqual(menuRefs(offered).map((e) => e.ref))
-    expect(tool.parameters.required).toEqual(['action_id', 'label', 'reason'])
+    expect(tool.parameters.properties.doing.enum)
+      .toEqual(menuOptions(offered).map((option) => option.words))
+    expect(tool.parameters.required).toEqual(['doing', 'reason'])
   })
 
-  it('refuses a reference that was not on the menu it was given', () => {
-    expect(interpretActArgs(pair('b7', 'Check Calendar').args, offered))
-      .toEqual({ kind: 'rejected', reason: 'I want this.' })
-    expect(safeActCalls([pair('b7', 'Check Calendar')], offered)).toEqual([])
-  })
-
-  it('refuses a reference whose label was printed on another line', () => {
-    // Both are live, adjacent, and on the same object: exactly the slip a short reference risks.
-    expect(interpretActArgs(pair('a2', 'Turn Off').args, offered))
-      .toEqual({ kind: 'rejected', reason: 'I want this.' })
-    expect(interpretActArgs(pair('a2', 'Cook Hot Dogs').args, offered))
-      .toEqual({ kind: 'selected', id: hash('3'), label: 'Cook Hot Dogs', reason: 'I want this.' })
-  })
-
-  it('takes back exactly what it printed, on every line of the menu', () => {
-    // What the tool asks for is what the gate accepts. A line that reads "Chat — Bella" and a gate
-    // that only knows "Chat" disagree about what an honest answer looks like.
-    for (const line of formatActionMenu(offered, 'ready').split('\n')) {
-      if (!line.startsWith('[')) continue
-      const words = line.slice(line.indexOf('] ') + 2)
-
-      expect(interpretActArgs(pair(line.slice(1, line.indexOf(']')), words).args, offered))
-        .toMatchObject({ kind: 'selected' })
+  it('accepts every value it offers, and only those', () => {
+    // What the tool asks for is exactly what the gate accepts. An enum that offers "Chat — Bella"
+    // and a gate that only knows "Chat" disagree about what an honest answer even looks like, and
+    // the agent is the one who pays for it.
+    for (const option of menuOptions(offered)) {
+      expect(interpretActArgs(says(option.words).args, offered))
+        .toMatchObject({ kind: 'selected', id: option.action.id })
     }
   })
 
-  it('refuses a slip onto a neighbour that happens to share its label', () => {
-    // The commonest menu there is: one label, once per person it can reach. This is the whole
-    // reason a two-character reference needs an echo at all — both of these are live.
+  it('refuses something it never offered', () => {
+    expect(interpretActArgs(says('Raid the Fridge').args, offered))
+      .toEqual({ kind: 'rejected', reason: 'I want this.' })
+    expect(safeActCalls([says('Raid the Fridge')], offered)).toEqual([])
+  })
+
+  it('separates two things that read identically', () => {
+    // The commonest menu there is: one label, once per person it can reach. Two live options may
+    // not collapse into one spelling, or picking either is a coin toss the agent cannot see.
     const chats = [
       shown({ id: hash('1'), label: 'Chat', target: 'Bella', source: 'phone' }),
       shown({ id: hash('2'), label: 'Chat', target: 'Cassandra', source: 'phone' }),
     ]
-    expect(formatActionMenu(chats, 'ready'))
-      .toContain('\n[a0] Chat — Bella\n[a1] Chat — Cassandra\n')
+    const words = menuOptions(chats).map((option) => option.words)
 
-    expect(interpretActArgs(pair('a1', 'Chat — Cassandra').args, chats))
-      .toMatchObject({ kind: 'selected', id: hash('2') })
-    // The slip the reference risks, and the label alone cannot see: a1 meant for a0.
-    expect(interpretActArgs(pair('a1', 'Chat — Bella').args, chats))
-      .toEqual({ kind: 'rejected', reason: 'I want this.' })
-    expect(interpretActArgs(pair('a1', 'Chat').args, chats))
+    expect(new Set(words).size).toBe(2)
+    expect(interpretActArgs(says(words[1]!).args, chats)).toMatchObject({ kind: 'selected', id: hash('2') })
+    expect(interpretActArgs(says(words[0]!).args, chats)).toMatchObject({ kind: 'selected', id: hash('1') })
+    // The bare label names neither of them, so it is refused rather than guessed at.
+    expect(interpretActArgs(says('Chat').args, chats))
       .toEqual({ kind: 'rejected', reason: 'I want this.' })
   })
 
-  it('reads the echo as printed, in whatever case it comes back', () => {
-    expect(interpretActArgs(
-      { action_id: 'a2', label: '  cook hot DOGS ', reason: 'I want this.' },
-      offered,
-    )).toMatchObject({ kind: 'selected', id: hash('3') })
+  it('reads what it offered in whatever case it comes back', () => {
+    expect(interpretActArgs({ doing: '  cook hot DOGS —  grill ', reason: 'I want this.' }, offered))
+      .toMatchObject({ kind: 'selected', id: hash('3') })
   })
 
-  it('insists on the echo rather than acting on the reference alone', () => {
-    expect(interpretActArgs({ action_id: 'a2', reason: 'I want this.' }, offered))
-      .toEqual({ kind: 'malformed', error: 'act call missing the label it read' })
+  it('refuses an act call that is not shaped like one', () => {
+    expect(interpretActArgs({ reason: 'I want this.' }, offered))
+      .toEqual({ kind: 'malformed', error: 'act call missing what it is doing' })
     expect(interpretActArgs(
-      { action_id: 'a2', label: 'Cook Hot Dogs', reason: 'I want this.', extra: true },
-      offered,
+      { doing: 'Cook Hot Dogs — Grill', reason: 'I want this.', extra: true }, offered,
     )).toEqual({ kind: 'malformed', error: 'act call has invalid arguments' })
   })
 
   it('caps the turn at one action however many the agent names', () => {
-    expect(safeActCalls([pair('a2', 'Cook Hot Dogs'), pair('a4', 'Nap')], offered))
-      .toEqual([pair('a2', 'Cook Hot Dogs')])
+    expect(safeActCalls([says('Cook Hot Dogs — Grill'), says('Nap — Bed')], offered))
+      .toEqual([says('Cook Hot Dogs — Grill')])
   })
 
-  it('scopes a reference to the one menu it was printed in', () => {
-    // One line fewer — as when the denylist takes an entry out — and every later line renumbers.
-    const withoutTheCalendar = offered.filter((action) => action.label !== 'Check Calendar')
+  it('scopes an answer to the one menu it was offered in', () => {
+    // One entry fewer — as when the denylist takes one out — and the offered set is a different
+    // set. An answer is resolved against the array that was actually rendered, never a stale one.
+    const withoutTheGrill = offered.filter((action) => action.target !== 'Grill')
 
-    expect(menuRefs(withoutTheCalendar)[0]).toMatchObject({ ref: 'a0', action: { label: 'Chat' } })
-    expect(interpretActArgs(pair('a0', 'Chat — Bella').args, withoutTheCalendar))
-      .toMatchObject({ kind: 'selected', id: hash('2') })
-    // The same pair against the menu it was NOT printed in resolves to nothing: `a0` is the
-    // calendar there, and the echo is what notices.
-    expect(interpretActArgs(pair('a0', 'Chat — Bella').args, offered))
-      .toMatchObject({ kind: 'rejected' })
+    expect(interpretActArgs(says('Cook Hot Dogs — Grill').args, withoutTheGrill))
+      .toEqual({ kind: 'rejected', reason: 'I want this.' })
+    expect(interpretActArgs(says('Cook Hot Dogs — Grill').args, offered))
+      .toMatchObject({ kind: 'selected', id: hash('3') })
   })
 
-  it('numbers a menu longer than the alphabet without ever repeating itself', () => {
+  it('never says the same words twice for one thing', () => {
+    // Straight out of live turns: the mod names a social action after the Sim it targets, and an
+    // object action after the object, so label and target are the SAME words. The agent was being
+    // offered "Francisco Orozco — Francisco Orozco", which reads as two things when it is one.
+    const doubled = [
+      shown({ id: hash('1'), label: 'Francisco Orozco', target: 'Francisco Orozco' }),
+      shown({ id: hash('2'), label: 'object_tvWallHIGH2x1_01', target: 'object_tvWallHIGH2x1_01' }),
+    ]
+
+    expect(menuOptions(doubled).map((option) => option.words))
+      .toEqual(['Francisco Orozco', 'object_tvWallHIGH2x1_01'])
+  })
+
+  it('offers a long menu whole, naming every entry exactly once', () => {
+    // No cap and no flattening: 300 reachable things are 300 choosable values.
     const long = Array.from({ length: 300 }, (_, index) =>
       shown({ id: hash('a'), label: `Do ${index}`, target: 'Desk' }))
-    const refs = menuRefs(long).map((entry) => entry.ref)
+    const words = menuOptions(long).map((option) => option.words)
 
-    expect(new Set(refs).size).toBe(300)
-    expect(refs.slice(0, 260).every((ref) => ref.length === 2)).toBe(true)
-    expect(refs[0]).toBe('a0')
-    expect(refs[259]).toBe('z9')
-    expect(refs[260]).toBe('aa0')
-    // Stable within the one menu: the enum, the line and the gate all mint it the same way.
-    expect(menuRefs(long).map((entry) => entry.ref)).toEqual(refs)
+    expect(words).toHaveLength(300)
+    expect(new Set(words).size).toBe(300)
+    expect(buildActTool(long).parameters.properties.doing.enum).toEqual(words)
   })
 })

@@ -111,10 +111,23 @@ class _Manager:
         return (handler, member) in self.registered
 
 
+# A stand-in for one build's TestEvent: some life events, plus one of each family the subscriber
+# must refuse on structural grounds.
+_BUILD_MEMBERS = (
+    "MoodChange", "BuffBeganEvent", "MoneyLoot", "PivotalMomentCompleted", "SeasonChanged",
+    "InteractionComplete",        # the world hook owns interactions
+    "UIAchievementPanel",         # the operator's screen, not the Sim's life
+    "Invalid",                    # bus machinery
+)
+_LIFE_MEMBERS = (
+    "BuffBeganEvent", "MoneyLoot", "MoodChange", "PivotalMomentCompleted", "SeasonChanged",
+)
+
+
 def _install_fake_manager(monkeypatch, members=None, manager=None):
     """Fake target-build TestEvent plus the exact EventManagerService surface we consume."""
     if members is None:
-        members = ge.SALIENCE_EVENTS
+        members = _BUILD_MEMBERS
     test_event = types.SimpleNamespace()
     class _Member:
         def __init__(self, name):
@@ -143,8 +156,8 @@ def test_install_uses_one_exact_register_and_matching_unregister(monkeypatch):
     assert ge.install(zone_generation=17) is True
     assert len(manager.register_calls) == 1
     handler, members = manager.register_calls[0]
-    assert [member.name for member in members] == list(ge.SALIENCE_EVENTS)
-    assert ge.health(17)["registered_members"] == list(ge.SALIENCE_EVENTS)
+    assert [member.name for member in members] == list(_LIFE_MEMBERS)
+    assert ge.health(17)["subscribed_members"] == list(_LIFE_MEMBERS)
 
     assert ge.teardown(zone_generation=17) is True
     assert manager.unregister_calls == [(handler, members)]
@@ -156,16 +169,21 @@ def test_install_uses_one_exact_register_and_matching_unregister(monkeypatch):
     assert ge.health(18)["counters"] == {"handled": 0, "emitted": 0, "filtered": 0}
 
 
-def test_missing_required_member_aborts_without_partial_registration(monkeypatch):
-    present = tuple(name for name in ge.SALIENCE_EVENTS if name != "MoodChange")
+def test_a_build_without_some_member_simply_has_a_smaller_vocabulary(monkeypatch):
+    """There is no required list, so nothing can be missing from one.
+
+    The subscriber used to demand 36 exact names and refuse the WHOLE bus if any one was absent —
+    so a pack difference, or EA renaming a member, silently cost the Sim every state event it
+    could otherwise have perceived. What a build does not emit is a fact about the build.
+    """
+    present = tuple(name for name in _BUILD_MEMBERS if name != "MoodChange")
     _te, manager = _install_fake_manager(monkeypatch, members=present)
 
-    assert ge.install(zone_generation=17) is False
-    assert manager.register_calls == []
-    snapshot = ge.health(17)
-    assert snapshot["installed"] is False
-    assert snapshot["missing_members"] == ["MoodChange"]
-    assert any(error.get("member") == "MoodChange" for error in snapshot["errors"])
+    assert ge.install(zone_generation=17) is True
+    assert len(manager.register_calls) == 1
+    subscribed = ge.health(17)["subscribed_members"]
+    assert "MoodChange" not in subscribed
+    assert "MoneyLoot" in subscribed          # everything else still reaches the Sim
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -179,10 +197,10 @@ def test_partial_registration_is_rolled_back(monkeypatch, fail):
     snapshot = ge.health(17)
     assert snapshot["installed"] is False
     if fail:
-        assert snapshot["registered_members"] == []
+        assert snapshot["subscribed_members"] == []
         assert any(error["stage"] == "register" for error in snapshot["errors"])
     else:
-        assert snapshot["missing_members"] == list(ge.SALIENCE_EVENTS[1:])
+        assert snapshot["missing_members"] == list(_LIFE_MEMBERS[1:])
 
 
 def test_sink_emits_dynamic_types_only_for_driven_sims(monkeypatch):
@@ -340,8 +358,25 @@ def test_wire_values_preserve_identity_and_precision_without_sim_id_aliases():
         )[1] is None
 
 
-def test_allowset_does_not_claim_nonexistent_current_test_events():
-    # Current EA TestEvent has SeasonChanged, but no FireStarted/WeatherChanged enum members.
-    assert "SeasonChanged" in ge.SALIENCE_EVENTS
-    assert "FireStarted" not in ge.SALIENCE_EVENTS
-    assert "WeatherChanged" not in ge.SALIENCE_EVENTS
+def test_the_vocabulary_is_the_builds_own_minus_what_another_owner_carries():
+    """Read live from the game's own enum, so a pack that adds an event needs no code change.
+
+    Only three things are refused, and each for a reason that stays true for members nobody has
+    seen yet: interactions (the world hook already fires for those, and re-registering would
+    double every act), the operator's own UI panels (a Sim cannot perceive an interface), and bus
+    machinery (sentinels are not things that happen to anybody).
+    """
+    build = types.SimpleNamespace()
+    for name in (*_BUILD_MEMBERS, "SomePackEventNobodyHasSeen", "UiElementInteracted"):
+        setattr(build, name, types.SimpleNamespace(name=name))
+
+    chosen = ge.salience_members(build)
+
+    # A member invented by a future pack is carried with no code change here.
+    assert "SomePackEventNobodyHasSeen" in chosen
+    assert "MoneyLoot" in chosen              # the one the old 36-name list dropped
+    # The three structural refusals.
+    assert "InteractionComplete" not in chosen
+    assert "UIAchievementPanel" not in chosen
+    assert "UiElementInteracted" not in chosen
+    assert "Invalid" not in chosen

@@ -1597,3 +1597,54 @@ def test_answering_a_container_returns_its_childrens_preview_objects_too(picker_
     assert all(obj.destroyed_because is not None for obj in _PreviewPicker.minted), (
         "a child's preview objects must be destroyed when the act hop discards its dialog"
     )
+
+
+def test_an_open_dialog_is_the_whole_menu_and_nothing_else(picker_runtime, monkeypatch):
+    """While a window is open, the only thing a Sim can do is answer it.
+
+    In the game a picker is MODAL: the phone, the inventory, the fridge across the room — none of
+    it is reachable until the window is answered. Offering those alongside the rows would be a
+    menu no player could ever see, and it invites the agent to wander off mid-choice and strand
+    the window it opened.
+
+    The rule is per-continuation and owner-agnostic: whichever owner opened the window owns the
+    WHOLE menu until it closes, and every other owner contributes nothing. Nothing here knows what
+    a picker or a recipe is — an owner that answers a continuation is simply exclusive.
+    """
+    import ai_sim_mod.available_actions as aa
+    import ai_sim_mod.dialog_events as dialog_events
+
+    sim = _SimInstance([])
+    info = _sim_info(sim)
+    sources = dynamic_actions._sc.capture_decision_sources(info)
+
+    # A stand-in for the OTHER owner, so this pins the merge contract rather than whatever that
+    # owner happens to enumerate in a stub world.
+    other = (
+        {"id": "f" * 64, "label": "Keep it", "source": "dialog", "category": "choice"},
+        {"dialog_id": 1, "response_id": 10004, "label": "Keep it"},
+    )
+    monkeypatch.setattr(dialog_events, "snapshot", lambda *_a, **_k: {
+        "entries": [other], "health": {"status": "ready", "reasons": []},
+    })
+
+    # It really is offered when nothing of ours is open — otherwise this could pass by the
+    # stand-in never being reachable at all.
+    idle = aa.snapshot(info, sources, fresh=True)
+    assert [e["label"] for e in idle["available_actions"]["dialog"]["entries"]] == ["Keep it"]
+
+    # Now one dynamic window is standing, opened by this exact dispatch.
+    dispatch_id = "11111111-1111-4111-8111-111111111111"
+    rows = dynamic_actions._picker_menu(
+        {"aop": _ImmediateAOP(_StartCrafting, _Station(), parameters={}),
+         "label": "Cook", "source": "here"},
+        _Context(sim),
+    )
+    dynamic_actions._register_continuation(info, dispatch_id, rows)
+
+    during = aa.snapshot(info, sources, fresh=True, continuation_id=dispatch_id)
+
+    assert during["available_actions"]["dynamic"]["entries"], "the rows must still be offered"
+    assert during["available_actions"]["dialog"]["entries"] == [], (
+        "an open window is the whole menu: no other owner may sit beside it"
+    )
