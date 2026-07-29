@@ -208,6 +208,37 @@ There is **no fixed tool catalog and no catalogue of event types**. Both the men
 stream are read live from the game's own vocabulary, so a new pack or another person's mod works with
 no server change.
 
+**The event stream is the game's whole vocabulary, minus what another owner already carries.**
+The state-event bus subscribes by **enumerating `TestEvent` at runtime** — never a curated list, so
+a pack that adds an event needs no change here. Exactly three families are refused, each for a
+structural reason that stays true for members nobody has seen: `Interaction*` (the world hook
+already fires for those, and re-registering would double every act), `UI*` (the operator's own
+screen, which a Sim cannot perceive), and bus machinery. There is no "required" member and so
+nothing can be missing from one: what a build does not emit is a fact about the build.
+
+**A choice the game opens on its own is an event too.** Some turning points are not interactions —
+the game decides something happened and puts a window up with two or three ways it could go.
+Those are captured at `UiDialogService.dialog_show`, the single funnel every dialog in the game
+passes through, and the window's own responses become what the Sim may answer with. The window's own choices become menu entries, and **only** those: walking away is not one of them,
+because doing nothing is already how a Sim declines anything, and a "Leave it" entry would be a
+second way to say the one thing a turn can already say — while reading as a decision it made
+rather than one it didn't. A turn that ends with no act releases the window instead, by sending the
+same `DIALOG_RESPONSE_CANCEL` the close button sends, so every family's own handler sees exactly
+what a person walking away would give it.
+
+**Whether walking away is possible at all is read from the window** (`DISABLE_CLOSE_BUTTON`), never
+assumed per family: a cooking or shopping picker can be abandoned, a story beat that demands a
+decision cannot. Declining one that cannot be abandoned leaves it standing to be asked again —
+cancelling it anyway would decide something on the Sim's behalf. A window whose responses cannot be
+read is **left standing for the human** rather than guessed at. All of this matters more than it
+looks: a modal pauses the game clock, so an unanswered window stops the Sim living.
+
+Every response source is read, because there are three and the multi-choice path uses only one of
+them: `UiDialog._get_responses_gen` yields its tuned responses, then whatever `set_responses()`
+wrote, then the ok/cancel buttons — and `responses` is the tuple of all three. The engine's
+`DIALOG_RESPONSE_NO_RESPONSE` marker is excluded, exactly as the engine's own `has_responses` does,
+since a button that answers nothing must not appear as a decision.
+
 **The action space is what the Sim can do right now.** For each object **nearest the Sim first**, the
 mod reads the *full pie menu* via `obj.potential_interactions(context)` — the exact call EA's own pie
 menu makes, so component-, provided- and inventory-affordances (a stereo's "Listen", a crafting
@@ -242,7 +273,7 @@ the house, or plan its week — never reduced to groping at whatever happens to 
 The first three are the game's own affordances — the phone's menu, the inventory items' interactions,
 and navigation targets — enumerated dynamically like everything else, never a hardcoded verb list. Each
 also carries **perception** into the prompt (§4): what the Sim is holding, where it is and the layout
-(WHERE YOU ARE), its aspiration progress and reward points (CHARACTER SHEET), and what's coming up — the
+(WHERE YOU ARE), its aspiration and how far along it is (WHO YOU ARE), and what's coming up — the
 calendar and weather (RIGHT NOW). So the agent always knows the state these tools act on.
 
 `describe()` is **THE single shared derivation**, used for both halves of the loop: `snapshot()`
@@ -414,6 +445,13 @@ on the wire as its own status (`opened`), never as `acted`: nothing ran, so it m
 narrate a meal the Sim did not cook. The Sim's stated intent still survives on the row — it is the
 *outcome* that stays open until a leaf is actually dispatched.
 
+**An open choice is the whole menu.** While a window or a sub-menu is standing, the phone, the
+inventory and the fridge across the room are all unreachable until it is answered — that is the
+game's own rule, and offering them alongside would be a menu no player could ever see, inviting
+the agent to wander off mid-choice and strand the window it just opened. The owner holding the
+continuation owns the entire menu; every other owner contributes nothing. The rule is
+per-continuation and owner-agnostic: nothing in it knows what a picker or a recipe is.
+
 So a "chain" is not a multi-step API; it is `act → (when free) the next options → act`, over and over.
 Whether the next options are a sub-menu that opened, the affordances of a world the action changed, or
 a retry after a failure, the model receives the identical thing — a menu, delivered the moment the Sim
@@ -450,25 +488,53 @@ continuity across a long action lives in RECENT LIFE (§5): a chain that spans g
 by fresh events carrying fresh menus, never a request held open, which keeps the token cost of a whole
 life bounded.
 
-## 4. The prompt is layered, and the game is invisible
+## 4. The prompt is a life in progress, and the game is invisible
 
-[`prompts.ts`](../apps/control-plane/lib/prompts.ts) assembles the system prompt from labelled layers
-in a fixed order:
+[`prompts.ts`](../apps/control-plane/lib/prompts.ts) does not assemble a document. It assembles a
+**conversation the Sim is already having with its own days**, because that is the difference
+between living a life and being handed a character to play.
+
+**The system prompt holds only what is true before anything happens today** — how you exist, who
+you are, what you remember. It is the same bytes turn after turn, which is also the only part
+worth caching:
 
 | # | Layer | What it carries |
 |---|---|---|
 | 1 | SELF | "You are a person living your own life." One self-concept, stated once |
-| 2 | CHARACTER SHEET | stable, game-authored facts — traits, age, career, skills, ties, the **current aspiration and its progress** — plus the Sim-written **SOUL** (§5) |
-| 3 | RIGHT NOW | volatile — mood, **every visible motive**, what you're doing, the time, funds |
-| 4 | WHERE YOU ARE | the room/area you are in and the **map** of the place — its rooms, areas and their notable contents — so you have a layout, not just what's in reach (§3) |
-| 5 | MEMORIES | the compressed older past — recent life-stage summaries + this stage's period notes (§5) |
-| 6 | RECENT LIFE | this period's decisions (since the last reflection), in the Sim's own voice (§5) |
-| 7 | ACTION MENU | what's nearest (the full pie menu) + the always-available **phone**, and the places you can **go** (§3) — **grouped by the surface** each is reached through (phone / carrying / here / go / life), each line named by the two-character reference the agent answers with (§9) |
-| 8 | EVENT | **last, always** — closest to the generation boundary. A turn that is the *consequence* of a prior action is framed as one — "you finished taking a shower — what now?" — carried by `caused_by` |
+| 2 | WHO YOU ARE | stable, game-authored facts as **prose a person would say** — "You work as an Astronaut, four steps into it", "Mortimer is close to you, and there is a lot between you" — plus the Sim-written **SOUL** (§5) |
+| 3 | MEMORIES | the compressed older past (§5), continuous with the identity above it, under no title |
+
+**Everything that has happened is real alternating turns.** Each past decision is an **assistant**
+message carrying the Sim's own recorded sentence; what prompted it, what it did on autopilot, and
+what failed are **user** messages, because the world is what says those. The Sim's own words are
+never replayed to it as narration inside a system prompt — doing that is what made the whole
+context read as a dossier about somebody else.
+
+**The present moment is the last thing said to it**: what the body is saying, what is within
+reach, and the event — in that order, in one final user message. Every volatile byte therefore
+sits below the stable prefix *by construction*, not by convention.
+
+The message array is normalised before it is sent: it opens on the world, never on the Sim; no two
+turns of the same voice sit together; no turn is empty. Providers behind OpenRouter disagree about
+all three, and some hard-error.
+
+**Nothing is rendered as a reading.** Motive numbers become things a person feels, and a motive at
+or above the Sim's own comfort threshold is **silent** — nobody thinks "bladder: okay". The
+thresholds are the Sim's own `critical_need`/`comfort_need`, the same ones the survival fallback
+scores with, so the word it reads and the urgency it is acted on by cannot diverge. Money is
+approximate and carries no currency glyph. Relationships are bands, never scores. Levels and
+skills are ordinal words, never integers. `world.day` is **not rendered at all**: it is a 0–6
+weekday index, and printing it as "day 3" states something false, wraps every seven days, and
+mis-orders the very window it labels.
+
+**The reflection kinds receive no present moment.** A Sim summarising its week has no business
+being told its current motives, the time and its bank balance; it receives its identity, its
+memories, and the window it is reflecting on.
 
 Identity is stated once, up top, so the model spends attention on "what should I do" not "who am I".
-Empty sections are omitted, never rendered as a bare header. A stable prefix (SELF + CHARACTER SHEET)
-keeps the repeated context cheap to re-send; RECENT LIFE, which changes every turn, sits below it.
+Empty sections are omitted, never rendered as a bare header — and no section title is ever printed
+at the agent at all. The layer names above are OURS: they name the structure for the code and for
+the researcher reading a recorded turn, and a person does not live under headings.
 
 **The decision.** On the autonomous path the model either calls exactly one tool or nothing, and
 **either way states it in one first-person, present-tense sentence — what it wants and why — even
@@ -543,7 +609,7 @@ per-Sim schedule — `soul_reflection_interval_days` (sim-days, default **7**) �
 together**, because a Sim can compress its recent days often while its sense of self changes only
 slowly. Each reflection **amends** the soul, never rewrites it, and it is capped so it stays a
 character sketch, not a diary. The soul is **agent-only** — humans see it read-only, and the config
-PATCH refuses it — and must never contradict the game-authored facts on the CHARACTER SHEET; it is an
+PATCH refuses it — and must never contradict the game-authored facts in WHO YOU ARE; it is an
 addendum to them.
 
 The soul is **versioned, not overwritten**: each reflection appends a new `soul` row and the current
